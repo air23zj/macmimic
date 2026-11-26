@@ -9,8 +9,11 @@ robots on the CPU while MLX trains a differentiable world model and the policy o
 MacMimic is BlinkMimic's algorithm (SuperMimic's method, refined), run with XMimic's overlap of simulator and learner,
 and tuned for a Mac.
 
+New: a dexterous hand. A simulated Wuji robot hand learns in-hand cube reorientation in
+25 minutes on the same Mac, matching the goal rate of Dex-Supermimic's released policy ([below](#a-dexterous-hand-cube-reorientation-in-25-minutes)).
+
 [Project page](https://air23zj.github.io/macmimic/) · [Results](RESULTS.md) ·
-[What worked and what didn't](docs/macmimic_hillclimb.md)
+[What worked and what didn't](docs/macmimic_hillclimb.md) · [the hand's](docs/dex_hillclimb.md)
 
 ## Results
 
@@ -32,6 +35,38 @@ held for three checkpoints in a row.
   threshold: at their target checkpoints BlinkMimic tracks somewhat better (return 0.847, 3.9 cm body position error)
   than `macmimic` (0.822, 4.4 cm). Tracking metrics for every checkpoint shown are in [RESULTS.md](RESULTS.md).
 - Everything is simulation; the policy has not been run on a physical robot.
+
+## A dexterous hand: cube reorientation in 25 minutes
+
+<p align="center"><img src="docs/assets/hand.gif" width="480" alt="The simulated Wuji robot hand turning a coloured cube in its palm to match a translucent goal cube beside it"></p>
+
+**The same Mac trains the simulated Wuji Hand 2 to turn a cube to any target orientation: in 25 minutes, a run reaches
+more goals per minute than Dex-Supermimic's released policy, with fewer drops.** The task and method are
+[Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic)'s (SuperMimic's world-model learning applied to
+in-hand manipulation); `supermimic_mlx/dex/` is this repository's own MLX implementation of it on CPU MuJoCo, with the
+task definitions of Wuji's [wuji-mjlab](https://github.com/wuji-technology/wuji-mjlab).
+
+| Policy | Training | Goals / world-min | Drops / world-min |
+|---|---|---|---|
+| Dex-Supermimic's released Hand 2 policy | 8,000 iterations, NVIDIA GPU | 13.59 / 13.97 | 1.66 / 2.46 |
+| `macmimic25` (this repository), one run | **25 min**, M4 Pro | **14.98 / 15.02** | **1.24 / 1.41** |
+| `macmimic30`, mean of 4 seeds | 30 min, M4 Pro | 13.93 / 14.02 | 1.30 / 1.51 |
+
+- Both policies are scored by the same evaluator in this simulator (Dex-Supermimic's protocol: 64 worlds x 40 s at the
+  final curriculum level, two evaluation seeds shown as seed 0 / seed 1); the released policy scores the same in
+  Dex-Supermimic's own evaluator. Per-seed results and the protocol: [RESULTS.md](RESULTS.md#wuji-hand-in-hand-cube-reorientation).
+- Each run trained alone on the Mac for exactly 25 (30) minutes of wall-clock time. `macmimic25` was run on one seed;
+  runs differ mostly in when the policy starts reaching goals, and at 30 minutes one of four seeds reached only ~80 %
+  of the release's goal rate, so another seed may fall short at 25 minutes.
+- How it got from 2.9 hours to 25 minutes, with every variant that did not help:
+  [docs/dex_hillclimb.md](docs/dex_hillclimb.md).
+
+```bash
+bash tools/download_dex_assets.sh                     # Wuji Hand 2 model + cube -> data/dex/ (not redistributed)
+uv run python -m supermimic_mlx.dex.train --preset macmimic25 --max_hours 0.4167 --seed 0 --log_dir logs/dex/macmimic25_s0
+uv run python -m supermimic_mlx.dex.evaluate --ckpt logs/dex/macmimic25_s0/ckpt_<last iteration> --envs 64 --steps 2000
+uv run python tools/render_dex.py --ckpt logs/dex/macmimic25_s0/ckpt_<last iteration> --world 2 --distance 0.33 --out hand.mp4
+```
 
 ## Quickstart
 
@@ -129,6 +164,12 @@ uv run python tools/render.py --ckpt logs/macmimic_s0/ckpt_001400 --clip dance1_
 
 `python -m supermimic_mlx.evaluate --watch` evaluates checkpoints while a run trains (it slows the run down).
 
+Checkpoints prune themselves: after each save (training) and each evaluation, the weights of every policy checkpoint
+except the newest, the best evaluated ones (fewest failed clips then highest return, and highest return alone) and
+those not yet evaluated are deleted (the evaluator prunes only on a standard run: every checkpoint, all clips, MuJoCo). Metadata and evaluation results (`eval.csv`, `ckpt_*_eval.json`) stay, so `tools/time_to_target.py` still
+sees every checkpoint. `--keep_all_ckpts` (training and evaluation) keeps everything, e.g. to render an intermediate
+checkpoint.
+
 ## What differs from upstream, and why
 
 - **Simulator backend.** CPU MuJoCo instead of MuJoCo Warp, with the same model, options (5 ms implicitfast,
@@ -166,9 +207,12 @@ src/supermimic_mlx/
   networks.py       world model, policy, critic      optim.py    Adam / Muon (torch semantics)
   buffer.py         replay buffer                    mirror.py   left-right mirror augmentation
   train.py          training (all presets)           evaluate.py checkpoint evaluation
+  dex/              the Wuji hand: scene, task model (mdp.py), events, batched simulator, MLX kinematics with a
+                    Metal kernel, world model / policy / critic learner, training (macmimic25, ...) and evaluation
 tools/              data download, MJCF, mjlab reference scene, env check, render, time to target,
-                    tracking metrics, failure diagnostics (probe_failmap.py, move_diag.py)
-docs/               project page (index.html, GitHub Pages) and the hill-climb record
+                    tracking metrics, failure diagnostics (probe_failmap.py, move_diag.py);
+                    the hand's asset download, reference scenes, checkpoint conversion and render_dex.py
+docs/               project page (index.html, GitHub Pages) and the hill-climb records (humanoid, hand)
 ```
 
 ## Attribution and licenses
@@ -179,7 +223,12 @@ Code: MIT. Ported from [BlinkMimic](https://github.com/fuyichen0725/blinkmimic) 
 ([HybridRobotics/supermimic](https://github.com/HybridRobotics/supermimic), Apache-2.0; Liao et al. 2026), BeyondMimic
 (reward, evaluation), SHAC / SuperTrack (learning through a differentiable model), Muon (Jordan et al. 2024; Liu et al.
 2025). Simulation: [MuJoCo](https://mujoco.org) (Apache-2.0), [mjlab](https://github.com/mujocolab/mjlab) for the
-reference scene. **Data:** LAFAN1 motions by Ubisoft La Forge, CC BY-NC-ND 4.0; G1 retargets and description by Unitree
+reference scene. **Hand:** task and method of [Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic) (reimplemented here; no
+code of it is included, its repository has no license); task definitions from Wuji's
+[wuji-mjlab](https://github.com/wuji-technology/wuji-mjlab) (Apache-2.0) and scene assembly as
+[mjlab](https://github.com/mujocolab/mjlab) (Apache-2.0); the Wuji Hand model
+([wuji-description](https://github.com/wuji-technology/wuji-description), MIT) and the cube are downloaded at setup, not
+redistributed. Details in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). **Data:** LAFAN1 motions by Ubisoft La Forge, CC BY-NC-ND 4.0; G1 retargets and description by Unitree
 (BSD-3-Clause), via the Hugging Face dataset `lvhaidong/LAFAN1_Retargeting_Dataset`. The data are not included;
 trained checkpoints and videos derived from LAFAN1 (including the media in `docs/assets/`) are for
 non-commercial research use only.

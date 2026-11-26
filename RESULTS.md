@@ -61,3 +61,59 @@ uv run python tools/eval_metrics.py logs/macmimic_s0/ckpt_001400 logs/macmimic_s
 `macmimic_v1` the same way, with `macmimic_v1` as the preset and the checkpoints of iterations 1700 and 2000.
 
 How the presets were found, with every rejected variant: [docs/macmimic_hillclimb.md](docs/macmimic_hillclimb.md).
+
+## Wuji hand: in-hand cube reorientation
+
+The task of [Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic) on Wuji's Hand 2, as Wuji's
+`WujiHand2_Reorient_50Hz` defines it: a 20-joint robot hand, its mount tilted at random each episode, turns a 5.4 cm
+cube in its palm to a random target orientation. A goal counts when the cube stays within 0.2 rad of the target for
+13 steps (0.26 s); 50 steps later the next target appears. Physical parameters (masses, friction, joint gains and
+damping, the cube's size) and encoder offsets are randomized, the cube is pushed at random, the observations are
+noisy, and an episode ends when the cube leaves the hand (or after 50 s).
+
+Evaluation: `python -m supermimic_mlx.dex.evaluate --ckpt <ckpt> --envs 64 --steps 2000 --seeds 0 1`, Dex-Supermimic's
+evaluator protocol in this simulator: 64 worlds x 2,000 control steps (40 s) at the final curriculum level, the
+training task's randomization, pushes and terminations, deterministic actions, two evaluation seeds (shown as seed 0
+/ seed 1). Goals and drops per world-minute. The reference is Dex-Supermimic's released Hand 2 policy
+(`model_hand2_reorient_8000`, 8,000 iterations on an NVIDIA GPU), scored by the same evaluator in this simulator;
+it scores the same in Dex-Supermimic's own evaluator (13.6-13.8 goals, 2.0-2.2 drops).
+
+| Policy | Training on the M4 Pro | Goals / world-min | Drops / world-min |
+|---|---|---|---|
+| Dex-Supermimic's released policy | (NVIDIA GPU) | 13.59 / 13.97 | 1.66 / 2.46 |
+| **`--preset macmimic25`, seed 0 (one run)** | **25.0 min** | **14.98 / 15.02** | **1.24 / 1.41** |
+| `--preset macmimic30`, mean of 4 seeds | 30.0 min | 13.93 / 14.02 | 1.30 / 1.51 |
+| `--preset macmimic`, seeds 0 / 1 | 2.9 h | 16.03 / 15.84, 13.85 / 13.29 | 1.43 / 1.52, 1.24 / 1.64 |
+
+Each `macmimic25` and `macmimic30` run trained alone on the Mac for exactly 25 / 30 minutes of wall-clock time
+(`--max_hours`; the checkpoints' own evaluations are not counted) and was then evaluated:
+
+| Seed | `macmimic25` (25 min): iterations, goals, drops | `macmimic30` (30 min): iterations, goals, drops |
+|---|---|---|
+| 0 | 2,187: 14.98 / 15.02, 1.24 / 1.41 | 2,258: 15.45 / 15.75, 1.34 / 1.52 |
+| 1 | not run | 2,260: 15.23 / 14.86, 1.29 / 1.57 |
+| 2 | not run | 2,256: 10.73 / 11.65, 1.17 / 1.48 |
+| 3 | not run | 2,257: 14.30 / 13.83, 1.41 / 1.48 |
+
+- `macmimic25` was run on one seed. Seeds differ most in when the policy starts to reach goals (±300 iterations):
+  at 30 minutes, `macmimic30`'s four seeds averaged the release's goal rate, but seed 2 reached only ~80 % of it, so
+  a 25-minute run on another seed may fall short.
+- `macmimic` (2.9 h) is Dex-Supermimic's method with this repository's first changes (a world model trained by Muon at
+  8x the step size, 3 updates per iteration, a policy batch of 4,096). `macmimic30` adds the hand's points and their
+  signed distances in the cube's frame as world-model inputs, the cube's 24-fold symmetry as augmentation, a 768-wide
+  world model, 2,048 starts x 6 world-model updates, collection noise 0.5, a 4x policy step with a policy average, and
+  the learner overlapped with the simulator. `macmimic25` adds two changes: the first episodes' ends spread over the
+  episode length (otherwise every world times out together near iteration 1,000, just as goals start), and the hand
+  kinematics as one Metal kernel with a closed-form gradient (the same values). With the GPU also started on each
+  piece of an update as soon as it is built (now for every preset), it runs 1.46 iterations per second where
+  `macmimic30` was verified at 1.25.
+- Everything is simulation; no policy here has run on a physical hand.
+
+Reproduce (assets first: `bash tools/download_dex_assets.sh`):
+
+```bash
+uv run python -m supermimic_mlx.dex.train --preset macmimic25 --max_hours 0.4167 --seed 0 --log_dir logs/dex/macmimic25_s0
+uv run python -m supermimic_mlx.dex.evaluate --ckpt logs/dex/macmimic25_s0/ckpt_<last iteration> --envs 64 --steps 2000 --seeds 0 1
+```
+
+How the presets were found, with every rejected variant and the profiles: [docs/dex_hillclimb.md](docs/dex_hillclimb.md).

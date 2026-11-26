@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MacMimic: humanoid motion tracking trained in 22 minutes on a MacBook</title>
-<meta name="description" content="MacMimic trains a whole-body motion-tracking policy for the Unitree G1 on Apple silicon: MuJoCo on the CPU, a differentiable world model in MLX on the GPU. 22 minutes to the benchmark target on a MacBook Pro, 2x faster than a BlinkMimic port on the same Mac. Open source, MIT.">
+<title>MacMimic: humanoid motion tracking in 22 minutes and in-hand manipulation in 25, on a MacBook</title>
+<meta name="description" content="MacMimic trains a whole-body motion-tracking policy for the Unitree G1 on Apple silicon: MuJoCo on the CPU, a differentiable world model in MLX on the GPU. 22 minutes to the benchmark target on a MacBook Pro, 2x faster than a BlinkMimic port on the same Mac. New: a Wuji robot hand learns in-hand cube reorientation in 25 minutes. Open source, MIT.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="MacMimic: a simulated humanoid learns 40 motions in 22 minutes on a MacBook">
 <meta property="og:description" content="Whole-body motion tracking for the Unitree G1, trained end to end on Apple silicon with MLX and MuJoCo. No CUDA, no cloud. Open source.">
@@ -161,6 +161,18 @@
   td code, p code, li code { font-size: 0.9em; }
   tr.group th { padding-top: 26px; color: var(--ink); font-size: 16px; font-weight: 750; }
 
+  /* the hand */
+  .newlink { margin: 22px 0 0; font-size: 15.5px; }
+  .newlink a { color: var(--ink); text-decoration: none; }
+  .newlink a:hover { text-decoration: underline; }
+  .newlink span {
+    display: inline-block; margin-right: 8px; padding: 2px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 700;
+    letter-spacing: 0.04em; text-transform: uppercase; background: var(--accent); color: #fff;
+  }
+  .hand figure { max-width: 760px; margin-bottom: 36px; }
+  .hand .screen video { aspect-ratio: 4 / 3; }
+  .hand .tablewrap { margin-bottom: 28px; }
+
   /* notes */
   .notes { margin: 0; padding-left: 1.1em; max-width: var(--measure); }
   .notes li { margin: 0 0 10px; }
@@ -207,6 +219,7 @@
   <header class="bar">
     <a class="mark" href="./">MacMimic</a>
     <nav aria-label="Primary">
+      <a href="#hand">Hand</a>
       <a href="#quickstart">Quickstart</a>
       <a href="https://github.com/air23zj/macmimic">GitHub</a>
     </nav>
@@ -223,6 +236,7 @@
           <a class="btn primary" href="https://github.com/air23zj/macmimic">View the code</a>
           <a class="btn" href="#quickstart">Train it yourself</a>
         </div>
+        <p class="newlink"><a href="#hand"><span>New</span> A robot hand learns to turn a cube in 25 minutes on the same Mac &rarr;</a></p>
       </div>
       <figure>
         <div class="screen">
@@ -412,6 +426,47 @@
       </ul>
     </section>
 
+    <section class="hand" aria-labelledby="hand">
+      <h2 id="hand">A dexterous hand, in 25 minutes</h2>
+      <p class="intro">The same MacBook also trains Wuji's 20-joint robot hand to turn a cube in its palm to any target
+        orientation, the in-hand task of <a href="https://github.com/CumulusAlpha/Dex-Supermimic">Dex-Supermimic</a>:
+        a goal counts when the cube stays within 0.2 rad (11&deg;) of the target for a quarter of a second, and then the
+        next target appears. The hand's mount is tilted at random, its masses, friction and motor gains are randomized,
+        the cube gets pushed, and the observations are noisy. After 25 minutes of training, a run of MacMimic's recipe
+        reaches more goals per minute than Dex-Supermimic's released policy and drops the cube less often.</p>
+      <figure>
+        <div class="screen">
+          <video id="hand-video" src="assets/hand.mp4" poster="assets/hand_poster.jpg" muted loop playsinline preload="metadata"
+            aria-label="The simulated Wuji hand turning a cube with coloured faces in its palm until it matches the translucent goal cube beside it; the goal cube flashes green when a goal is reached and then shows the next target."></video>
+        </div>
+        <figcaption>The policy after 25 minutes of training on the MacBook Pro (M4 Pro), under evaluation conditions, with
+          random pushes. The translucent cube shows the current target orientation and flashes green when the goal is
+          reached. This hand reaches 8 goals in these 24 seconds; over 64 hands the policy averages 15 per minute.</figcaption>
+      </figure>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Policy</th><th scope="col">Training</th><th scope="col">Goals per minute</th><th scope="col">Drops per minute</th></tr></thead>
+          <tbody>
+            <tr><td>Dex-Supermimic's released Hand 2 policy</td><td>8,000 iterations on an NVIDIA GPU</td><td>13.6 / 14.0</td><td>1.7 / 2.5</td></tr>
+            <tr><td><b>MacMimic hand (<code>macmimic25</code>), one run</b></td><td><b>25 minutes on the MacBook</b></td><td><b>15.0 / 15.0</b></td><td><b>1.2 / 1.4</b></td></tr>
+            <tr><td>MacMimic hand (<code>macmimic30</code>), mean of 4 runs</td><td>30 minutes on the MacBook</td><td>13.9 / 14.0</td><td>1.3 / 1.5</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul class="notes">
+        <li>Per simulated hand and minute, from 64 hands playing 40 seconds each at the final difficulty, on two evaluation
+          seeds (shown as first / second). Both policies are scored by the same evaluator in this repository's simulator;
+          the released policy scores the same in Dex-Supermimic's own evaluator.</li>
+        <li>Each run trained alone on the Mac for exactly 25 minutes. The runs differ mostly in when the policy starts to
+          reach goals. The 25-minute result is one run; at 30 minutes, four runs averaged the released policy's goal
+          rate, but one of them reached only about 80% of it, so another run may fall short at 25 minutes.</li>
+        <li>What made it fast, from 2.9 hours for the first working recipe: a world model fed the hand's finger points in
+          the cube's frame and trained with the cube's 24 rotational symmetries, a faster policy step, episodes that do
+          not all time out at once, and the hand's kinematics as one GPU kernel with a hand-derived gradient.
+          <a href="https://github.com/air23zj/macmimic/blob/main/docs/dex_hillclimb.md">Every experiment</a>.</li>
+      </ul>
+    </section>
+
     <section aria-labelledby="quickstart">
       <h2 id="quickstart">Train it yourself</h2>
       <div class="qs">
@@ -420,7 +475,13 @@ cd macmimic
 uv sync
 bash tools/download_data.sh   <span class="c"># motion clips and robot model</span>
 uv run python tools/urdf_to_mjcf.py
-bash scripts/train.sh macmimic logs/macmimic_s0 --seed 0</code></pre>
+bash scripts/train.sh macmimic logs/macmimic_s0 --seed 0
+
+<span class="c"># the hand: cube reorientation, 25 minutes</span>
+bash tools/download_dex_assets.sh
+uv run python -m supermimic_mlx.dex.train \
+  --preset macmimic25 --max_hours 0.4167 \
+  --log_dir logs/dex/macmimic25_s0</code></pre>
         <div>
           <p>You need a Mac with Apple silicon, <a href="https://docs.astral.sh/uv/">uv</a> and curl. The full 2,000
             iterations take about 30 minutes on an M4 Pro; the target is usually reached by iteration 1,400&ndash;1,500. Settings that
@@ -428,6 +489,8 @@ bash scripts/train.sh macmimic logs/macmimic_s0 --seed 0</code></pre>
             Mac you run on.</p>
           <p>The same repository trains SuperMimic, BlinkMimic and XMimic (<code>--preset</code>), evaluates checkpoints and
             renders videos like the one above.</p>
+          <p>The hand needs Wuji's hand model and cube, downloaded by the script (not redistributed here), and trains for
+            exactly 25 minutes with <code>--max_hours 0.4167</code>; <code>tools/render_dex.py</code> renders it.</p>
         </div>
       </div>
     </section>
@@ -439,6 +502,9 @@ bash scripts/train.sh macmimic logs/macmimic_s0 --seed 0</code></pre>
         <li><a href="https://github.com/HybridRobotics/supermimic">SuperMimic</a> <span>the method, Liao et al. 2026 (Apache-2.0)</span></li>
         <li><a href="https://github.com/nico-bohlinger/xmimic">XMimic</a> <span>running the simulator and the learner at the same time</span></li>
         <li><a href="https://github.com/zita-ch/supermimic_vibed">supermimic_vibed</a> and <a href="https://github.com/Huy-Quang-Dao/instantTrack">InstantTrack</a> <span>code BlinkMimic builds on (MIT)</span></li>
+        <li><a href="https://github.com/CumulusAlpha/Dex-Supermimic">Dex-Supermimic</a> <span>the hand task and method, reimplemented here</span></li>
+        <li><a href="https://github.com/wuji-technology/wuji-mjlab">wuji-mjlab</a> and <a href="https://github.com/wuji-technology/wuji-description">wuji-description</a> <span>the Wuji hand's task definitions (Apache-2.0) and model (MIT)</span></li>
+        <li><a href="https://github.com/mujocolab/mjlab">mjlab</a> <span>scene assembly the hand scene follows (Apache-2.0)</span></li>
         <li><a href="https://mujoco.org">MuJoCo</a> <span>physics simulation, on the CPU</span></li>
         <li><a href="https://github.com/ml-explore/mlx">MLX</a> <span>the world model, policy and critic, trained on the GPU</span></li>
         <li>LAFAN1 by Ubisoft La Forge, G1 by Unitree <span>motions (CC BY-NC-ND 4.0) and robot model (BSD-3-Clause)</span></li>
@@ -447,21 +513,30 @@ bash scripts/train.sh macmimic logs/macmimic_s0 --seed 0</code></pre>
   </main>
 
   <footer>
-    <p>Code under the MIT License. The motion data are downloaded at setup and not redistributed; videos and checkpoints
-      derived from LAFAN1 are for non-commercial research use.</p>
+    <p>Code under the MIT License. The motion data and the Wuji hand model are downloaded at setup and not
+      redistributed; videos and checkpoints derived from LAFAN1 are for non-commercial research use.</p>
     <p><a href="https://github.com/air23zj/macmimic">github.com/air23zj/macmimic</a></p>
   </footer>
 </div>
 
 <script>
-  // The hero video plays muted in a loop, unless the viewer asked for reduced motion.
+  // The videos play muted in a loop, unless the viewer asked for reduced motion; the hand's only while it is on screen.
   (function () {
-    var v = document.getElementById("hero-video");
     var still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (still) { v.controls = true; v.removeAttribute("loop"); return; }
-    v.autoplay = true;
-    var p = v.play();
-    if (p && p.catch) p.catch(function () { v.controls = true; });
+    ["hero-video", "hand-video"].forEach(function (id) {
+      var v = document.getElementById(id);
+      if (!v) return;
+      if (still) { v.controls = true; v.removeAttribute("loop"); return; }
+      function play() { var p = v.play(); if (p && p.catch) p.catch(function () { v.controls = true; }); }
+      if (id === "hand-video" && "IntersectionObserver" in window) {
+        new IntersectionObserver(function (es) {
+          es.forEach(function (e) { if (e.isIntersecting) play(); else v.pause(); });
+        }, { threshold: 0.25 }).observe(v);
+        return;
+      }
+      v.autoplay = true;
+      play();
+    });
   })();
 
   // Chart tooltips on hover and keyboard focus.
