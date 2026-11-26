@@ -1,0 +1,587 @@
+"""Training of the Wuji Hand 2 cube-reorientation task on Apple silicon (the hand SuperMimic variant, MLX).
+
+    python -m supermimic_mlx.dex.train --preset dexsupermimic --log_dir logs/dex/dsm_s0 --seed 0
+    python -m supermimic_mlx.dex.train --preset macmimic --log_dir logs/dex/mm_s0 --seed 0
+
+Presets:
+- dexsupermimic: Dex-Supermimic's recipe (its code defaults and the released checkpoints' stored configs): 1024
+  worlds, 0.4 updates per simulator step, world model 3 x 2048 with 10 updates of 2048 8-step windows per iteration
+  (25 % near failures), policy from iteration 500 on 1024 x 32 imagined steps, learned termination from 800,
+  critic 5 x 4, Adam at 2e-4 with a cosine decay over 250,000 iterations, 8,000 iterations.
+- macmimic: MacMimic's techniques that carry over to the hand (docs/superpowers/specs/2026-11-20-dex-supermimic-port-
+  design.md, section 6): world model 3 x 1024 with Muon at 8x the step size and 3 updates per iteration (the policy
+  keeps upstream's Adam), no world-model-only warm-up, bf16 LayerNorm, and a policy batch of 4,096 imagined starts
+  (one batch of 1,024 gives a gradient that is mostly noise; 4x the batch costs 2.1x the iteration time).
+Every preset value can be overridden by its flag. Checkpoints are evaluated as they are written (supermimic_mlx.dex.
+evaluate, 64 worlds) and pruned like the humanoid runs' (newest, best, not yet evaluated).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import time
+
+import mlx.core as mx
+import numpy as np
+from mlx.utils import tree_map
+
+from .. import hw, networks
+from ..checkpoint import load_tree, prune_checkpoints, save_tree
+from ..optim import flat, unflat
+from . import kinematics
+from .buffer import DexReplay
+from .learner import AUX_DIM, MEM_DIM, NJ, Learner, LearnerCfg, cosine_lr, cube_rotations
+from .networks import Actor
+
+PRESETS = {
+    "dexsupermimic": dict(),
+    # the policy stays on upstream's Adam at 2e-4: Muon at the same step size moves weights ~5x less (its update is
+    # scaled to 0.2 x lr RMS), and a 45-min probe with it learned to hold the cube but barely to turn it (2026-11-21)
+    # a policy batch of 4,096: 16.0 / 15.8 goals and 1.4 / 1.5 drops per world-minute in 2.9 h (release 13.6 / 14.0 and
+    # 1.7 / 2.5); at 1,024 the same recipe reached 8.0 / 8.5 goals (2026-11-23)
+    # (it was measured with the termination head's true branch on the next memory, a deviation from upstream found later)
+    "macmimic": dict(wm_hidden="1024,1024,1024", wm_batches=3, wm_lr_mult=8.0, wm_opt="muon", wm_only_iters=0, ln_bf16=True,
+                     pi_batch=4096, head_true_memory="next"),
+    # the 30-minute recipe (docs/dex_hillclimb.md, 2026-11-25): 2,048 starts x 6 world-model updates, collection noise
+    # 0.5, the cube's 24-fold symmetry as augmentation, the hand's points + their signed distances in the cube's frame
+    # as world-model inputs, a 768-wide world model (1.24 it/s solo on the M4 Pro: ~2,230 iterations in 30 minutes),
+    # a 4x actor step with a policy average, the learner overlapped with collection
+    "macmimic30": dict(wm_hidden="768,768,768", wm_batches=6, wm_lr_mult=8.0, wm_opt="muon", wm_only_iters=0, ln_bf16=True,
+                       pi_batch=2048, head_true_memory="next", action_noise=0.5, wm_cube_sym=True, wm_hand_geom=True,
+                       wm_hand_sdf=True, pi_lr_mult=4.0, overlap=True, critic_rows=8192, pi_ema=0.99, precision="bf16"),
+}
+# the 25-minute recipe (docs/dex_hillclimb.md, 2026-11-26): macmimic30 with the first episodes' ends spread over the
+# episode length (no wave of simultaneous timeouts at the takeoff) and the hand kinematics as one Metal kernel with
+# a closed-form gradient (the same values; 1.46 it/s solo on the M4 Pro: ~2,190 iterations in 25 minutes)
+PRESETS["macmimic25"] = dict(PRESETS["macmimic30"], stagger_starts=True, fk_grad="analytic")
+
+
+def parse(argv=None):
+    p = argparse.ArgumentParser()
+    a = p.add_argument
+    a("--preset", default="dexsupermimic", choices=sorted(PRESETS))
+    a("--log_dir", default="logs/dex/run")
+    a("--seed", type=int, default=0)
+    a("--num_envs", type=int, default=1024)
+    a("--iterations", type=int, default=8000)
+    a("--max_hours", type=float, default=None)
+    a("--init_from", default=None, help="a run's last.* (or any full learner checkpoint): start --init_parts from it "
+      "(diagnostic: e.g. a finished run's world model under a policy trained from scratch)")
+    a("--init_parts", default="wm,fail", help="with --init_from: comma-separated parts among pi, wm, fail, critic")
+    a("--stop_after", type=int, default=None, help="stop (with a checkpoint) after this many iterations; the schedules "
+      "still follow --iterations, so a short run tracks the start of a full one")
+    a("--buffer_steps", type=int, default=1000)
+    a("--warmup_steps", type=int, default=64)
+    a("--utd", type=float, default=0.4)
+    a("--wm_hidden", default="2048,2048,2048")
+    a("--wm_batches", type=int, default=10)
+    a("--wm_batch", type=int, default=2048)
+    a("--wm_window", type=int, default=8)
+    a("--wm_failure_frac", type=float, default=0.25)
+    a("--wm_failure_horizon", type=int, default=16)
+    a("--wm_only_iters", type=int, default=500)
+    a("--failure_warmup_iters", type=int, default=300)
+    a("--wm_lr_mult", type=float, default=1.0)
+    a("--pi_lr_mult", type=float, default=1.0)
+    a("--critic_lr_mult", type=float, default=1.0)
+    a("--pi_lr_end_mult", type=float, default=None, help="the actor's step multiplier falls linearly from --pi_lr_mult to "
+      "this between --pi_lr_decay_from and --pi_lr_decay_to (the world model, head and critic keep theirs; default: no schedule)")
+    a("--pi_lr_decay_from", type=int, default=0)
+    a("--pi_lr_decay_to", type=int, default=1)
+    a("--imag_obs_noise", default="full", choices=["full", "no_outliers", "off"], help="the policy observation's "
+      "corruption in imagination: all of it (upstream), without the 2 %% cube outliers, or none (the simulator keeps all)")
+    a("--pi_batch", type=int, default=1024)
+    a("--fk_grad", default="autodiff", choices=["autodiff", "analytic"], help="the hand kinematics' gradient: autodiff "
+      "through the level recursion, or its closed form (the same values to float rounding, far fewer kernels)")
+    a("--imag_goal_frac", type=float, default=0.0, help="this fraction of the imagined starts gets a new goal within "
+      "--imag_goal_max rad of the cube's orientation (success timers cleared; the world model never sees the goal)")
+    a("--imag_goal_max", type=float, default=1.0)
+    a("--pi_steps", type=int, default=1, help="policy + critic updates per iteration, each on fresh imagined starts")
+    a("--failure_clip", type=float, default=0.1, help="cap on the termination head's probability in imagination "
+      "(Dex-Supermimic: 0.1); higher = imagined failures cost more")
+    a("--act_grad_clip", type=float, default=0.0, help="clip each start's gradient at its action, per imagined step, to "
+      "this many times the batch median (0: off, upstream)")
+    a("--horizon", type=int, default=32)
+    a("--pi_lam", type=float, default=1.0, help="the actor's objective: 1 = the horizon's return + its end value "
+      "(upstream); < 1 = the critic's lambda-return with this lambda (the value enters at every imagined step)")
+    a("--critic_epochs", type=int, default=5)
+    a("--critic_minibatches", type=int, default=4)
+    a("--critic_rows", type=int, default=0, help="rows per critic minibatch (0: horizon x pi_batch / critic_minibatches)")
+    a("--lr", type=float, default=2e-4)
+    a("--lr_decay_iters", type=int, default=250_000)
+    a("--lr_final_ratio", type=float, default=0.03)
+    a("--action_noise", type=float, default=0.1)
+    a("--action_noise_spread", type=float, default=0.0, help="each training world's action noise is --action_noise times "
+      "a fixed factor spaced evenly over [1 - s, 1 + s] (shuffled over the worlds; mean unchanged); 0 = one level")
+    a("--action_noise_rho", type=float, default=0.0, help="the collection noise as an AR(1) process per world and joint "
+      "with this lag-1 correlation (stationary std unchanged; 0 = white noise, the same draws as without the flag)")
+    a("--action_noise_end", type=float, default=None, help="the collection noise falls linearly from --action_noise to this by "
+      "--action_noise_decay_to (default: constant)")
+    a("--action_noise_decay_to", type=int, default=1)
+    a("--late_from", type=int, default=0, help="from this iteration on (0: never), the policy update uses --late_pi_batch "
+      "starts and --late_critic_epochs, the world model --late_wm_batches updates and the termination head --late_head_every "
+      "(each default: unchanged)")
+    a("--late_pi_batch", type=int, default=None)
+    a("--late_wm_batches", type=int, default=None)
+    a("--late_critic_epochs", type=int, default=None)
+    a("--late_head_every", type=int, default=None)
+    a("--pi_ema", type=float, default=0.0, help="Polyak average of the actor's weights (decay per policy update; 0: off): "
+      "checkpoints store and evaluate it, training goes on with the live actor")
+    a("--pi_opt", default="adam", choices=["adam", "muon"])
+    a("--pi_muon_scale", type=float, default=0.2, help="with --pi_opt muon: the hidden matrices' update RMS per unit "
+      "step size (the other actor parameters keep Adam at the same step size)")
+    a("--pi_beta1", type=float, default=0.9, help="the actor's Adam beta1 (Dex-Supermimic: 0.9)")
+    a("--pi_beta2", type=float, default=0.95, help="the actor's Adam beta2 (Dex-Supermimic: 0.95; 0.999 = Adam's default)")
+    a("--wm_opt", default="adam", choices=["adam", "muon"])
+    a("--start_recent", type=int, default=0, help="imagined starts from the newest this many simulator steps of the replay "
+      "(0: the whole buffer, upstream); the world model keeps sampling all of it")
+    a("--wm_hand_geom", action="store_true", help="the world model also gets the hand's points (cage bodies, fingertips) "
+      "in the cube's body frame (learner.hand_in_cube)")
+    a("--wm_geom_reuse_fk", action="store_true", help="with --wm_hand_geom: the world-model window's later steps reuse the "
+      "termination head's kinematics of the previous predicted state (stop-gradient) instead of a pass of their own")
+    a("--wm_hand_sdf", action="store_true", help="with --wm_hand_geom: also each hand point's signed distance to the "
+      "cube's box (learner.box_sdf)")
+    a("--wm_hand_vel", action="store_true", help="with --wm_hand_geom: also each hand point's velocity relative to the "
+      "cube in the cube's frame (learner.hand_vel_in_cube)")
+    a("--wm_kin_prior", action="store_true", help="the world model's joint-angle, cube-position and cube-rotation changes "
+      "are the kinematic integral of its predicted velocities plus a learned residual (networks.kinematic_delta)")
+    a("--wm_geom_sg", action="store_true", help="with --wm_hand_geom: world-model training takes no gradient through the "
+      "hand kinematics of its predicted states (the states themselves keep theirs); imagination is unchanged")
+    a("--head_every", type=int, default=1, help="the termination head trains on every k-th world-model batch only (the "
+      "last of an iteration's batches always); 1 = every batch (upstream)")
+    a("--stagger_starts", action="store_true", help="the training worlds' first episodes end at a uniform 1..max steps "
+      "(later ones at the full length), so their ages spread out instead of every world timing out together "
+      "(upstream: all start together)")
+    a("--wm_gravity", action="store_true", help="the world model also gets gravity in the palm frame (the mount's pitch is "
+      "drawn per episode; palm-frame states alone do not show it; Dex-Supermimic: off)")
+    a("--wm_cube_sym", action="store_true", help="world-model training windows relabel the cube's body axes by one of its 24 "
+      "rotations each (R -> R S): the box cube's physics is symmetric (equal sides, isotropic inertia, one friction; "
+      "up to the hidden +-3 mm COM offset), so each window stands for 24")
+    a("--wm_wd", type=float, default=0.0, help="with --wm_opt muon: decoupled weight decay p <- p (1 - lr wd) of the world "
+      "model's hidden matrices (0: none, upstream); lr includes --wm_lr_mult")
+    a("--precision", default="auto", choices=["auto", "bf16", "fp32"])
+    a("--ln_bf16", action="store_true")
+    a("--hard_task", action="store_true", help="imagination with the simulator's hard goal / cage logic (upstream: soft)")
+    a("--exact_com", action="store_true", help="exact rigid-body physics of the randomized cube COM (upstream: off)")
+    a("--release_layout", action="store_true", help="the released checkpoints' layout (upstream's first commit): per-geom "
+      "friction + gains as the simulator context (106), 3 DR ratios in the critic frame, a 512-256-128 critic")
+    a("--head_true_memory", default="recorded", choices=["recorded", "next"], help="the termination head's true training "
+      "branch: x1 with the recorded (pre-step) memory (Dex-Supermimic) or with the next memory recursed on x1")
+    a("--holdout_every", type=int, default=50)
+    a("--log_every", type=int, default=50)
+    a("--ckpt_every", type=int, default=500)
+    a("--eval_envs", type=int, default=64)
+    a("--eval_steps", type=int, default=1500)
+    a("--keep_all_ckpts", action="store_true")
+    a("--profile", action="store_true")
+    a("--overlap", action=argparse.BooleanOptionalAction, default=False,
+      help="actor | learner: iteration i's world-model and policy updates run on a learner thread (own GPU stream) on "
+           "the buffer up to i - 1 while the simulator collects with the actor of i - 1; the normalizer updates of the "
+           "collection are applied afterwards (the humanoid trainer's --overlap)")
+    a("--sim_threads", type=int, default=None)
+    args = p.parse_args(argv)
+    unset = object()  # argparse leaves a name already in the namespace alone unless the command line sets it
+    given = {k for k, v in vars(p.parse_args(argv, argparse.Namespace(**dict.fromkeys(vars(args), unset)))).items() if v is not unset}
+    for k, v in PRESETS[args.preset].items():  # a preset sets what the command line left out
+        if k not in given:
+            setattr(args, k, v)
+    return args
+
+
+def _late(it: int, args) -> bool:
+    return args.late_from > 0 and it >= args.late_from
+
+
+def pi_batch_at(it: int, args) -> int:
+    """The policy update's number of starts at iteration ``it`` (--late_pi_batch from --late_from on)."""
+    return args.late_pi_batch if _late(it, args) and args.late_pi_batch else args.pi_batch
+
+
+def wm_batches_at(it: int, args) -> int:
+    """The world model's updates at iteration ``it`` (--late_wm_batches from --late_from on)."""
+    return args.late_wm_batches if _late(it, args) and args.late_wm_batches else args.wm_batches
+
+
+def critic_epochs_at(it: int, args) -> int:
+    """The critic's epochs at iteration ``it`` (--late_critic_epochs from --late_from on)."""
+    return args.late_critic_epochs if _late(it, args) and args.late_critic_epochs else args.critic_epochs
+
+
+def head_every_at(it: int, args) -> int:
+    """The termination head's batch interval at iteration ``it`` (--late_head_every from --late_from on)."""
+    return args.late_head_every if _late(it, args) and args.late_head_every else args.head_every
+
+
+def noise_factors(n: int, spread: float, seed: int) -> mx.array:
+    """--action_noise_spread: per-world factors on the action noise, evenly spaced over [1 - spread, 1 + spread] and
+    shuffled over the worlds (n, 1); all ones without a spread (the same draws as without the flag)."""
+    if spread <= 0:
+        return mx.array(1.0)
+    f = np.linspace(1.0 - spread, 1.0 + spread, n, dtype=np.float32)
+    return mx.array(np.random.default_rng(seed + 11).permutation(f)[:, None])
+
+
+def ar1_noise(prev: mx.array | None, rho: float, shape) -> mx.array:
+    """--action_noise_rho: the collection's unit noise as an AR(1) process per world and joint, e_t = rho e_(t-1) +
+    sqrt(1 - rho^2) n_t: the stationary std stays 1 (white noise's marginal) and lag k correlates rho^k, so the
+    targets' EMA filter passes more of it (white noise at 50 Hz mostly averages out there). rho 0: white noise."""
+    n = mx.random.normal(shape)
+    if rho <= 0 or prev is None:
+        return n
+    return rho * prev + math.sqrt(1.0 - rho * rho) * n
+
+
+def action_noise_at(it: int, args) -> float:
+    """The collection's action noise at iteration ``it``."""
+    if args.action_noise_end is None:
+        return args.action_noise
+    f = min(max(it / max(args.action_noise_decay_to, 1), 0.0), 1.0)
+    return (1.0 - f) * args.action_noise + f * args.action_noise_end
+
+
+def pi_lr_scale(it: int, args) -> float:
+    """The actor's step-size factor at iteration ``it`` (1 without --pi_lr_end_mult)."""
+    if args.pi_lr_end_mult is None:
+        return 1.0
+    f = min(max((it - args.pi_lr_decay_from) / max(args.pi_lr_decay_to - args.pi_lr_decay_from, 1), 0.0), 1.0)
+    return (args.pi_lr_mult + f * (args.pi_lr_end_mult - args.pi_lr_mult)) / args.pi_lr_mult
+
+
+def fields(N: int) -> dict:
+    f32, b = np.float32, np.bool_
+    return {"x": ((58,), f32), "x1": ((58,), f32), "push": ((58,), f32), "u": ((20,), f32), "c": ((20,), f32),
+            "action": ((20,), f32), "m": ((MEM_DIM,), f32), "aux": ((AUX_DIM,), f32), "hist": ((3, 69), f32),
+            "contact": ((32,), f32), "reward": ((), f32), "terminated": ((), b), "done": ((), b), "valid": ((), b)}  # fmt: skip
+
+
+def main(argv=None):
+    args = parse(argv)
+    os.makedirs(args.log_dir, exist_ok=True)
+    info = hw.detect()
+    if args.precision == "auto":
+        args.precision = "bf16" if hw.matmul_tflops(mx.bfloat16) >= 0.95 * hw.matmul_tflops(mx.float32) else "fp32"
+    if args.precision == "bf16":
+        networks.set_compute_dtype(mx.bfloat16)
+    networks.set_ln_lowp(args.ln_bf16)
+    kinematics.set_analytic_vjp(args.fk_grad == "analytic")
+    try:
+        if info.get("max_recommended_working_set_size"):
+            mx.set_wired_limit(int(info["max_recommended_working_set_size"]))
+    except Exception:
+        pass
+    json.dump(vars(args) | {"hw": {k: v for k, v in info.items() if isinstance(v, (int, float, str))}}, open(os.path.join(args.log_dir, "args.json"), "w"), indent=1)
+    print(f"[dex] {args.preset}: {args.num_envs} worlds, WM {args.wm_hidden} x {args.wm_batches} updates, {args.precision}", flush=True)
+
+    from .sim import DexEnv
+
+    max_common = args.warmup_steps + int(args.iterations / args.utd)
+    env = DexEnv(args.num_envs, seed=args.seed, max_common_steps=max_common, nthread=args.sim_threads, exact_com=args.exact_com, stagger_starts=args.stagger_starts,
+                 release_layout=args.release_layout)  # fmt: skip
+    lcfg = LearnerCfg(wm_hidden=tuple(int(h) for h in args.wm_hidden.split(",")), wm_window=args.wm_window, wm_batch=args.wm_batch,
+                      pi_batch=args.pi_batch, horizon=args.horizon, critic_epochs=args.critic_epochs,
+                      critic_minibatches=args.critic_minibatches, critic_rows=args.critic_rows, lr=args.lr, wm_lr_mult=args.wm_lr_mult, pi_lr_mult=args.pi_lr_mult, critic_lr_mult=args.critic_lr_mult, pi_lam=args.pi_lam, imag_obs_noise=args.imag_obs_noise != "off", imag_obs_outliers=args.imag_obs_noise == "full",
+                      pi_opt=args.pi_opt, wm_opt=args.wm_opt, wm_wd=args.wm_wd, wm_gravity=args.wm_gravity, wm_hand_geom=args.wm_hand_geom, wm_geom_reuse_fk=args.wm_geom_reuse_fk, wm_hand_sdf=args.wm_hand_sdf, wm_hand_vel=args.wm_hand_vel, wm_kin_prior=args.wm_kin_prior, wm_geom_sg=args.wm_geom_sg, soft_task=not args.hard_task, pi_beta1=args.pi_beta1, pi_muon_scale=args.pi_muon_scale, pi_beta2=args.pi_beta2,
+                      head_true_memory=args.head_true_memory, act_grad_clip=args.act_grad_clip, failure_clip=args.failure_clip,
+                      imag_goal_frac=args.imag_goal_frac, imag_goal_max=args.imag_goal_max,
+                      **({"critic_hidden": (512, 256, 128)} if args.release_layout else {}))  # fmt: skip
+    L = Learner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
+    if args.init_from:
+        tree = load_tree(args.init_from)
+        mods = {"pi": L.actor, "wm": L.wm, "fail": L.fail, "critic": L.critic}
+        for part in args.init_parts.split(","):
+            mods[part].update(unflat(tree[part]))
+        print(f"[dex] {args.init_parts} from {args.init_from}", flush=True)
+    buf = DexReplay(args.buffer_steps, args.num_envs, fields(args.num_envs), seed=args.seed)
+    rng = np.random.default_rng(args.seed + 1)
+    hold_rng = np.random.default_rng(args.seed + 2)  # the logged hold-out loss's draws, apart from training's
+    xi_np, bias_np = env.xi, env.bias
+    rows = buf.train_envs  # held-out worlds never feed training statistics
+    xi_train = mx.array(xi_np[rows])
+    norm_keys = ("x", "x1", "u", "m", "aux", "action", "c", "contact")
+
+    def _norms(*a):
+        """The world model's and the termination head's normalizers, from the training worlds' real transitions as
+        they are collected (Learner.update_norms)."""
+        L.update_norms(*a)
+        return mx.array(0.0)
+
+    _norms_update = mx.compile(_norms, inputs=[L.wm.state, L.fail.state], outputs=[L.wm.state, L.fail.state])
+    # --overlap: the collection's actor, a snapshot of the learner's (parameters and input normalizer) taken before
+    # each learner job; its normalizer takes the collection's observations and is handed back after the job
+    ACT = Actor(L.actor.norm.mean.shape[0], NJ) if args.overlap else None
+    act_snap = mx.compile(lambda o: ACT(o), inputs=[ACT.state], outputs=[]) if args.overlap else None
+
+    noise_mult = noise_factors(args.num_envs, args.action_noise_spread, args.seed)
+    eps = [None]  # --action_noise_rho: the noise process's last value
+
+    def collect(n_steps: int, noise: float, stats: dict, deferred: list | None = None):
+        """n_steps simulator steps. ``deferred`` (--overlap): act with the snapshot ACT and append the world-model /
+        termination-head normalizer inputs to the list instead of applying them (the learner reads those norms)."""
+        pi = L.actor if deferred is None else ACT
+        for _ in range(n_steps):
+            h = env.obs_history()
+            flat_obs = env.task.flatten_history(h)
+            pi.norm.update(flat_obs)
+            a = L.act(flat_obs) if deferred is None else act_snap(flat_obs)
+            if noise > 0:
+                eps[0] = ar1_noise(eps[0], args.action_noise_rho, a.shape)
+                if args.action_noise_rho > 0:
+                    mx.eval(eps[0])
+                a = mx.clip(a + noise * noise_mult * eps[0], -1.0, 1.0)
+            rec, info_ = env.step(a)
+            buf.add(rec)
+            ok = mx.array(bool(rec["valid"][rows].all()))
+            norm_in = (*(mx.array(rec[k][rows]) for k in norm_keys), xi_train, ok)
+            if deferred is None:
+                mx.eval(_norms_update(*norm_in), L.wm.state, L.fail.state)
+            else:
+                deferred.append(norm_in)
+            stats["reward"].append(info_["reward"])
+            if info_["ended"]:
+                stats["ep_goals"].extend(info_["episode_goals"].tolist()), stats["ep_len"].extend(info_["episode_len"].tolist())
+                stats["drops"].extend(info_["drops"].tolist())
+            mx.eval(pi.state)
+
+    def to_mx(w: dict) -> dict:
+        out = {k: mx.array(v) for k, v in w.items() if k != "env"}
+        out["xi"] = mx.array(xi_np[w["env"]])
+        if "hist" in out:
+            out["bias"] = mx.array(bias_np[w["env"]])
+        out.update({k: out[k].astype(mx.float32) for k in ("terminated",) if k in out})
+        return out
+
+    cube_rots, sym_rng = cube_rotations(), np.random.default_rng(args.seed + 3)
+
+    def wm_sample() -> dict:
+        w = buf.sample(args.wm_batch, args.wm_window, failure_frac=args.wm_failure_frac, failure_horizon=args.wm_failure_horizon,
+                       keys=["x", "x1", "push", "u", "c", "action", "m", "aux", "contact", "terminated"])  # fmt: skip
+        if args.wm_cube_sym:  # one of the cube's 24 rotations per window relabels its body axes
+            w["sym"] = cube_rots[sym_rng.integers(0, len(cube_rots), args.wm_batch)]
+        return w
+
+    def learner_inputs(i: int) -> dict:
+        """--overlap: iteration i's world-model batches and policy starts, materialized (MLX streams are per thread)."""
+        wm_in = [to_mx(wm_sample()) for _ in range(wm_batches_at(i, args))]
+        starts, push_scale = None, 0.0
+        if i >= args.wm_only_iters:
+            starts = [to_mx(buf.sample_starts(pi_batch_at(i, args), ["x", "m", "aux", "hist"], recent=args.start_recent)) for _ in range(args.pi_steps)]
+            push_scale = env.events.linear_progress(env.step_counter) * env.events.curriculum.adaptive.scale
+        mx.eval(wm_in, starts if starts is not None else [])
+        return {"it": i, "wm": wm_in, "starts": starts, "push": push_scale}
+
+    pre = None
+    mx.eval(L.state)  # --overlap: the learner thread cannot evaluate arrays left lazy on this thread's stream
+    EMA = None  # --pi_ema: the averaged actor (its input normalizer follows the live one's)
+    if args.pi_ema > 0:
+        EMA = Actor(L.actor.norm.mean.shape[0], NJ)
+        EMA.update(L.actor.parameters())
+        mx.eval(EMA.parameters())
+
+    def ema_update():
+        d = args.pi_ema
+        EMA.update(tree_map(lambda e, p_: d * e + (1 - d) * p_, EMA.trainable_parameters(), L.actor.trainable_parameters()))
+        EMA.norm.mean, EMA.norm.var, EMA.norm.count = L.actor.norm.mean, L.actor.norm.var, L.actor.norm.count
+        mx.eval(EMA.parameters())
+
+    LEARNER = LearnerThread(args.seed + 101) if args.overlap else None
+    stats = {"reward": [], "ep_goals": [], "ep_len": [], "drops": []}
+    t_start = time.time()
+    collect(max(args.warmup_steps, args.wm_window), args.action_noise, stats)
+    log_path = os.path.join(args.log_dir, "train_log.csv")
+    log_f = open(log_path, "w")
+    cols = ["iteration", "wall_h", "sim_steps", "wm_loss", "fail_loss", "wm_holdout", "pi_loss", "v_loss", "imag_survival", "sim_reward",
+            "ep_goals", "ep_len", "drop_frac", "curr_adaptive", "lr", "it_per_s", "ms_collect", "ms_wm", "ms_pi"]  # fmt: skip
+    log_f.write(",".join(cols) + "\n")
+    tm = {"collect": 0.0, "wm": 0.0, "pi": 0.0}
+    acc, it_t0, last, eval_s = 0.0, time.time(), {}, [0.0]
+    eval_csv = os.path.join(args.log_dir, "eval.csv")
+    if not os.path.exists(eval_csv):
+        open(eval_csv, "w").write("iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed,goals_per_world_minute,drops_per_world_minute,angle_rad_mean\n")
+    for it in range(args.iterations):
+        lr = cosine_lr(it, args.lr, args.lr_decay_iters, args.lr_final_ratio)
+        acc += 1.0 / args.utd
+        n = int(acc)
+        acc -= n
+        switch = args.wm_only_iters + args.failure_warmup_iters
+        if not args.overlap:  # upstream's order: collect, world-model updates, policy + critic update
+            t = time.time()
+            collect(n, action_noise_at(it, args), stats)
+            tm["collect"] += time.time() - t
+            t = time.time()
+            nb, he = wm_batches_at(it, args), head_every_at(it, args)
+            for k in range(nb):
+                wm_loss, fail_loss = L.wm_update(to_mx(wm_sample()), lr, head=(nb - 1 - k) % he == 0)
+            if args.profile:
+                mx.eval(wm_loss, fail_loss)
+            tm["wm"] += time.time() - t
+            t = time.time()
+            if it >= args.wm_only_iters:
+                L.use_fail = mx.array(1.0 if it >= switch else 0.0)
+                push_scale = env.events.linear_progress(env.step_counter) * env.events.curriculum.adaptive.scale
+                for _ in range(args.pi_steps):
+                    s = to_mx(buf.sample_starts(pi_batch_at(it, args), ["x", "m", "aux", "hist"], recent=args.start_recent))
+                    pi_loss, v_loss, surv = L.policy_update(s, lr, push_scale, rng, pi_lr_scale(it, args), critic_epochs_at(it, args))
+                    if args.pi_steps > 1:
+                        mx.eval(pi_loss, v_loss, surv, L.state)  # one update's graph at a time
+                last.update(pi_loss=pi_loss, v_loss=v_loss, surv=surv)
+            # the learner state too: the losses do not depend on the updated weights, and MLX would otherwise leave the
+            # backward passes pending until the next collection's first action (and bill them to "collect")
+            mx.eval(wm_loss, fail_loss, *last.values(), L.state)
+            tm["pi"] += time.time() - t
+        else:  # actor | learner (ms_wm: sampling, plus the learner on serial iterations; ms_pi: the wait after collecting)
+            t = time.time()
+            inp = pre if pre is not None and pre["it"] == it else learner_inputs(it)
+            pre = None
+            wm_in, starts, push_scale = inp["wm"], inp["starts"], inp["push"]
+            if it >= args.wm_only_iters:
+                L.use_fail = mx.array(1.0 if it >= switch else 0.0)
+            ACT.update(L.actor.parameters())
+
+            def job(wm_in=wm_in, starts=starts, lr=lr, push_scale=push_scale, pis=pi_lr_scale(it, args),
+                    he=head_every_at(it, args), ce=critic_epochs_at(it, args)):
+                for k, w in enumerate(wm_in):
+                    wl, fl = L.wm_update(w, lr, head=(len(wm_in) - 1 - k) % he == 0)
+                    mx.async_eval(wl, fl, L.state)  # the GPU starts while the rest of the job's graph is built
+                res = ()
+                for st in starts or ():
+                    if res:
+                        mx.eval(res, L.state)  # one update's graph at a time
+                    res = L.policy_update(st, lr, push_scale, rng, pis, ce)
+                mx.eval(wl, fl, res, L.state)
+                return wl, fl, res
+
+            LEARNER.submit(job)
+            # iterations that trace (the first two, the policy's start, the termination head's switch) run one side at
+            # a time: MLX's compile cache is not known to be safe to fill from two threads
+            serial = it < 2 or it in (args.wm_only_iters, args.wm_only_iters + 1, switch, switch + 1) or (
+                args.late_from > 0 and it in (args.late_from, args.late_from + 1))  # a new policy batch retraces
+            out = LEARNER.result() if serial else None
+            tm["wm"] += time.time() - t
+            t = time.time()
+            deferred = []
+            collect(n, action_noise_at(it, args), stats, deferred)
+            if it + 1 < args.iterations:  # the next job's batches, drawn while the learner runs (the same draws as at the top of it + 1)
+                pre = learner_inputs(it + 1)
+            tm["collect"] += time.time() - t
+            t = time.time()
+            wm_loss, fail_loss, res = out if out is not None else LEARNER.result()
+            an, sn = L.actor.norm, ACT.norm
+            an.mean, an.var, an.count = sn.mean, sn.var, sn.count
+            for norm_in in deferred:
+                _norms_update(*norm_in)
+            mx.eval(L.wm.state, L.fail.state, L.actor.state)
+            if res:
+                last.update(pi_loss=res[0], v_loss=res[1], surv=res[2])
+            tm["pi"] += time.time() - t
+        if EMA is not None and it >= args.wm_only_iters:
+            ema_update()
+        wall = time.time() - t_start - eval_s[0]  # training time: the checkpoints' evaluations do not count
+        if (it + 1) % args.log_every == 0 or it == 0:
+            hold = float(L.wm_holdout_loss(to_mx(buf.sample(args.wm_batch, args.wm_window, holdout=True, rng=hold_rng,
+                                                            keys=["x", "x1", "push", "u", "c", "action", "m", "aux", "contact", "terminated"]))))  # fmt: skip
+            k = max(1, args.log_every if it else 1)
+            ips = k / max(time.time() - it_t0, 1e-9)
+            it_t0 = time.time()
+            ep = stats["ep_goals"]
+            wm_step = float(wm_loss) / args.wm_window  # per step, like the hold-out loss (the update's loss sums the window)
+            row = [it + 1, wall / 3600, env.step_counter * args.num_envs, wm_step, float(fail_loss), hold,
+                   float(last.get("pi_loss", np.nan)), float(last.get("v_loss", np.nan)), float(last.get("surv", np.nan)),
+                   float(np.mean(stats["reward"])) if stats["reward"] else np.nan, float(np.mean(ep)) if ep else np.nan,
+                   float(np.mean(stats["ep_len"])) if ep else np.nan, float(np.mean(stats["drops"])) if ep else np.nan,
+                   env.events.curriculum.adaptive.level, lr, ips] + [1000 * tm[k_] / k for k_ in ("collect", "wm", "pi")]  # fmt: skip
+            log_f.write(",".join(f"{v:.6g}" if isinstance(v, float) else str(v) for v in row) + "\n")
+            log_f.flush()
+            print(f"it {it + 1:5d} {wall / 60:6.1f} min | wm {wm_step:.4f} (hold-out {hold:.4f}) fail {float(fail_loss):.4f} | pi "
+                  f"{float(last.get('pi_loss', np.nan)):.3f} surv {float(last.get('surv', np.nan)):.3f} | goals/ep "
+                  f"{row[10]:.2f} drop {row[12]:.2f} | {ips:.2f} it/s, ms collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f}", flush=True)  # fmt: skip
+            stats = {k_: [] for k_ in stats}
+            tm = {k_: 0.0 for k_ in tm}
+        out_of_time = (args.max_hours is not None and wall >= args.max_hours * 3600) or it + 1 == args.stop_after
+        if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or out_of_time:
+            t = time.time()
+            save_checkpoint(args, L, env, it + 1, wall, eval_csv, EMA)
+            eval_s[0] += time.time() - t
+        if out_of_time:
+            print(f"stopping at it {it + 1} (--max_hours {args.max_hours}, --stop_after {args.stop_after})", flush=True)
+            break
+    open(os.path.join(args.log_dir, "done"), "w").write(f"{it + 1}\n")
+
+
+class LearnerThread:
+    """--overlap: a worker thread with its own GPU stream (MLX streams are per thread) that runs one learner job at a
+    time; MLX releases the GIL while it evaluates, so the main thread steps the CPU simulator meanwhile."""
+
+    def __init__(self, seed: int):
+        import queue
+        import threading
+
+        self.seed = seed
+        self.jobs, self.results = queue.Queue(), queue.Queue()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        mx.random.seed(self.seed)  # a new thread's default key sequence is seeded from the clock
+        stream = mx.new_stream(mx.gpu)
+        while True:
+            fn = self.jobs.get()
+            try:
+                with mx.stream(stream):
+                    self.results.put(("ok", fn()))
+            except BaseException as e:  # re-raised in the main thread
+                self.results.put(("err", e))
+
+    def submit(self, fn) -> None:
+        self.jobs.put(fn)
+
+    def result(self):
+        kind, val = self.results.get()
+        if kind == "err":
+            raise val
+        return val
+
+
+def save_checkpoint(args, L: Learner, env, it: int, wall: float, eval_csv: str, ema=None) -> None:
+    """The actor (the averaged one with --pi_ema; + the full learner state as last.*, with the live actor as
+    pi_live), evaluated at once on the training task at the final curriculum (like Dex-Supermimic's evaluator); then
+    the pruning of the humanoid runs (newest, best, not yet evaluated)."""
+    from .evaluate import evaluate
+
+    pi = ema if ema is not None else L.actor
+    base = os.path.join(args.log_dir, f"ckpt_{it:06d}")
+    meta = {"iteration": it, "wall_time": wall, "args": vars(args), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    save_tree(base, {"pi": flat(pi.parameters()), "meta": meta})
+    state = {"pi": flat(pi.parameters()), "wm": flat(L.wm.parameters()), "fail": flat(L.fail.parameters()), "critic": flat(L.critic.parameters())}
+    if ema is not None:
+        state["pi_live"] = flat(L.actor.parameters())
+    save_tree(os.path.join(args.log_dir, "last"), state | {"meta": meta})
+    t = time.time()
+    res = evaluate(pi, args.eval_envs, args.eval_steps, seed=0, level=1.0, exact_com=args.exact_com)
+    # eval.csv in the humanoid layout (prune_checkpoints / time_to_target read norm_return, n_failed): "return" is goals
+    # per world-minute, "failed" the drops per world-minute (fewer is better)
+    with open(eval_csv, "a") as f:
+        f.write(f"{it},{wall / 3600:.4f},{meta['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},{res['goals_per_world_minute']:.4f},"
+                f"{res['goals_per_world_minute']:.4f},{res['drops_per_world_minute']:.4f},,{res['goals_per_world_minute']:.4f},"
+                f"{res['drops_per_world_minute']:.4f},{res['angle_rad_mean']:.4f}\n")  # fmt: skip
+    json.dump(res, open(base + "_eval.json", "w"), indent=1)
+    print(f"[eval] it {it}: {res['goals_per_world_minute']:.2f} goals and {res['drops_per_world_minute']:.2f} drops per world-minute, "
+          f"angle {res['angle_rad_mean']:.3f} rad ({time.time() - t:.0f} s)", flush=True)  # fmt: skip
+    if ema is not None:  # the live actor too, on the same worlds: what the average buys
+        live = evaluate(L.actor, args.eval_envs, args.eval_steps, seed=0, level=1.0, exact_com=args.exact_com)
+        path = os.path.join(args.log_dir, "eval_live.csv")
+        new_file = not os.path.exists(path)
+        with open(path, "a") as f:
+            if new_file:
+                f.write("iteration,goals_per_world_minute,drops_per_world_minute\n")
+            f.write(f"{it},{live['goals_per_world_minute']:.4f},{live['drops_per_world_minute']:.4f}\n")
+        print(f"[eval] it {it}, live actor: {live['goals_per_world_minute']:.2f} goals and {live['drops_per_world_minute']:.2f} drops "
+              f"per world-minute", flush=True)  # fmt: skip
+    if not args.keep_all_ckpts:
+        prune_checkpoints(args.log_dir, strict_best=False)  # the best by goals, not the one with the fewest drops
+
+
+if __name__ == "__main__":
+    main()

@@ -87,6 +87,47 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Wuji hand tasks (src/supermimic_mlx/dex/)
+
+`assets.py`, `scene.py`, `mdp.py` and `events.py` port task definitions from Wuji Technology's
+[wuji-mjlab](https://github.com/wuji-technology/wuji-mjlab) (commit 5fcc711, Apache-2.0) and follow the scene
+assembly and event semantics of [mjlab](https://github.com/mujocolab/mjlab) 1.6.0 (Apache-2.0, Copyright 2025, The
+mjlab Developers). Those files carry the Apache-2.0 license (SPDX header) and state their modifications. wuji-mjlab's
+NOTICE, as Apache-2.0 section 4(d) requires:
+
+```
+Wuji Hand RL Training Framework
+Copyright 2026 Wuji Technology Co., Ltd.
+
+This product includes software developed by:
+
+- rsl-rl (BSD-3-Clause)
+  Copyright (c) 2021-2026, ETH Zurich and NVIDIA CORPORATION
+  https://github.com/leggedrobotics/rsl_rl
+
+- mjlab (Apache-2.0)
+  https://github.com/mujocolab/mjlab
+
+- mujoco-warp (Apache-2.0)
+  https://github.com/google-deepmind/mujoco_warp
+
+- PyTorch (BSD-3-Clause)
+  https://pytorch.org
+
+- pupil-apriltags (BSD-2-Clause, dynamically linked, used in deploy/)
+  https://github.com/pupil-labs/apriltags
+  Copyright (c) 2013-2015, The Regents of The University of Michigan
+  Copyright (c) 2015-2018, Matt Zucker
+```
+
+The training code of the hand tasks (`learner.py`, `networks.py`, `buffer.py`, `sim.py`, `train.py`, `evaluate.py`,
+`kinematics.py`) is this repository's own (MIT), written from the method documented by
+[Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic); no code of Dex-Supermimic is included (its
+repository carries no license). The Wuji Hand models ([wuji-description](https://github.com/wuji-technology/wuji-description),
+MIT, Copyright (c) 2025 Wuji Technology) and Wuji's cube, pen and jig assets (Apache-2.0) are downloaded by
+`tools/download_dex_assets.sh` and are not redistributed here. Dex-Supermimic's released checkpoints, used for local
+checks (`tools/convert_dex_checkpoint.py`), are not redistributed either.
+
 ## Dependencies and data
 
 The Python dependencies (mjlab, MuJoCo, MuJoCo Warp, NVIDIA Warp, PyTorch, matplotlib, Pillow) are installed from
