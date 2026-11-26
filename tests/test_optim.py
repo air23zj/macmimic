@@ -19,6 +19,19 @@ def test_muon_adam_matches_torch():
         np.testing.assert_allclose(np.array(params[k]), ref["P_" + k], rtol=1e-4, atol=1e-5)
 
 
+def test_weight_decay_is_decoupled_and_on_the_muon_matrices_only():
+    """torch.optim.Muon's decoupled decay p <- p (1 - lr wd) before the update; the Adam parameters keep none."""
+    params = {"w": mx.ones((4, 3)) * 2.0, "b": mx.ones(3)}
+    zero = {k: mx.zeros_like(p) for k, p in params.items()}
+    out = MuonAdam(params, muon_paths=["w"], weight_decay=0.5).step(params, zero, mx.array(0.1))
+    np.testing.assert_allclose(np.array(out["w"]), 2.0 * (1 - 0.1 * 0.5), rtol=1e-6)
+    np.testing.assert_allclose(np.array(out["b"]), 1.0, rtol=1e-6)
+    g = {"w": mx.array(np.random.default_rng(0).normal(size=(4, 3)).astype(np.float32)), "b": mx.ones(3)}
+    a = MuonAdam(params, muon_paths=["w"]).step(params, g, mx.array(0.1))
+    b = MuonAdam(params, muon_paths=["w"], weight_decay=0.0).step(params, g, mx.array(0.1))
+    assert all(mx.array_equal(a[k], b[k]) for k in params)  # the default: no decay, as before
+
+
 def test_gated_step_is_a_noop():
     params = {"w": mx.ones((4, 3)), "b": mx.ones(3)}
     opt = MuonAdam(params, muon_paths=["w"])

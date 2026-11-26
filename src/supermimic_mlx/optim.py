@@ -2,7 +2,8 @@
 
 - ``Adam``: torch.optim.Adam (bias-corrected, eps outside the square root).
 - ``MuonAdam``: Muon (Jordan et al. 2024; torch.optim.Muon with nesterov, 5 Newton-Schulz steps, adjust_lr_fn=
-  'match_rms_adamw' (Liu et al. 2025), no weight decay) on the given hidden weight matrices, Adam on the rest.
+  'match_rms_adamw' (Liu et al. 2025), optional decoupled weight decay, default none) on the given hidden weight
+  matrices, Adam on the rest.
 - ``clip_grad_norm`` / ``clip_grad_value``: torch.nn.utils semantics.
 
 Every step is a pure function of (params, grads, state, lr, ok), so it can run inside mx.compile; ``ok`` = False skips
@@ -63,10 +64,13 @@ def newton_schulz(G: mx.array, steps: int = 5, eps: float = 1e-7) -> mx.array:
 class MuonAdam:
     """Muon on the parameters named in ``muon_paths``, Adam (betas) on all others. ``muon_paths`` empty = plain Adam."""
 
-    def __init__(self, params: dict, muon_paths=(), betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ns_steps: int = 5):
+    def __init__(self, params: dict, muon_paths=(), betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ns_steps: int = 5,
+                 muon_scale: float = 0.2, weight_decay: float = 0.0):
         self.muon_paths = set(muon_paths)
         assert self.muon_paths <= set(params), self.muon_paths - set(params)
         self.b1, self.b2, self.eps, self.mom, self.ns_steps = betas[0], betas[1], eps, momentum, ns_steps
+        self.muon_scale = muon_scale  # Muon's update RMS per unit step size (0.2: about Adam's)
+        self.wd = weight_decay  # torch.optim.Muon's decoupled decay p <- p (1 - lr wd), on the Muon matrices only
         self.state = {"t": mx.zeros(()), "m": {}, "v": {}, "buf": {}}
         for k, p in params.items():
             if k in self.muon_paths:
@@ -88,8 +92,9 @@ class MuonAdam:
                 buf = st["buf"][k]
                 b = buf + (1 - self.mom) * (g - buf)
                 upd = newton_schulz(g + self.mom * (b - g), steps=self.ns_steps)
-                ratio = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
-                out[k] = mx.where(okf, p - lr * ratio * upd, p)
+                ratio = self.muon_scale * math.sqrt(max(p.shape[0], p.shape[1]))
+                pd = p * (1 - lr * self.wd) if self.wd else p
+                out[k] = mx.where(okf, pd - lr * ratio * upd, p)
                 st["buf"][k] = mx.where(okf, b, buf)
             else:
                 m = self.b1 * st["m"][k] + (1 - self.b1) * g

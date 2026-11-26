@@ -176,6 +176,8 @@ def build_parser() -> argparse.ArgumentParser:
     a("--lr_decay_iters", type=int, default=250_000)
     a("--ckpt_every", type=int, default=2000)
     a("--ckpt_minutes", type=float, default=3.0)
+    a("--keep_all_ckpts", action="store_true",
+      help="keep every policy checkpoint (default: after each save, delete the weights of all but the newest, the best evaluated and the not yet evaluated ones; evaluation results and metadata stay)")
     a("--max_hours", type=float, default=None)
     a("--log_every", type=int, default=50)
     a("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
@@ -260,7 +262,7 @@ import mlx.nn as nn  # noqa: E402
 import numpy as np  # noqa: E402
 
 from supermimic_mlx.buffer import ReplayBuffer  # noqa: E402
-from supermimic_mlx.checkpoint import load_tree, save_tree  # noqa: E402
+from supermimic_mlx.checkpoint import load_tree, prune_checkpoints, save_tree  # noqa: E402
 from supermimic_mlx.kinematics import Kinematics  # noqa: E402
 from supermimic_mlx.mdp import MAX_STEP_REWARD, MDP, flatten_state, inv_dim, unflatten_state  # noqa: E402
 from supermimic_mlx.mirror import Mirror  # noqa: E402
@@ -1061,6 +1063,9 @@ def save_ckpt(it: int, wall: float, full: bool, snap: bool = False):
             d = os.path.join(args.log_dir, f"shadow_{sh['d']:g}")
             os.makedirs(d, exist_ok=True)
             save_tree(os.path.join(d, f"ckpt_{it:06d}"), {"pi": sh["p"] if sh["d"] > 0 else flat(pi.parameters()), "meta": meta})
+        if not args.keep_all_ckpts:
+            for d in [args.log_dir] + [os.path.join(args.log_dir, f"shadow_{sh['d']:g}") for sh in SHADOW]:
+                prune_checkpoints(d)
     if full or snap:
         meta = dict(meta, ema_n=EMA["n"] if EMA is not None else 0,
                     ctrl={"decay_at": DECAY_AT[0], "ep_fail": EP_FAIL.tolist() if EPROBE else None,

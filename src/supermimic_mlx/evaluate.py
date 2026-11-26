@@ -12,7 +12,6 @@ MuJoCo Warp's run-to-run variation) are not needed.
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
 import time
@@ -21,7 +20,7 @@ import mlx.core as mx
 import numpy as np
 
 from . import networks
-from .checkpoint import load_tree
+from .checkpoint import checkpoint_paths, load_tree, prune_checkpoints
 from .kinematics import Kinematics
 from .mdp import MAX_STEP_REWARD, MDP, unflatten_state
 from .motion import MotionLib
@@ -170,7 +169,7 @@ class BatchEvaluator:
 
 
 def ckpt_paths(run_dir: str) -> list[str]:
-    return sorted(p.removesuffix(".safetensors") for p in glob.glob(os.path.join(run_dir, "ckpt_*.safetensors")))
+    return [p.removesuffix(".safetensors") for p in checkpoint_paths(run_dir)]  # finished writes only
 
 
 def main():
@@ -187,6 +186,9 @@ def main():
     p.add_argument("--out", type=str, default="eval.csv", help="result file in the run directory")
     p.add_argument("--batch", type=int, default=1, help="evaluate this many checkpoints at once (all 40 clips each)")
     p.add_argument("--min_it", type=int, default=0, help="only checkpoints from this iteration on")
+    p.add_argument("--keep_all_ckpts", action="store_true",
+                   help="do not prune (default: after each evaluation, delete the weights of all but the newest, the best "
+                        "evaluated and the not yet evaluated checkpoints, as training does)")
     a = p.parse_args()
     if a.batch > 1:
         assert a.run_dir and not a.clips and not a.ckpt
@@ -218,6 +220,8 @@ def main():
             print(f"[eval] it {it} ({meta['wall_time'] / 60:.1f} min): norm return {res['norm_return']:.4f}, "
                   f"failed {res['n_failed']}/{ev.N} ({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
             done.add(it)
+            if _prunes(a):
+                prune_checkpoints(a.run_dir)
         if not a.watch or (finished and not todo):
             break
         time.sleep(30)
@@ -250,6 +254,14 @@ def eval_run_batched(a):
     with open(out_csv, "a") as f:
         for _, line in sorted(rows):
             f.write(line)
+    if _prunes(a):
+        prune_checkpoints(a.run_dir)
+
+
+def _prunes(a) -> bool:
+    """Prune only on the standard evaluation (every checkpoint, all clips, MuJoCo, eval.csv): it defines "best" and
+    "evaluated", and --every n would see its stride shift as checkpoints disappear."""
+    return not a.keep_all_ckpts and a.every == 1 and a.out == "eval.csv" and not a.clips and a.sim_backend == "mujoco"
 
 
 if __name__ == "__main__":
