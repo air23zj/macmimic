@@ -220,6 +220,12 @@ def parse(argv=None):
     args = p.parse_args(argv)
     unset = object()  # argparse leaves a name already in the namespace alone unless the command line sets it
     given = {k for k, v in vars(p.parse_args(argv, argparse.Namespace(**dict.fromkeys(vars(args), unset)))).items() if v is not unset}
+    if args.task == PEN_TASK:  # the pen's default recipe is the faithful pen preset, not the cube's
+        if "preset" not in given:
+            args.preset = "pen_dexsupermimic"
+        elif PRESETS[args.preset].get("task") != PEN_TASK:
+            p.error(f"--preset {args.preset} is a reorientation preset, not for --task {PEN_TASK}; "
+                    f"pen presets: {', '.join(n for n in sorted(PRESETS) if PRESETS[n].get('task') == PEN_TASK)}")  # fmt: skip
     for k, v in PRESETS[args.preset].items():  # a preset sets what the command line left out
         if k not in given:
             setattr(args, k, v)
@@ -367,7 +373,7 @@ def main(argv=None):
         L = PenLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, ref=env.ref)
     else:
         L = Learner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
-    apply_precision(args, L)
+    apply_precision(args, L)  # --precision mixed puts every actor and the termination head in fp32: new actor copies must go through it
     if args.init_from:
         tree = load_tree(args.init_from)
         mods = {"pi": L.actor, "wm": L.wm, "fail": L.fail, "critic": L.critic}
@@ -588,7 +594,7 @@ def main(argv=None):
             ips = k / max(time.time() - it_t0, 1e-9)
             it_t0 = time.time()
             ep = stats["ep_goals"]
-            wm_step = float(wm_loss)  # per step, like the hold-out loss (wm_update's loss is already divided by the window)
+            wm_loss = float(wm_loss)  # per step, like the hold-out loss (wm_update's loss is already divided by the window)
             if pen:
                 wmin = (env.step_counter - log_step) * args.num_envs * env.task.dt / 60
                 outcome = [float(np.sum(ep)) / wmin, float(np.sum(stats["drops"])) / wmin,
@@ -597,7 +603,7 @@ def main(argv=None):
                 outcome = [float(np.mean(ep)) if ep else np.nan, float(np.mean(stats["ep_len"])) if ep else np.nan,
                            float(np.mean(stats["drops"])) if ep else np.nan, env.events.curriculum.adaptive.level]  # fmt: skip
             log_step = env.step_counter
-            row = [it + 1, wall / 3600, env.step_counter * args.num_envs, wm_step, float(fail_loss), hold,
+            row = [it + 1, wall / 3600, env.step_counter * args.num_envs, wm_loss, float(fail_loss), hold,
                    float(last.get("pi_loss", np.nan)), float(last.get("v_loss", np.nan)), float(last.get("surv", np.nan)),
                    float(np.mean(stats["reward"])) if stats["reward"] else np.nan, *outcome, lr, ips] + [1000 * tm[k_] / k for k_ in ("collect", "wm", "pi")]  # fmt: skip
             log_f.write(",".join(f"{v:.6g}" if isinstance(v, float) else str(v) for v in row) + "\n")
@@ -606,7 +612,7 @@ def main(argv=None):
                 res_s = f"clips {row[10]:.2f} drops {row[11]:.2f} /world-min"
             else:
                 res_s = f"goals/ep {row[10]:.2f} drop {row[12]:.2f}"
-            print(f"it {it + 1:5d} {wall / 60:6.1f} min | wm {wm_step:.4f} (hold-out {hold:.4f}) fail {float(fail_loss):.4f} | pi "
+            print(f"it {it + 1:5d} {wall / 60:6.1f} min | wm {wm_loss:.4f} (hold-out {hold:.4f}) fail {float(fail_loss):.4f} | pi "
                   f"{float(last.get('pi_loss', np.nan)):.3f} surv {float(last.get('surv', np.nan)):.3f} | {res_s} "
                   f"| {ips:.2f} it/s, ms collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f}", flush=True)  # fmt: skip
             stats = {k_: [] for k_ in stats}

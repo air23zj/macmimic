@@ -129,13 +129,13 @@ def test_reorient_options_rejected_for_the_pen(flag, capsys):
 
 def test_task_presets_and_options_are_checked(capsys):
     """A reorient preset's cube options on the pen, a pen preset or a pen option on a reorient task: errors."""
-    for argv, name in ((["--task", "hand2-pen-spin", "--preset", "macmimic25"], "--wm_cube_sym"),
+    for argv, name in ((["--task", "hand2-pen-spin", "--preset", "macmimic25"], "pen presets"),
                        (["--preset", "pen_macmimic", "--task", "hand2-reorient"], "--preset pen_macmimic"),
                        (["--imag_vel_noise_4x"], "--imag_vel_noise_4x"), (["--task", "hand1-reorient", "--recipe", "03"], "--recipe")):  # fmt: skip
         with pytest.raises(SystemExit):
             parse(argv)
         assert name in _error(capsys), argv
-    parse(["--task", "hand2-pen-spin", "--preset", "macmimic", "--imag_obs_noise", "off"])  # nothing cube-specific
+    parse(["--task", "hand2-pen-spin", "--preset", "pen_macmimic", "--imag_obs_noise", "off"])  # nothing cube-specific
 
 
 # parse(["--preset", "macmimic25"]) before the pen task (81686f2), plus the pen-only options at their defaults

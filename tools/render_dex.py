@@ -31,6 +31,7 @@ p.add_argument("--distance", type=float, default=0.40)
 p.add_argument("--ghost_offset", type=float, default=0.11, help="the goal cube's distance from the hand's cube (m), across the view")
 p.add_argument("--width", type=int, default=960)
 p.add_argument("--height", type=int, default=720)
+p.add_argument("--crf", type=int, default=20, help="x264 quality: lower = larger file; the site's videos use 26")
 p.add_argument("--out", default="hand.mp4")
 a = p.parse_args()
 
@@ -69,7 +70,7 @@ az = np.deg2rad(a.azimuth)
 across = np.array([-np.sin(az), np.cos(az), 0.0])  # horizontal, perpendicular to the view
 w = a.world
 ffmpeg = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{a.width}x{a.height}",
-                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-crf", "20", a.out], stdin=subprocess.PIPE)  # fmt: skip
+                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-crf", str(a.crf), a.out], stdin=subprocess.PIPE)  # fmt: skip
 goals = flash = 0
 look = None
 for t in range(int(a.seconds / task.dt)):

@@ -17,14 +17,23 @@ import numpy as np
 
 from supermimic_mlx.dex.networks import load_actor_checkpoint, load_upstream_actor
 from supermimic_mlx.dex.pen.sim import PenEnv
-from supermimic_mlx.dex.sim import _quat_to_mat
+
+
+
+def _mat3(quat):
+    m = np.zeros(9)
+    mujoco.mju_quat2Mat(m, quat)
+    return m.reshape(3, 3)
+
 
 p = argparse.ArgumentParser()
 p.add_argument("--ckpt", default=None, help="a checkpoint of supermimic_mlx.dex.train")
 p.add_argument("--upstream", default=None, help="or a released actor converted by tools/convert_dex_checkpoint.py")
 p.add_argument("--mode", default="play", choices=("play", "trained"))
 p.add_argument(
-    "--common_step", type=int, default=20064, help="the checkpoint's common step counter, for --mode trained"
+    "--common_step", type=int, default=20064,
+    help="--mode trained: the run's per-world simulator step counter at the checkpoint (env.step_counter; in "
+         "train_log.csv the third column is step_counter * num_envs); any value >= 20,064 is curriculum level 0 (default)",
 )
 p.add_argument("--seed", type=int, default=0, help="the evaluation seed (start frames, randomization, pushes)")
 p.add_argument("--world", type=int, default=0, help="which of --worlds to film")
@@ -36,6 +45,7 @@ p.add_argument("--distance", type=float, default=0.34)
 p.add_argument("--ghost_alpha", type=float, default=0.40)
 p.add_argument("--width", type=int, default=960)
 p.add_argument("--height", type=int, default=720)
+p.add_argument("--crf", type=int, default=20, help="x264 quality: lower = larger file; the site's videos use 26")
 p.add_argument("--out", default="pen.mp4")
 a = p.parse_args()
 if not (a.ckpt or a.upstream):
@@ -64,10 +74,10 @@ r = mujoco.Renderer(model, a.height, a.width)
 cam = mujoco.MjvCamera()
 cam.distance, cam.elevation, cam.azimuth = a.distance, a.elevation, a.azimuth
 palm_p, palm_R = env.palm_p[0], env.palm_R[0]  # the fixed mount
-geom_R = [_quat_to_mat(model.geom_quat[i] / np.linalg.norm(model.geom_quat[i])) for i in pen_geoms]
+geom_R = [_mat3(model.geom_quat[i] / np.linalg.norm(model.geom_quat[i])) for i in pen_geoms]
 w = a.world
 ffmpeg = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{a.width}x{a.height}",
-                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-crf", "20", a.out], stdin=subprocess.PIPE)  # fmt: skip
+                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-crf", str(a.crf), a.out], stdin=subprocess.PIPE)  # fmt: skip
 look, errs, ends = None, [], 0
 for t in range(int(a.seconds / env.task.dt)):
     rec, info = env.step(act(env.obs_history()))

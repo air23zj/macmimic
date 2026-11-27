@@ -1,6 +1,8 @@
 """A preset fills in only the flags the command line left out: a flag set explicitly wins, even when it is set to the
 parser's default (e.g. `--preset macmimic --pi_batch 1024` reproduces MacMimic at the faithful policy batch)."""
 
+import pytest
+
 from supermimic_mlx.dex.train import PRESETS, parse
 
 
@@ -50,3 +52,26 @@ def test_the_faithful_pen_preset_has_upstreams_precision_layout_and_imagination_
                        ("dexsupermimic", "auto")):
         b = parse(["--preset", name])
         assert (b.precision, b.imag_starts_holdout) == (prec, False), name
+
+
+def test_pen_task_alone_resolves_to_the_faithful_pen_preset():
+    a = parse(["--task", "hand2-pen-spin"])
+    assert a.preset == "pen_dexsupermimic"
+    for k, v in PRESETS["pen_dexsupermimic"].items():
+        assert getattr(a, k) == v, k
+    assert a.precision == "mixed" and a.imag_starts_holdout is True
+
+
+def test_pen_task_with_a_reorient_preset_is_an_error():
+    with pytest.raises(SystemExit):
+        parse(["--task", "hand2-pen-spin", "--preset", "macmimic"])
+
+
+def test_defaults_without_task_or_preset_stay_the_reorient_recipe():
+    a = parse([])
+    assert (a.preset, a.task) == ("dexsupermimic", "hand2-reorient")
+
+
+def test_a_pen_preset_alone_still_works():
+    a = parse(["--preset", "pen_macmimic"])
+    assert a.task == "hand2-pen-spin" and a.preset == "pen_macmimic"
