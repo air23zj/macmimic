@@ -54,3 +54,39 @@ def test_row_grad_clip_bounds_each_rows_gradient():
     np.testing.assert_array_equal(np.array(f(x)), np.array(x))
     norms = np.linalg.norm(np.array(g), axis=1)  # rows of ones times 1, 2, 3, 100: norms sqrt(3) x (1, 2, 3, 100)
     np.testing.assert_allclose(norms, np.sqrt(3) * np.array([1.0, 2.0, 3.0, 2 * 3.0]), rtol=1e-6)  # median (sorted [1,2,3,100])[2] = 3
+
+
+def test_mixed_precision_layout_runs_the_actor_and_head_in_fp32():
+    """--precision mixed: with the global compute dtype bf16, an MLP with cdt None computes in fp32, a "global" one in bf16."""
+    from types import SimpleNamespace
+
+    from supermimic_mlx import networks
+    from supermimic_mlx.dex.train import apply_precision
+
+    mx.random.seed(0)
+    L = SimpleNamespace(actor=Actor(12, 3), fail=FailureHead(10), wm=WorldModel(30, 4, (16, 16)), critic=Critic(12))
+    ema = Actor(12, 3)
+    x = mx.random.normal((8, 12))
+    old = networks.COMPUTE_DTYPE
+    try:
+        apply_precision(SimpleNamespace(precision="mixed"), L, ema)
+        assert networks.COMPUTE_DTYPE == mx.bfloat16
+        assert L.actor.net.cdt is None and ema.net.cdt is None and L.fail.net.cdt is None
+        assert L.wm.net.cdt == "global" and L.critic.net.cdt == "global"
+        fp32 = np.array(L.actor.net(x))
+        L.actor.net.cdt = mx.float32
+        np.testing.assert_allclose(fp32, np.array(L.actor.net(x)), rtol=1e-5, atol=1e-6)
+        L.actor.net.cdt = "global"
+        assert not np.allclose(fp32, np.array(L.actor.net(x)), rtol=1e-6, atol=1e-8)  # the global one ran bf16
+    finally:
+        networks.set_compute_dtype(old)
+
+
+def test_other_precisions_leave_every_mlp_global():
+    from types import SimpleNamespace
+
+    from supermimic_mlx.dex.train import apply_precision
+
+    L = SimpleNamespace(actor=Actor(12, 3), fail=FailureHead(10), wm=WorldModel(30, 4, (16, 16)), critic=Critic(12))
+    apply_precision(SimpleNamespace(precision="fp32"), L)
+    assert all(m.net.cdt == "global" for m in (L.actor, L.fail, L.wm, L.critic))

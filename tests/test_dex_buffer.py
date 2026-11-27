@@ -60,3 +60,12 @@ def test_recent_starts_come_from_the_newest_steps_only():
     assert (s["t"] == 99).all()
     s = buf.sample_starts(4000, ["t"], recent=0)  # 0: the whole buffer, as before
     assert len(np.unique(s["t"])) > 40
+
+
+def test_imagination_starts_can_include_the_held_out_worlds():
+    buf = _filled()
+    buf.data["valid"][:, 3] = False  # a world with no valid rows is never drawn, held out or not
+    held = set(buf.hold_envs)
+    s = buf.sample_starts(4000, ["e", "valid"], holdout=True)
+    assert set(s["e"]) & held and s["valid"].all() and 3 not in set(s["e"])
+    assert not set(buf.sample_starts(4000, ["e"])["e"]) & held  # the default: training worlds only

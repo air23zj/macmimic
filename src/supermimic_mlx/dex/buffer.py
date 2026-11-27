@@ -83,13 +83,16 @@ class DexReplay:
         out["env"] = env
         return out
 
-    def sample_starts(self, B: int, keys, recent: int = 0) -> dict:
+    def sample_starts(self, B: int, keys, recent: int = 0, holdout: bool = False) -> dict:
         """B single records from finite transitions of the training worlds; ``recent`` > 0: from the newest ``recent``
-        steps only (0: the whole buffer)."""
+        steps only (0: the whole buffer); ``holdout``: from every world, the held-out ones included (upstream)."""
         lo = max(0, self.size - recent) if recent > 0 else 0
         for _ in range(8):
             age = self.rng.integers(lo, self.size, B)
-            env = self.train_envs[self.rng.integers(0, len(self.train_envs), B)]
+            if holdout:
+                env = self.rng.integers(0, self.N, B)
+            else:
+                env = self.train_envs[self.rng.integers(0, len(self.train_envs), B)]
             rows = self._row(age)
             ok = self.data["valid"][rows, env].astype(bool)
             if ok.all():

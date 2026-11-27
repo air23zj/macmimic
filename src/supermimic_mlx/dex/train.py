@@ -74,7 +74,9 @@ PRESETS["macmimic25"] = dict(PRESETS["macmimic30"], stagger_starts=True, fk_grad
 # hyperparameters (the parser's defaults: world model 3 x 2048, utd 0.4, horizon 32, 1,024 starts, Adam everywhere, the
 # termination head from iteration 500 + 300) on 2,048 worlds (41 M transitions in 8,000 iterations), with imagination's
 # joint-velocity noise 4x the simulator's as theirs; checkpoints evaluated on the upstream protocol's 2,000 steps
-PRESETS["pen_dexsupermimic"] = dict(task=PEN_TASK, num_envs=2048, imag_vel_noise_4x=True, eval_steps=2000)
+# and its precision layout (--precision mixed) and imagination starts from the held-out worlds too
+PRESETS["pen_dexsupermimic"] = dict(task=PEN_TASK, num_envs=2048, imag_vel_noise_4x=True, eval_steps=2000, precision="mixed",
+                                    imag_starts_holdout=True)  # fmt: skip
 # macmimic30's levers that carry over to the pen (with macmimic25's kinematics kernel; not the cube's symmetry, its
 # hand-in-cube world-model inputs or the staggered first episodes) on 1,024 worlds (a 3.05 GB replay); the simulator's
 # velocity noise; the termination head from iteration 800 as upstream's (no world-model-only phase here)
@@ -192,7 +194,10 @@ def parse(argv=None):
       "up to the hidden +-3 mm COM offset), so each window stands for 24")
     a("--wm_wd", type=float, default=0.0, help="with --wm_opt muon: decoupled weight decay p <- p (1 - lr wd) of the world "
       "model's hidden matrices (0: none, upstream); lr includes --wm_lr_mult")
-    a("--precision", default="auto", choices=["auto", "bf16", "fp32"])
+    a("--precision", default="auto", choices=["auto", "bf16", "fp32", "mixed"], help="matmul precision; mixed: the world "
+      "model and the critic in bf16, the actor and the termination head in fp32 (upstream's autocast layout)")
+    a("--imag_starts_holdout", action="store_true", help="imagination starts from the valid rows of all worlds, the "
+      "held-out ones included (upstream; default: the training worlds only)")
     a("--ln_bf16", action="store_true")
     a("--hard_task", action="store_true", help="imagination with the simulator's hard goal / cage logic (upstream: soft)")
     a("--exact_com", action="store_true", help="exact rigid-body physics of the randomized cube COM (upstream: off)")
@@ -310,13 +315,24 @@ def pen_fields(env) -> dict:
     return {k: v for k, v in env.replay_fields().items() if k != "push"}
 
 
+def apply_precision(args, L, *actors) -> None:
+    """--precision mixed: the actors' and the termination head's MLPs compute in fp32 (cdt None), the world model's and
+    the critic's follow the global bf16. ``actors``: the other actor instances the run holds (--pi_ema's average, the
+    overlap collection's snapshot); call again after creating one. Idempotent; a no-op for the other precisions."""
+    if args.precision != "mixed":
+        return
+    networks.set_compute_dtype(mx.bfloat16)
+    for m in (L.actor, L.fail, *actors):
+        m.net.cdt = None
+
+
 def main(argv=None):
     args = parse(argv)
     os.makedirs(args.log_dir, exist_ok=True)
     info = hw.detect()
     if args.precision == "auto":
         args.precision = "bf16" if hw.matmul_tflops(mx.bfloat16) >= 0.95 * hw.matmul_tflops(mx.float32) else "fp32"
-    if args.precision == "bf16":
+    if args.precision in ("bf16", "mixed"):
         networks.set_compute_dtype(mx.bfloat16)
     networks.set_ln_lowp(args.ln_bf16)
     kinematics.set_analytic_vjp(args.fk_grad == "analytic")
@@ -351,6 +367,7 @@ def main(argv=None):
         L = PenLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, ref=env.ref)
     else:
         L = Learner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
+    apply_precision(args, L)
     if args.init_from:
         tree = load_tree(args.init_from)
         mods = {"pi": L.actor, "wm": L.wm, "fail": L.fail, "critic": L.critic}
@@ -383,6 +400,8 @@ def main(argv=None):
     # --overlap: the collection's actor, a snapshot of the learner's (parameters and input normalizer) taken before
     # each learner job; its normalizer takes the collection's observations and is handed back after the job
     ACT = Actor(L.actor.norm.mean.shape[0], NJ) if args.overlap else None
+    if ACT is not None:
+        apply_precision(args, L, ACT)
     act_snap = mx.compile(lambda o: ACT(o), inputs=[ACT.state], outputs=[]) if args.overlap else None
 
     noise_mult = noise_factors(args.num_envs, args.action_noise_spread, args.seed)
@@ -442,7 +461,7 @@ def main(argv=None):
         wm_in = [to_mx(wm_sample()) for _ in range(wm_batches_at(i, args))]
         starts, push_scale = None, 0.0
         if i >= args.wm_only_iters:
-            starts = [to_mx(buf.sample_starts(pi_batch_at(i, args), start_keys, recent=args.start_recent)) for _ in range(args.pi_steps)]
+            starts = [to_mx(buf.sample_starts(pi_batch_at(i, args), start_keys, recent=args.start_recent, holdout=args.imag_starts_holdout)) for _ in range(args.pi_steps)]
             push_scale = push_scale_now()
         mx.eval(wm_in, starts if starts is not None else [])
         return {"it": i, "wm": wm_in, "starts": starts, "push": push_scale}
@@ -452,6 +471,7 @@ def main(argv=None):
     EMA = None  # --pi_ema: the averaged actor (its input normalizer follows the live one's)
     if args.pi_ema > 0:
         EMA = Actor(L.actor.norm.mean.shape[0], NJ)
+        apply_precision(args, L, EMA)
         EMA.update(L.actor.parameters())
         mx.eval(EMA.parameters())
 
@@ -502,7 +522,7 @@ def main(argv=None):
                     L.level = env.level  # the emulated freeze's curriculum level
                 push_scale = push_scale_now()
                 for _ in range(args.pi_steps):
-                    s = to_mx(buf.sample_starts(pi_batch_at(it, args), start_keys, recent=args.start_recent))
+                    s = to_mx(buf.sample_starts(pi_batch_at(it, args), start_keys, recent=args.start_recent, holdout=args.imag_starts_holdout))
                     pi_loss, v_loss, surv = L.policy_update(s, lr, push_scale, rng, pi_lr_scale(it, args), critic_epochs_at(it, args))
                     if args.pi_steps > 1:
                         mx.eval(pi_loss, v_loss, surv, L.state)  # one update's graph at a time
@@ -568,7 +588,7 @@ def main(argv=None):
             ips = k / max(time.time() - it_t0, 1e-9)
             it_t0 = time.time()
             ep = stats["ep_goals"]
-            wm_step = float(wm_loss) / args.wm_window  # per step, like the hold-out loss (the update's loss sums the window)
+            wm_step = float(wm_loss)  # per step, like the hold-out loss (wm_update's loss is already divided by the window)
             if pen:
                 wmin = (env.step_counter - log_step) * args.num_envs * env.task.dt / 60
                 outcome = [float(np.sum(ep)) / wmin, float(np.sum(stats["drops"])) / wmin,

@@ -39,3 +39,14 @@ def test_explicit_flag_beats_preset_even_at_the_default():
 def test_faithful_preset_is_the_parser_defaults():
     assert parse([]) == parse(["--preset", "dexsupermimic"])
     assert parse([]).pi_batch == 1024
+
+
+def test_the_faithful_pen_preset_has_upstreams_precision_layout_and_imagination_starts():
+    """--precision mixed (world model + critic bf16, actor + termination head fp32) and imagination starts from the
+    held-out worlds too: upstream's behaviours, in the faithful pen recipe only."""
+    a = parse(["--preset", "pen_dexsupermimic"])
+    assert a.precision == "mixed" and a.imag_starts_holdout is True
+    for name, prec in (("pen_macmimic", "bf16"), ("macmimic30", "bf16"), ("macmimic25", "bf16"), ("macmimic", "auto"),
+                       ("dexsupermimic", "auto")):
+        b = parse(["--preset", name])
+        assert (b.precision, b.imag_starts_holdout) == (prec, False), name
