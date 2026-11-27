@@ -64,6 +64,7 @@ def parse(argv=None):
     p = argparse.ArgumentParser()
     a = p.add_argument
     a("--preset", default="dexsupermimic", choices=sorted(PRESETS))
+    a("--task", default="hand2-reorient", choices=("hand1-reorient", "hand2-reorient"))
     a("--log_dir", default="logs/dex/run")
     a("--seed", type=int, default=0)
     a("--num_envs", type=int, default=1024)
@@ -251,11 +252,11 @@ def pi_lr_scale(it: int, args) -> float:
     return (args.pi_lr_mult + f * (args.pi_lr_end_mult - args.pi_lr_mult)) / args.pi_lr_mult
 
 
-def fields(N: int) -> dict:
+def fields(N: int, num_contacts: int = 32) -> dict:
     f32, b = np.float32, np.bool_
     return {"x": ((58,), f32), "x1": ((58,), f32), "push": ((58,), f32), "u": ((20,), f32), "c": ((20,), f32),
             "action": ((20,), f32), "m": ((MEM_DIM,), f32), "aux": ((AUX_DIM,), f32), "hist": ((3, 69), f32),
-            "contact": ((32,), f32), "reward": ((), f32), "terminated": ((), b), "done": ((), b), "valid": ((), b)}  # fmt: skip
+            "contact": ((num_contacts,), f32), "reward": ((), f32), "terminated": ((), b), "done": ((), b), "valid": ((), b)}  # fmt: skip
 
 
 def main(argv=None):
@@ -280,7 +281,7 @@ def main(argv=None):
 
     max_common = args.warmup_steps + int(args.iterations / args.utd)
     env = DexEnv(args.num_envs, seed=args.seed, max_common_steps=max_common, nthread=args.sim_threads, exact_com=args.exact_com, stagger_starts=args.stagger_starts,
-                 release_layout=args.release_layout)  # fmt: skip
+                 release_layout=args.release_layout, task=args.task)  # fmt: skip
     lcfg = LearnerCfg(wm_hidden=tuple(int(h) for h in args.wm_hidden.split(",")), wm_window=args.wm_window, wm_batch=args.wm_batch,
                       pi_batch=args.pi_batch, horizon=args.horizon, critic_epochs=args.critic_epochs,
                       critic_minibatches=args.critic_minibatches, critic_rows=args.critic_rows, lr=args.lr, wm_lr_mult=args.wm_lr_mult, pi_lr_mult=args.pi_lr_mult, critic_lr_mult=args.critic_lr_mult, pi_lam=args.pi_lam, imag_obs_noise=args.imag_obs_noise != "off", imag_obs_outliers=args.imag_obs_noise == "full",
@@ -295,7 +296,7 @@ def main(argv=None):
         for part in args.init_parts.split(","):
             mods[part].update(unflat(tree[part]))
         print(f"[dex] {args.init_parts} from {args.init_from}", flush=True)
-    buf = DexReplay(args.buffer_steps, args.num_envs, fields(args.num_envs), seed=args.seed)
+    buf = DexReplay(args.buffer_steps, args.num_envs, fields(args.num_envs, env.task.num_contacts), seed=args.seed)
     rng = np.random.default_rng(args.seed + 1)
     hold_rng = np.random.default_rng(args.seed + 2)  # the logged hold-out loss's draws, apart from training's
     xi_np, bias_np = env.xi, env.bias
@@ -559,7 +560,7 @@ def save_checkpoint(args, L: Learner, env, it: int, wall: float, eval_csv: str, 
         state["pi_live"] = flat(L.actor.parameters())
     save_tree(os.path.join(args.log_dir, "last"), state | {"meta": meta})
     t = time.time()
-    res = evaluate(pi, args.eval_envs, args.eval_steps, seed=0, level=1.0, exact_com=args.exact_com)
+    res = evaluate(pi, args.eval_envs, args.eval_steps, seed=0, level=1.0, exact_com=args.exact_com, task=args.task)
     # eval.csv in the humanoid layout (prune_checkpoints / time_to_target read norm_return, n_failed): "return" is goals
     # per world-minute, "failed" the drops per world-minute (fewer is better)
     with open(eval_csv, "a") as f:
@@ -570,7 +571,7 @@ def save_checkpoint(args, L: Learner, env, it: int, wall: float, eval_csv: str, 
     print(f"[eval] it {it}: {res['goals_per_world_minute']:.2f} goals and {res['drops_per_world_minute']:.2f} drops per world-minute, "
           f"angle {res['angle_rad_mean']:.3f} rad ({time.time() - t:.0f} s)", flush=True)  # fmt: skip
     if ema is not None:  # the live actor too, on the same worlds: what the average buys
-        live = evaluate(L.actor, args.eval_envs, args.eval_steps, seed=0, level=1.0, exact_com=args.exact_com)
+        live = evaluate(L.actor, args.eval_envs, args.eval_steps, seed=0, level=1.0, exact_com=args.exact_com, task=args.task)
         path = os.path.join(args.log_dir, "eval_live.csv")
         new_file = not os.path.exists(path)
         with open(path, "a") as f:

@@ -172,6 +172,9 @@ def assemble(entities: dict[str, Entity], sensors: tuple[ContactSensor, ...], ex
 
 
 # ------------------------------------------------------------------ the reorient task scenes (wuji-mjlab)
+HAND1_TIP_COLLISION_GEOMS = (".*_finger[1-5]_link4_col",)  # reorient_terms.py (make_reorient_env_cfg's defaults)
+HAND1_TIP_CONTACT_BODY_NAMES = (".*_finger[1-5]_link4",)
+HAND1_DISTAL_FINGER_OBJECT_BODY_NAMES = (".*_finger.*_link3", *HAND1_TIP_CONTACT_BODY_NAMES)
 HAND2_TIP_COLLISION_GEOMS = (".*_finger[1-5]_link4_col", ".*_finger[1-5]_tip_sensor_col")
 HAND2_TIP_CONTACT_BODY_NAMES = (".*_finger[1-5]_link4", ".*_finger[1-5]_tip_sensor")
 HAND2_DISTAL_FINGER_OBJECT_BODY_NAMES = (".*_finger.*_link3", *HAND2_TIP_CONTACT_BODY_NAMES)
@@ -203,14 +206,61 @@ def reorient_sensors(tip_collision_geoms, tip_contact_body_names, distal_finger_
     )  # fmt: skip
 
 
-def hand2_reorient_spec() -> mujoco.MjSpec:
-    """The Wuji Hand 2 reorient scene (wuji_hand2_reorient_env_cfg): the hand with its rig, and the cube."""
+@dataclass(frozen=True)
+class ReorientSetup:
+    """What differs between the hands' reorient tasks (wuji_hand/env_cfgs.py, wuji_hand2/env_cfgs.py): the hand and
+    its initial state, the cube's, the contact sensors' geoms and bodies, the geoms of the per-geom randomization,
+    the cage's up axis (the palm normal) and the reset pitch's pivot (None: about the root itself, mjlab's
+    reset_root_state_uniform; Hand 2: about world Y through its mount)."""
+
+    hand_spec: object
+    root_pos: tuple[float, float, float]
+    root_rot: tuple[float, float, float, float]
+    joint_pos: dict[str, float]
+    cube_pos: tuple[float, float, float]
+    cube_rot: tuple[float, float, float, float]
+    tip_collision_geoms: tuple[str, ...]
+    tip_contact_body_names: tuple[str, ...]
+    distal_finger_object_body_names: tuple[str, ...]
+    soft_pad_geoms: tuple[str, ...]  # contact_params_palm_thumb
+    finger_contact_param_geoms: tuple[str, ...]  # contact_params_fingers
+    cage_up_axis: int
+    pivot_in_root: tuple[float, float, float] | None
+
+
+SETUPS = {
+    "hand1-reorient": ReorientSetup(
+        A.hand1_reorient_spec, A.REORIENT_HAND1_ROOT_POS, A.REORIENT_HAND1_ROOT_ROT, A.REORIENT_HAND1_JOINT_POS,
+        A.REORIENT_HAND1_CUBE_INIT_POS, A.REORIENT_HAND1_CUBE_INIT_ROT, HAND1_TIP_COLLISION_GEOMS,
+        HAND1_TIP_CONTACT_BODY_NAMES, HAND1_DISTAL_FINGER_OBJECT_BODY_NAMES,
+        ("right_palm_collision", "right_finger1_link2_col", "right_finger1_link2_softbody_col", "right_finger1_link3_col",
+         "right_finger1_link4_col"),
+        (r".*finger[2-5]_link[2-4]_col",), A.REORIENT_HAND1_PALM_NORMAL_AXIS, None),
+    "hand2-reorient": ReorientSetup(
+        A.hand2_reorient_spec, A.REORIENT_HAND2_ROOT_POS, A.REORIENT_HAND2_ROOT_ROT, A.REORIENT_HAND2_JOINT_POS,
+        A.REORIENT_HAND2_CUBE_INIT_POS, A.REORIENT_HAND2_CUBE_INIT_ROT, HAND2_TIP_COLLISION_GEOMS,
+        HAND2_TIP_CONTACT_BODY_NAMES, HAND2_DISTAL_FINGER_OBJECT_BODY_NAMES,
+        ("right_palm_collision", "right_finger1_link2_col", "right_finger1_link3_col", "right_finger1_link4_col",
+         "right_finger1_tip_sensor_col"),
+        (r".*finger[2-5]_link[2-4]_col", r".*finger[2-5]_tip_sensor_col"), A.REORIENT_HAND2_PALM_NORMAL_AXIS,
+        A.REORIENT_HAND2_MOUNT_POS),
+}  # fmt: skip
+TASKS = tuple(SETUPS)
+
+
+def reorient_spec(task: str = "hand2-reorient") -> mujoco.MjSpec:
+    """A reorient scene (wuji_hand_reorient_env_cfg / wuji_hand2_reorient_env_cfg): the hand with its rig, and the cube."""
+    s = SETUPS[task]
     entities = {
-        "robot": Entity(A.hand2_reorient_spec, A.REORIENT_HAND2_ROOT_POS, A.REORIENT_HAND2_ROOT_ROT, A.REORIENT_HAND2_JOINT_POS),
-        "object": Entity(A.cube_spec, A.REORIENT_HAND2_CUBE_INIT_POS, A.REORIENT_HAND2_CUBE_INIT_ROT, None),
+        "robot": Entity(s.hand_spec, s.root_pos, s.root_rot, s.joint_pos),
+        "object": Entity(A.cube_spec, s.cube_pos, s.cube_rot, None),
     }
-    return assemble(entities, reorient_sensors(HAND2_TIP_COLLISION_GEOMS, HAND2_TIP_CONTACT_BODY_NAMES,
-                                               HAND2_DISTAL_FINGER_OBJECT_BODY_NAMES), extent=0.8)  # fmt: skip
+    return assemble(entities, reorient_sensors(s.tip_collision_geoms, s.tip_contact_body_names,
+                                               s.distal_finger_object_body_names), extent=0.8)  # fmt: skip
+
+
+def hand2_reorient_spec() -> mujoco.MjSpec:
+    return reorient_spec("hand2-reorient")
 
 
 def build_model(task: str = "hand2-reorient", options: MujocoOptions | None = None, exact_com: bool = False) -> mujoco.MjModel:
@@ -218,9 +268,9 @@ def build_model(task: str = "hand2-reorient", options: MujocoOptions | None = No
     body, so the randomized centre-of-mass offset couples its translation and rotation as rigid-body physics does;
     off by default because upstream's simulator (MuJoCo Warp) keeps the simple body's diagonal mass matrix and so
     drops that coupling (see supermimic_mlx.dex.events), and the baseline reproduces upstream."""
-    if task != "hand2-reorient":
+    if task not in SETUPS:
         raise NotImplementedError(task)
-    spec = hand2_reorient_spec()
+    spec = reorient_spec(task)
     if exact_com:
         spec.body("object/cube").simple = 0
     m = spec.compile()

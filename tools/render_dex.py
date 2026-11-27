@@ -18,7 +18,9 @@ from supermimic_mlx.dex.networks import load_actor_checkpoint
 from supermimic_mlx.dex.sim import DexEnv
 
 p = argparse.ArgumentParser()
-p.add_argument("--ckpt", required=True)
+p.add_argument("--ckpt", default=None, help="a checkpoint of supermimic_mlx.dex.train")
+p.add_argument("--upstream", default=None, help="or a released actor converted by tools/convert_dex_checkpoint.py")
+p.add_argument("--task", default="hand2-reorient", choices=("hand1-reorient", "hand2-reorient"))
 p.add_argument("--seed", type=int, default=0, help="the evaluation seed (randomization, goals, pushes)")
 p.add_argument("--world", type=int, default=0, help="which of --worlds to film")
 p.add_argument("--worlds", type=int, default=4)
@@ -33,16 +35,21 @@ p.add_argument("--out", default="hand.mp4")
 a = p.parse_args()
 
 kinematics.set_analytic_vjp(True)
-env = DexEnv(a.worlds, seed=a.seed, randomize=True, max_common_steps=20064)
+env = DexEnv(a.worlds, seed=a.seed, randomize=True, max_common_steps=20064, task=a.task)
 env.events.curriculum.set_levels(success=1.0, adaptive=1.0, apply=True)
 env.step_counter = 20064
 task = env.task
-actor = load_actor_checkpoint(a.ckpt)
+if a.upstream:
+    from supermimic_mlx.dex.networks import load_upstream_actor
+
+    actor, _ = load_upstream_actor(a.upstream)
+else:
+    actor = load_actor_checkpoint(a.ckpt)
 act = mx.compile(lambda h: actor(task.flatten_history(h)))
 
 model = env.model  # visual fields only below: the physics does not read them
 model.vis.global_.offwidth, model.vis.global_.offheight = max(a.width, 640), max(a.height, 480)
-tag_body = model.body("robot/right_wrist_tag_frame").id
+tag_body = model.body("robot/right_wrist_tag_frame").id if a.task == "hand2-reorient" else -1  # Hand 1: a site
 for i in range(model.ngeom):  # hide the collision meshes (translucent purple), the calibration jig and the tag frame's axes
     name = model.geom(i).name
     if (model.geom_group[i] == 2 and name != "object/cube_visual") or name == "robot/jig_table_visual" or model.geom_bodyid[i] == tag_body:

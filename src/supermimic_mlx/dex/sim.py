@@ -14,6 +14,7 @@ States are in the palm frame (mdp's convention); the palm's world pose comes fro
 
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import mlx.core as mx
@@ -36,15 +37,17 @@ def _quat_to_mat(q: np.ndarray) -> np.ndarray:
 class DexEnv:
     def __init__(self, num_envs: int, seed: int = 0, randomize: bool = True, max_common_steps: int = 20064,
                  nthread: int | None = None, exact_com: bool = False, task_cfg=REORIENT_50HZ,
-                 release_layout: bool = False, stagger_starts: bool = False):  # fmt: skip
+                 release_layout: bool = False, stagger_starts: bool = False, task: str = "hand2-reorient"):  # fmt: skip
         """release_layout: the simulator context and critic frame of the released checkpoints (Dex-Supermimic's first
         commit): per-geom friction + gains (106), and only the mass, damping and size DR ratios in the frame (162);
         otherwise upstream HEAD's six DR summary ratios + gains (46) and the full frame (165)."""
         self.N = num_envs
         self.rng = np.random.default_rng(seed)
-        self.model = S.build_model("hand2-reorient", exact_com=exact_com)
+        self.task_name = task
+        self.model = S.build_model(task, exact_com=exact_com)
         m = self.model
         self.decimation = S.REORIENT_DECIMATION
+        task_cfg = dataclasses.replace(task_cfg, cage_up_axis=S.SETUPS[task].cage_up_axis)
         self.task = ReorientTask(m, task_cfg, decimation=self.decimation)
         nthread = nthread if nthread is not None else int(os.environ.get("SIM_THREADS", os.cpu_count() or 8))
         self.batch = Batch(m, num_envs, nthread=min(nthread, max(1, num_envs // 8)))
@@ -53,7 +56,7 @@ class DexEnv:
         self.sensordata, self.actuator_force = b.bind("sensordata"), b.bind("actuator_force")
         self.mocap_pos, self.mocap_quat = b.bind("mocap_pos"), b.bind("mocap_quat")
         self.events = ReorientEvents(m, b, num_envs, self.rng, ReorientEventsCfg(control_hz=50, max_common_steps=max_common_steps),
-                                     randomize=randomize)  # fmt: skip
+                                     randomize=randomize, task=task)  # fmt: skip
         self.events.startup()
         cj = m.joint("object/cube_freejoint")
         self.cube_q, self.cube_d = int(m.jnt_qposadr[cj.id]), int(m.jnt_dofadr[cj.id])

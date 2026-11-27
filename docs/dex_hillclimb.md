@@ -1074,3 +1074,27 @@ the takeoff at 16-17 minutes in every recipe tried). What is left, from the deta
    shallower model) would cut it, and the narrower models tried lost per iteration.
 4. Seed variance of the takeoff (+-300 iterations) dominates any 2-seed comparison: judge on 4 seeds, by the
    takeoff iteration of the training log as well as by the final evaluation.
+
+## Hand 1 cube reorientation (2026-11-26: all three Dex-Supermimic tasks on MacMimic)
+
+Dex-Supermimic has three tasks: `hand1-reorient`, `hand2-reorient` (above) and `hand2-pen-spin`. Hand 1 is Wuji's
+reorient task with its base settings (Hand 2's are overrides of it); Wuji registers no 50 Hz Hand 1 task, so the
+target is Dex-Supermimic's recipe on Wuji's config (the same 50 Hz overrides as Hand 2). `--task hand1-reorient`
+(train / evaluate / tools/render_dex.py); the per-hand differences are `supermimic_mlx.dex.scene.SETUPS`:
+the hand (Wuji Hand 1: 21 bodies under the palm, actuators from its MJCF, ~3x weaker than Hand 2's measured gains),
+root and cube poses, the wrist tag (a site on the palm), the tip / distal contact geoms (no tip-sensor geoms: 23
+contact labels instead of 32), the pad / finger contact-parameter geoms, the cage's up axis (X), and the reset pitch
+(about the root's own Y axis, mjlab's reset_root_state_uniform; Hand 2 pitches about world Y through its mount).
+
+Port checks (the same three as Hand 2's):
+- Scene: every compiled field and name equals mjlab's compile of Wuji's Hand 1 scene (tests/test_dex_scene.py, both
+  hands). Dex-Supermimic's scenes (both hands) drop three force-only sensor groups (palm_object_contact,
+  robot_contact, undesired_object_contact) that its task never reads; the port keeps Wuji's set.
+- Rewards: every term equals upstream's on a 16-world x 400-step dump of Dex-Supermimic's Hand 1 task with its
+  released policy (tests/test_dex_parity.py, both hands; the dump's sensors placed by name).
+- The released Hand 1 policy in this simulator: 13.9 / 13.9 goals, 0.82 / 0.59 drops per world-minute (evaluation
+  seeds 0 / 1; mean angle 0.880 / 0.878 rad) vs upstream's evaluator 14.51 / 13.73 goals, 0.61 / 0.54 drops (0.877 /
+  0.884 rad). Drops are ~25-35 per evaluation, within noise.
+
+First run: `--preset macmimic25 --task hand1-reorient --max_hours 0.41667`, seed 0, alone on the M4 Pro (h1_m25_s0):
+the Hand 2 recipe unchanged.

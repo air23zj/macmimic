@@ -15,20 +15,20 @@ import pytest
 
 from supermimic_mlx.dex import assets
 
-REF = os.path.join(assets.DATA_DIR, "hand2-reorient_scene_mjlab.npz")
 VERSION_DEPENDENT = {
     "geom_pos", "geom_quat", "geom_size", "geom_aabb", "geom_rbound", "geom_sameframe",  # mesh frames (checked below)
     "mesh_pos", "mesh_quat", "dof_length", "body_weldid", "sensor_needstage", "actuator_ctrlspec", "eq_data",
 }  # fmt: skip
 
 
-@pytest.fixture(scope="module")
-def models():
-    if not os.path.exists(REF):
+@pytest.fixture(scope="module", params=["hand1-reorient", "hand2-reorient"])
+def models(request):
+    ref = os.path.join(assets.DATA_DIR, f"{request.param}_scene_mjlab.npz")
+    if not os.path.exists(ref):
         pytest.skip("run tools/build_dex_scene_mjlab.py first")
     from supermimic_mlx.dex.scene import build_model
 
-    return build_model(), np.load(REF, allow_pickle=True)
+    return build_model(request.param), np.load(ref, allow_pickle=True)
 
 
 def test_every_field_matches_mjlab(models):
@@ -74,4 +74,4 @@ def test_mesh_geoms_place_the_same_file_geometry(models):
         b = file_frame(ref["geom_pos"][g], ref["geom_quat"][g], ref["mesh_pos"][ref["geom_dataid"][g]], ref["mesh_quat"][ref["geom_dataid"][g]])
         assert np.abs(a[0] - b[0]).max() < 1e-9 and min(np.abs(a[1] - b[1]).max(), np.abs(a[1] + b[1]).max()) < 1e-9, m.geom(g).name
         n += 1
-    assert n == 55
+    assert n == {25: 34, 32: 55}[m.nbody]  # Hand 1, Hand 2 scenes

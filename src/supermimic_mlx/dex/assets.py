@@ -2,11 +2,12 @@
 # Copyright 2026 Wuji Technology Co., Ltd.
 # Modifications Copyright 2026 the supermimic-mlx authors: ported from wuji-mjlab 5fcc711
 # (src/wuji_mjlab/assets/robots/wuji_hand2/wuji_hand2_cfg.py, tasks/reorient/config/wuji_hand2/hand2_constants.py,
-# assets/objects/inhand_object/object_cfg.py) to plain MuJoCo: the mjlab EntityCfg wrappers are replaced by the
-# MjSpec builders below and supermimic_mlx.dex.scene; the spec edits themselves are unchanged.
-"""Wuji Hand 2 and the in-hand cube as MjSpecs, as Wuji's reorient task builds them.
+# assets/robots/wuji_hand/wuji_hand_cfg.py, tasks/reorient/reorient_constants.py, tasks/reorient/config/wuji_hand/
+# env_cfgs.py, assets/objects/inhand_object/object_cfg.py) to plain MuJoCo: the mjlab EntityCfg wrappers are replaced
+# by the MjSpec builders below and supermimic_mlx.dex.scene; the spec edits themselves are unchanged.
+"""Wuji Hand 1, Hand 2 and the in-hand cube as MjSpecs, as Wuji's reorient task builds them.
 
-Assets come from tools/download_dex_assets.sh (data/dex/): the Hand 2 MJCF and meshes of wuji-description (MIT) and
+Assets come from tools/download_dex_assets.sh (data/dex/): the hands' MJCFs and meshes of wuji-description (MIT) and
 Wuji's cube, textures and calibration jig (Apache-2.0).
 """
 
@@ -24,6 +25,7 @@ DATA_DIR = Path(os.environ.get("SUPERMIMIC_DATA", REPO / "data")) / "dex"
 WUJI_DESCRIPTION_DIR = DATA_DIR / "wuji-description"
 WUJI_MJLAB_ASSETS = DATA_DIR / "wuji-mjlab"
 WUJI_HAND2_DESCRIPTION_DIR = WUJI_DESCRIPTION_DIR / "hand2" / "hand2_2" / "body"
+WUJI_HAND1_DESCRIPTION_DIR = WUJI_DESCRIPTION_DIR / "hand" / "body-with-soft"
 WUJI_HAND2_JIG_TABLE_MESH = WUJI_MJLAB_ASSETS / "robots" / "wuji_hand2" / "meshes" / "right" / "jig_table.STL"
 INHAND_OBJECT_XML = WUJI_MJLAB_ASSETS / "objects" / "inhand_object" / "xmls" / "cube.xml"
 
@@ -338,6 +340,99 @@ def hand2_reorient_spec() -> mujoco.MjSpec:
     spec = apply_hand2_reorient_physics(spec)
     spec = apply_hand2_reorient_actuator_gains(spec)
     return apply_hand2_reorient_force_limits(spec)
+
+
+# ------------------------------------------------------------------ Hand 1 (wuji_hand_cfg.py, reorient_constants.py)
+_HAND1_UPSTREAM_MODEL, _HAND1_TASK_MODEL = "wujihand-right", "wujihand-right-mjlab"
+_HAND1_COLLISION_GEOMS = (
+    "right_palm_collision", "right_finger1_link2_col", "right_finger1_link2_softbody_col", "right_finger1_link3_col",
+    "right_finger1_link4_col", *(f"right_finger{f}_link{link}_col" for f in range(2, 6) for link in (2, 3, 4)),
+)  # fmt: skip
+_HAND1_TIP_SITES = {  # fingertip sites on each distal link, in its body frame
+    "right_finger1_link4": (0.00026399, -0.00020119, 0.032808), "right_finger2_link4": (-0.000749345, 0.0, 0.024),
+    "right_finger3_link4": (-0.00075, 0.0, 0.024), "right_finger4_link4": (-0.000811164, 0.0, 0.0239995),
+    "right_finger5_link4": (-0.000828016, 0.0, 0.0259994),
+}  # fmt: skip
+_HAND1_PALM_EXCLUDES = ("right_finger1_link1", "right_finger1_link2", "right_finger2_link2", "right_finger3_link2",
+                        "right_finger4_link2", "right_finger5_link2")  # fmt: skip
+
+
+def _apply_hand1_task_edits(spec: mujoco.MjSpec) -> mujoco.MjSpec:
+    """wuji_hand_cfg._apply_task_edits: options, contact defaults, collision-geom names, tip sites, palm excludes."""
+    if spec.modelname != _HAND1_UPSTREAM_MODEL or spec.sites or spec.excludes:
+        raise ValueError(f"Wuji Hand 1 MJCF {spec.modelname!r} is not the upstream hand the task edits expect "
+                         "(model name, no sites, no excludes)")  # fmt: skip
+    spec.modelname = _HAND1_TASK_MODEL
+    builtin = mujoco.MjSpec()
+    o = spec.option
+    o.jacobian, o.tolerance = builtin.option.jacobian, builtin.option.tolerance
+    o.timestep, o.integrator, o.iterations, o.ls_iterations = 0.01, mujoco.mjtIntegrator.mjINT_EULER, 5, 8
+    o.disableflags |= mujoco.mjtDisableBit.mjDSBL_EULERDAMP
+    d = builtin.default.geom
+    for geom in spec.geoms:  # contact defaults for every geom (the MJCF leaves them all at MuJoCo's)
+        if (list(geom.friction) != list(d.friction) or list(geom.solref) != list(d.solref)
+                or list(geom.solimp) != list(d.solimp) or geom.priority != d.priority):  # fmt: skip
+            raise ValueError(f"Wuji Hand 1 geom on {geom.parent.name!r} sets its own contact")
+        if geom.group == d.group:
+            geom.group = 3
+        geom.friction, geom.solref, geom.priority = (0.7, 0.005, 0.0001), (0.02, 1.5), 1
+    for geom in spec.geoms:
+        if not (geom.contype or geom.conaffinity):
+            continue
+        body = geom.parent.name
+        if body == "right_palm_link":
+            geom.name = "right_palm_collision"
+        elif geom.meshname.endswith("_softbody_simplified"):
+            geom.name = f"{body}_softbody_col"
+        else:
+            geom.name = f"{body}_col"
+    named = sorted(g.name for g in spec.geoms if g.name)
+    if named != sorted(_HAND1_COLLISION_GEOMS):
+        raise ValueError(f"Wuji Hand 1 collision geoms {named} differ from {sorted(_HAND1_COLLISION_GEOMS)}")
+    for body, pos in _HAND1_TIP_SITES.items():
+        spec.body(body).add_site(name=f"{body.removesuffix('_link4')}_tip", pos=pos, group=4)
+    for link in _HAND1_PALM_EXCLUDES:
+        spec.add_exclude(bodyname1="right_palm_link", bodyname2=link)
+    return spec
+
+
+def hand1_spec(hand_side: str = "right") -> mujoco.MjSpec:
+    """Wuji Hand 1 (the mesh-palm, softbody-thumb MJCF) with the task edits (wuji_hand_cfg._get_spec)."""
+    if hand_side != "right":
+        raise ValueError(f"Unsupported hand_side {hand_side!r}. Only 'right' is supported.")
+    xml_path = WUJI_HAND1_DESCRIPTION_DIR / "mjcf" / f"{hand_side}_simplified.xml"
+    if not xml_path.is_file():
+        raise FileNotFoundError(f"{xml_path} missing: run tools/download_dex_assets.sh")
+    spec = mujoco.MjSpec.from_file(str(xml_path))
+    mesh_dir = xml_path.parent / spec.meshdir
+    spec.assets = {f"{spec.meshdir}/{m.file}" if spec.meshdir else m.file: (mesh_dir / m.file).read_bytes() for m in spec.meshes}
+    return _apply_hand1_task_edits(spec)
+
+
+REORIENT_HAND1_PALM_NORMAL_AXIS = 0
+REORIENT_HAND1_ROOT_POS = (0.0, 0.0, 0.5)
+REORIENT_HAND1_ROOT_ROT = (0.70710678, 0.0, -0.70710678, 0.0)  # the mount's R_y(-90 deg)
+REORIENT_HAND1_TAG_POS = (0.0262, 0.0, -0.0563)  # the reorient tag is part of the task rig, on the palm
+REORIENT_HAND1_TAG_ROT = (0.70710678, 0.0, 0.70710678, 0.0)
+REORIENT_HAND1_CUBE_INIT_POS = (-0.0967, 0.0100, 0.5599)
+REORIENT_HAND1_CUBE_INIT_ROT = (1.0, 0.0, 0.0, 0.0)
+REORIENT_HAND1_JOINT_POS: dict[str, float] = {
+    ".*_finger1_joint1": 0.8, ".*_finger1_joint2": -0.0215, ".*_finger1_joint3": 0.285, ".*_finger1_joint4": 0.582,
+    ".*_finger2_joint1": 0.441, ".*_finger2_joint2": 0.163, ".*_finger2_joint3": 0.822, ".*_finger2_joint4": 0.494,
+    ".*_finger3_joint1": 0.448, ".*_finger3_joint2": -0.0832, ".*_finger3_joint3": 0.883, ".*_finger3_joint4": 0.305,
+    ".*_finger4_joint1": 0.594, ".*_finger4_joint2": -0.268, ".*_finger4_joint3": 1.13, ".*_finger4_joint4": 0.18,
+    ".*_finger5_joint1": 1.2, ".*_finger5_joint2": -0.228, ".*_finger5_joint3": 0.794, ".*_finger5_joint4": 0.407,
+}  # fmt: skip
+
+
+def hand1_reorient_spec() -> mujoco.MjSpec:
+    """The Hand 1 with its reorient wrist-tag site (wuji_hand/env_cfgs._get_reorient_spec); its actuators stay the
+    MJCF's own."""
+    spec = hand1_spec()
+    spec.body("right_palm_link").add_site(name="right_wrist_tag", type=mujoco.mjtGeom.mjGEOM_BOX, pos=REORIENT_HAND1_TAG_POS,
+                                          quat=REORIENT_HAND1_TAG_ROT, size=(0.0252, 0.0252, 0.0006),
+                                          rgba=(1.0, 0.9, 0.0, 0.5), group=1)  # fmt: skip
+    return spec
 
 
 # ------------------------------------------------------------------ the in-hand cube (object_cfg.py)

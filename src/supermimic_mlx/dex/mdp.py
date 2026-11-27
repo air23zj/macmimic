@@ -57,7 +57,7 @@ class ReorientCfg:
     # cage (CageEscapePenalty / cage_drop)
     cage_margin: float = 0.01
     cage_up_margin: float = 0.03
-    cage_up_axis: int = 1  # REORIENT_HAND2_PALM_NORMAL_AXIS
+    cage_up_axis: int = 1  # the palm normal: Hand 2's Y (1); Hand 1's X (0) (supermimic_mlx.dex.scene.SETUPS)
     max_outside_steps: int = 10
     drop_scale: float = 4.0
     counter_decay: float = 0.5
@@ -210,9 +210,9 @@ class ReorientTask:
 
     # -------------------------------------------------------------- contacts
     def contact_layout(self, m: mujoco.MjModel) -> None:
-        """Indices into sensordata of the "found" sensors, in Dex-Supermimic's 32-value contact layout:
-        5 fingertips (each: its link4 or tip-sensor geom touches the cube), palm / proximal, distal, 25 finger
-        self-collision slots (finger_collision, one per finger geom)."""
+        """Indices into sensordata of the "found" sensors, in Dex-Supermimic's contact layout: 5 fingertips (each:
+        its link4 or (Hand 2) tip-sensor geom touches the cube), palm / proximal, distal, one finger self-collision
+        slot per finger geom (finger_collision): 32 values on Hand 2 (25 slots), 23 on Hand 1 (16)."""
         def found(prefix):
             out = []
             for s in range(m.nsensor):
@@ -226,11 +226,11 @@ class ReorientTask:
         self.palm_found = [adr for _, adr in found("palm_object_found_")]
         self.distal_found = [adr for _, adr in found("distal_finger_object_found_")]
         self.collision_found = [adr for _, adr in found("finger_collision_")]
-        assert all(len(g) == 2 for g in self.tip_groups) and len(self.collision_found) == 25, (self.tip_groups, len(self.collision_found))
+        assert all(len(g) == len(self.tip_groups[0]) > 0 for g in self.tip_groups) and self.collision_found, self.tip_groups
         self.num_contacts = 5 + 1 + 1 + len(self.collision_found)
 
     def contacts_from_sensors(self, sensordata: np.ndarray) -> np.ndarray:
-        """(N, 32) contact labels from the simulator's sensordata."""
+        """(N, num_contacts) contact labels from the simulator's sensordata."""
         sd = sensordata > 0
         tips = np.stack([sd[:, g].any(-1) for g in self.tip_groups], -1)
         palm = sd[:, self.palm_found].any(-1, keepdims=True)

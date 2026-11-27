@@ -1,5 +1,6 @@
 """Per-term reward parity with upstream's mjlab: the port's task model, fed the inputs upstream's reward manager used
-(a local dump of Wuji's WujiHand2_Reorient_50Hz with a released policy: data/third_party/ref_eval/reward_parity_dump.py),
+(local dumps of Wuji's WujiHand2_Reorient_50Hz and of the Hand 1 task at Dex-Supermimic's 50 Hz recipe, each with its
+released policy: data/third_party/ref_eval/reward_parity_dump.py),
 reproduces every term. Orientation and tip slide differ slightly because mjlab reads body poses and site velocities
 one physics substep stale; the port computes them from the post-step state (as Dex-Supermimic's own model does)."""
 
@@ -11,23 +12,39 @@ import pytest
 
 from supermimic_mlx.dex import assets
 
-DUMP = os.path.join(assets.DATA_DIR, "..", "third_party", "ref_eval", "results", "reward_parity_hand2.npz")
+DUMP = os.path.join(assets.DATA_DIR, "..", "third_party", "ref_eval", "results", "reward_parity_{}.npz")
 KEY = {"orientation_alignment": "orientation", "hand_pose": "hand_pose", "action_rate": "action_rate", "action_hf": "action_hf",
        "torque": "torque", "tip_slide": "tip_slide", "cage_escape": "cage", "finger_collision": "finger_collision",
        "hold_escalation": "hold", "palm_detach": "palm_detach"}  # fmt: skip
 EXACT = {"hand_pose", "action_rate", "action_hf", "torque", "finger_collision", "hold_escalation", "palm_detach"}
 
 
-@pytest.mark.skipif(not os.path.exists(DUMP), reason="local upstream dump not present")
-def test_reward_terms_match_upstream():
-    from supermimic_mlx.dex.mdp import ReorientTask
-    from supermimic_mlx.dex.scene import build_model
+@pytest.mark.parametrize("task_name", ["hand1-reorient", "hand2-reorient"])
+def test_reward_terms_match_upstream(task_name):
+    import dataclasses
+
+    from supermimic_mlx.dex.mdp import REORIENT_50HZ, ReorientTask
+    from supermimic_mlx.dex.scene import SETUPS, build_model
     from supermimic_mlx.dex.sim import _quat_to_mat
 
-    z = np.load(DUMP, allow_pickle=True)
+    dump = DUMP.format(task_name.split("-")[0])
+    if not os.path.exists(dump):
+        pytest.skip("local upstream dump not present")
+    z = np.load(dump, allow_pickle=True)
     names = list(z["term_names"])
-    m = build_model()
-    task = ReorientTask(m)
+    m = build_model(task_name)
+    sensordata = z["sensordata"]
+    if sensordata.shape[-1] != m.nsensordata:  # a Dex-Supermimic scene: Wuji's sensors without the three force-only
+        # groups its task never reads; place its sensors at this scene's addresses by name
+        ref = np.load(os.path.join(assets.DATA_DIR, f"{task_name}_scene_mjlab_dex.npz"), allow_pickle=True)
+        theirs_adr = dict(zip(ref["sensor_names"], ref["sensor_adr"]))
+        full = np.zeros(sensordata.shape[:-1] + (m.nsensordata,), sensordata.dtype)
+        for i in range(m.nsensor):
+            if m.sensor(i).name in theirs_adr:
+                a0, n0 = int(m.sensor_adr[i]), int(m.sensor_dim[i])
+                full[..., a0 : a0 + n0] = sensordata[..., theirs_adr[m.sensor(i).name] : theirs_adr[m.sensor(i).name] + n0]
+        sensordata = full
+    task = ReorientTask(m, dataclasses.replace(REORIENT_50HZ, cage_up_axis=SETUPS[task_name].cage_up_axis))
     cq, cd = m.jnt_qposadr[m.joint("object/cube_freejoint").id], m.jnt_dofadr[m.joint("object/cube_freejoint").id]
     T, N = z["qpos"].shape[:2]
     ours, theirs = {n: [] for n in names}, {n: [] for n in names}
@@ -45,7 +62,7 @@ def test_reward_terms_match_upstream():
                    c1=f("hf_c1"), c2=f("hf_c2"), a1=f("prev_action"), a2=f("prev_prev_action"), age=f("hf_age"))  # fmt: skip
         aux = dict(palm_p=mx.array(pp.astype(np.float32)), palm_R=mx.array(pR.astype(np.float32)), pert_dir=mx.zeros((N, 3)),
                    pert_vel=mx.zeros((N, 6)), env_origin=mx.zeros((N, 3)), dr=mx.ones((N, 6)))  # fmt: skip
-        _, _, parts = task.reward(mx.array(x.astype(np.float32)), mem, aux, f("action"), mx.array(task.contacts_from_sensors(z["sensordata"][t])),
+        _, _, parts = task.reward(mx.array(x.astype(np.float32)), mem, aux, f("action"), mx.array(task.contacts_from_sensors(sensordata[t])),
                                   f("actuator_force"), terms=True, target=f("target"))  # fmt: skip
         for i, n in enumerate(names):
             ours[n].append(np.array(parts[KEY[n]]) / task.dt)

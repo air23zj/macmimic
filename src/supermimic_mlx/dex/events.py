@@ -62,14 +62,13 @@ import numpy as np
 
 from .. import nprot
 from . import assets as A
+from .scene import SETUPS
 
-# ------------------------------------------------------------------ upstream term parameters (Hand 2, wuji_hand2/env_cfgs.py)
+# ------------------------------------------------------------------ upstream term parameters (reorient_terms.py; the
+# geoms of contact_params_palm_thumb / contact_params_fingers differ per hand: supermimic_mlx.dex.scene.SETUPS)
 ROBOT, OBJECT = "robot/", "object/"
 ROBOT_FRICTION_GEOMS = (".*palm_.*", ".*finger.*_col")  # robot_friction, and the friction ratio of dr_params
-ROBOT_GEOM_SIZE_GEOMS = (r".*finger[1-5]_link[2-3]_col",)  # HAND1_GEOM_SIZE_DR_GEOMS (capsules on Hand 2)
-SOFT_PAD_GEOMS = ("right_palm_collision", "right_finger1_link2_col", "right_finger1_link3_col", "right_finger1_link4_col",
-                  "right_finger1_tip_sensor_col")  # fmt: skip
-FINGER_CONTACT_PARAM_GEOMS = (r".*finger[2-5]_link[2-4]_col", r".*finger[2-5]_tip_sensor_col")
+ROBOT_GEOM_SIZE_GEOMS = (r".*finger[1-5]_link[2-3]_col",)  # HAND1_GEOM_SIZE_DR_GEOMS (both hands: capsules)
 ROBOT_PITCH_RANGE = (-0.4, 0.1)
 JOINT_RESET_RANGES = ((".*_joint1", (-0.3, -0.1)), (".*_joint2", (0.0, 0.0)), (".*_joint3", (-0.3, -0.1)),
                       (".*_joint4", (-0.3, -0.1)))  # fmt: skip
@@ -109,8 +108,7 @@ class ReorientEventsCfg:
     link_inertia_range: tuple[float, float] = (0.4, 1.5)  # robot_link_inertia: per body and principal axis
     link_mass_range: tuple[float, float] = (0.4, 1.5)  # robot_link_mass: dr.body_mass, scale per body (inertia kept)
     # reset
-    robot_pitch_range: tuple[float, float] = ROBOT_PITCH_RANGE  # about world Y through the mount pivot
-    pivot_in_root: tuple[float, float, float] = A.REORIENT_HAND2_MOUNT_POS
+    robot_pitch_range: tuple[float, float] = ROBOT_PITCH_RANGE
     joint_reset_ranges: tuple = JOINT_RESET_RANGES  # abs offsets added to the default pose, clipped to soft limits
     cube_pos_noise: float = 0.01
     # interval push (object_disturbance_force)
@@ -213,13 +211,13 @@ def random_quat_uniform(rng: np.random.Generator, n: int) -> np.ndarray:
 class _Index:
     """Model ids of everything the events touch."""
 
-    def __init__(self, m: mujoco.MjModel):
+    def __init__(self, m: mujoco.MjModel, task: str = "hand2-reorient"):
         O = mujoco.mjtObj
         geoms = lambda pats: _entity_ids(m, O.mjOBJ_GEOM, m.ngeom, ROBOT, pats)  # noqa: E731
         self.friction_geoms = geoms(ROBOT_FRICTION_GEOMS)
         self.size_geoms = geoms(ROBOT_GEOM_SIZE_GEOMS)
-        self.pad_geoms = geoms(tuple(re.escape(n) for n in SOFT_PAD_GEOMS))
-        self.finger_param_geoms = geoms(FINGER_CONTACT_PARAM_GEOMS)
+        self.pad_geoms = geoms(tuple(re.escape(n) for n in SETUPS[task].soft_pad_geoms))
+        self.finger_param_geoms = geoms(SETUPS[task].finger_contact_param_geoms)
         # every active collision geom of the hand, then of the cube (by body, as unnamed geoms count too): the friction
         # context of the released checkpoints (Dex-Supermimic's first commit, SimReader.collision_geom_ids)
         body = lambda g: mujoco.mj_id2name(m, O.mjOBJ_BODY, int(m.geom_bodyid[g])) or ""  # noqa: E731
@@ -347,17 +345,19 @@ class ReorientCurriculum:
 class ReorientEvents:
     """Startup randomization, resets, the interval push and the curricula of the reorient task for one batch.
 
-    ``model``: the scene (supermimic_mlx.dex.scene.build_model("hand2-reorient")); ``batch``: its mujoco.batch.Batch
+    ``model``: the scene of ``task`` (supermimic_mlx.dex.scene.build_model(task)); ``batch``: its mujoco.batch.Batch
     with ``num_envs`` simulations; ``rng``: a NumPy Generator; ``randomize=False``: upstream's play mode."""
 
     def __init__(self, model: mujoco.MjModel, batch, num_envs: int, rng: np.random.Generator,
-                 cfg: ReorientEventsCfg | None = None, randomize: bool = True):  # fmt: skip
+                 cfg: ReorientEventsCfg | None = None, randomize: bool = True, task: str = "hand2-reorient"):  # fmt: skip
         if batch.nsim != num_envs:
             raise ValueError(f"batch has {batch.nsim} simulations, not {num_envs}")
         self.model, self.batch, self.N, self.rng = model, batch, num_envs, rng
         self.cfg = cfg if cfg is not None else ReorientEventsCfg()
         self.randomize = randomize
-        self.ix = ix = _Index(model)
+        self.ix = ix = _Index(model, task)
+        setup = SETUPS[task]
+        self.pivot_in_root = setup.pivot_in_root
         self.default = {k: np.array(getattr(model, k)) for k in (
             "geom_friction", "geom_size", "geom_rbound", "geom_aabb", "geom_solref", "geom_solimp", "body_ipos",
             "body_mass", "body_inertia", "actuator_gainprm", "actuator_biasprm", "dof_armature", "dof_damping")}  # fmt: skip
@@ -367,9 +367,9 @@ class ReorientEvents:
         lo, hi = model.jnt_range[ix.joints, 0], model.jnt_range[ix.joints, 1]
         mid, half = (lo + hi) / 2, (hi - lo) / 2 * self.cfg.soft_joint_pos_limit_factor
         self.soft_lo, self.soft_hi = mid - half, mid + half
-        self.root_pos = np.asarray(A.REORIENT_HAND2_ROOT_POS, dtype=np.float64)
-        self.root_quat = np.asarray(A.REORIENT_HAND2_ROOT_ROT, dtype=np.float64)
-        self.cube_pos = np.asarray(A.REORIENT_HAND2_CUBE_INIT_POS, dtype=np.float64)
+        self.root_pos = np.asarray(setup.root_pos, dtype=np.float64)
+        self.root_quat = np.asarray(setup.root_rot, dtype=np.float64)
+        self.cube_pos = np.asarray(setup.cube_pos, dtype=np.float64)
         J = len(ix.joints)
         offs = np.zeros((J, 2))
         for pat, rng_ in self.cfg.joint_reset_ranges:  # every matching pattern overwrites, as upstream's loop does
@@ -540,8 +540,9 @@ class ReorientEvents:
         """Reset events for worlds ``ids`` (sorted unique ints or a boolean mask), as mjlab's _reset_idx runs them:
         MuJoCo reset to the model defaults (clears velocities, controls and the solver warm start), then
 
-        - reset_robot_pose (reset_root_pose_about_world_axes): the mocap root pitched by U(-0.4, 0.1) rad about the
-          world Y axis through the mount pivot (palm frame ``pivot_in_root``);
+        - reset_robot_pose: the mocap root pitched by U(-0.4, 0.1) rad: Hand 2 (reset_root_pose_about_world_axes) about
+          the world Y axis through the mount pivot (palm frame ``pivot_in_root``), Hand 1 (reset_root_state_uniform)
+          about the root's own Y axis;
         - reset_robot_joints (reset_joints_within_limits_range, abs, default offset): default pose + U(range) per
           joint, clipped to the soft limits; zero joint velocity;
         - reset_object_pose (reset_object_orientation): uniform random cube orientation, init position + U(-1, 1) *
@@ -559,14 +560,17 @@ class ReorientEvents:
             return dict(ids=ids, joint_pos=np.zeros((0, len(ix.joints))), palm_pos=np.zeros((0, 3)), palm_quat=np.zeros((0, 4)),
                         cube_pos=np.zeros((0, 3)), cube_quat=np.zeros((0, 4)), pitch=e)  # fmt: skip
         self.batch.reset(ids, stage=mujoco.mjtStage.mjSTAGE_NONE)
-        # robot root: world-axis pitch about the pivot
+        # robot root: the pitch about world Y through the pivot (Hand 2), or about the root's own Y axis (Hand 1)
         pitch = rng.uniform(*c.robot_pitch_range, n)
         delta = np.zeros((n, 4))
         delta[:, 0], delta[:, 2] = np.cos(pitch / 2), np.sin(pitch / 2)  # quat_from_euler_xyz(0, pitch, 0)
         root_pos, root_quat = np.broadcast_to(self.root_pos, (n, 3)), np.broadcast_to(self.root_quat, (n, 4))
-        center = root_pos + quat_apply(root_quat, np.broadcast_to(np.asarray(c.pivot_in_root, dtype=np.float64), (n, 3)))
-        palm_pos = center + quat_apply(delta, root_pos - center)
-        palm_quat = quat_mul(delta, root_quat)
+        if self.pivot_in_root is None:
+            palm_pos, palm_quat = root_pos.copy(), quat_mul(root_quat, delta)
+        else:
+            center = root_pos + quat_apply(root_quat, np.broadcast_to(np.asarray(self.pivot_in_root, dtype=np.float64), (n, 3)))
+            palm_pos = center + quat_apply(delta, root_pos - center)
+            palm_quat = quat_mul(delta, root_quat)
         self.mocap_pos[ids, ix.mocap_id] = palm_pos
         self.mocap_quat[ids, ix.mocap_id] = palm_quat
         # joints
