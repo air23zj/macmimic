@@ -272,6 +272,7 @@ class Learner:
         # the compiled updates' inputs: mx.compile freezes any other array it reads at its first trace (until
         # 2026-11-24 the switch sat outside them, so every compiled run imagined without the head)
         self._flags = {"use_fail": mx.array(0.0)}
+        self.freeze_head = False  # --freeze_head (diagnostic): no head training, no head-normalizer updates; read at trace time
         self.state = [self.actor.state, self.wm.state, self.fail.state, self.critic.state, self.opt_pi.state, self.opt_wm.state,
                       self.opt_fail.state, self.opt_v.state, self._flags]  # fmt: skip
         self._act_clip = row_grad_clip(cfg.act_grad_clip) if cfg.act_grad_clip > 0 else None
@@ -360,7 +361,8 @@ class Learner:
         rows only; ``ok`` (0-dim bool) skips the batch."""
         self.wm.norm.update(self.wm_inputs(x, xi, unflatten_aux(aux), u), ok)
         self.wm.delta_norm.update(difference(x, x1), ok)
-        self.fail.norm.update(self.true_features(x1, m, aux, action, target, contact, xi), ok)
+        if not self.freeze_head:
+            self.fail.norm.update(self.true_features(x1, m, aux, action, target, contact, xi), ok)
 
     def _wm_loss(self, w, lr_unused):
         c, task = self.cfg, self.task
@@ -421,7 +423,7 @@ class Learner:
         return loss / self.cfg.wm_window, fl
 
     def wm_update(self, w: dict, lr: float, head: bool = True):
-        return (self._wm_c if head else self._wm_c_nohead)(w, mx.array(lr))
+        return (self._wm_c if head and not self.freeze_head else self._wm_c_nohead)(w, mx.array(lr))
 
     def wm_holdout_loss(self, w: dict):
         return self._wm_loss(w, None)[0] / self.cfg.wm_window

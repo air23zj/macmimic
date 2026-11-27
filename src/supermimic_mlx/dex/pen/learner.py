@@ -149,7 +149,8 @@ class PenLearner(Learner):
         state), wrench, tau of the training worlds; ``ok`` (0-dim bool) skips the batch."""
         self.wm.norm.update(self.wm_inputs(x, xi, wrench, u), ok)
         self.wm.delta_norm.update(difference(x, x1), ok)
-        self.fail.norm.update(self.true_features(x1, m, action, u, c, tau, xi), ok)
+        if not self.freeze_head:  # --freeze_head
+            self.fail.norm.update(self.true_features(x1, m, action, u, c, tau, xi), ok)
 
     # ------------------------------------------------------------------ world model + termination head
     def _wm_loss(self, w, lr_unused):

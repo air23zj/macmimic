@@ -184,6 +184,8 @@ def parse(argv=None):
       "hand kinematics of its predicted states (the states themselves keep theirs); imagination is unchanged")
     a("--head_every", type=int, default=1, help="the termination head trains on every k-th world-model batch only (the "
       "last of an iteration's batches always); 1 = every batch (upstream)")
+    a("--freeze_head", action="store_true", help="diagnostic: the termination head is fixed - no gradient steps, no "
+      "normalizer updates (use with --init_from ... --init_parts fail)")
     a("--stagger_starts", action="store_true", help="the training worlds' first episodes end at a uniform 1..max steps "
       "(later ones at the full length), so their ages spread out instead of every world timing out together "
       "(upstream: all start together)")
@@ -380,6 +382,9 @@ def main(argv=None):
         for part in args.init_parts.split(","):
             mods[part].update(unflat(tree[part]))
         print(f"[dex] {args.init_parts} from {args.init_from}", flush=True)
+    L.freeze_head = args.freeze_head  # read when the compiled updates are traced (first call), after this point
+    if args.freeze_head and not (args.init_from and "fail" in args.init_parts.split(",")):
+        print("[dex] warning: --freeze_head without --init_from ... fail freezes a randomly initialized head", flush=True)
     rfields = pen_fields(env) if pen else fields(args.num_envs, env.task.num_contacts)
     buf = DexReplay(args.buffer_steps, args.num_envs, rfields, seed=args.seed)
     rng = np.random.default_rng(args.seed + 1)
