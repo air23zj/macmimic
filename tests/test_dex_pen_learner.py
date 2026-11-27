@@ -1,7 +1,8 @@
 """The pen-spin learner (supermimic_mlx.dex.pen.learner.PenLearner): its network sizes, imagination's reference (exact
 lookup from the memory's clip time, as the environment's), its reward on true transitions (the task's, with the
 executed target the environment computed), the clip end as a terminal without bootstrap, the emulated action freeze
-(the simulator's rule), and one finite world-model and policy update on a short replay."""
+(the simulator's rule), one finite world-model and policy update on a short replay, the termination head's charge from
+the recorded actuator forces, the 4x imagined velocity noise, and the reorient options it rejects."""
 
 import dataclasses
 
@@ -84,8 +85,8 @@ def test_shapes():
     np.testing.assert_array_equal(np.array(ctx[:, 301:321]), np.array(mem["charge"]))
     np.testing.assert_allclose(np.array(ctx[:, 321]), np.array(mem["time"]) * 0.02, rtol=1e-6)
     np.testing.assert_array_equal(np.array(ctx[:, 322:]), env.xi)
-    x1, m, a, c = (mx.array(rec[k]) for k in ("x1", "m", "action", "c"))
-    head = L.true_features(x, x1, m, a, u, c, xi)
+    x1, m, a, c, tau = (mx.array(rec[k]) for k in ("x1", "m", "action", "c", "tau"))
+    head = L.true_features(x1, m, a, u, c, tau, xi)
     assert head.shape == (2, 426)
     assert L.act(mx.array(rec["hist"])).shape == (2, 20)
     wm_flags = {f.name for f in dataclasses.fields(LearnerCfg) if f.name.startswith("wm_") and f.type == "bool"}
@@ -222,7 +223,7 @@ def _replay(env, L, T=12):
     N = env.N
     buf = DexReplay(T, N, env.replay_fields(), seed=0)
     rng = np.random.default_rng(0)
-    keys = ("x", "x1", "u", "m", "action", "c", "wrench")  # PenLearner.update_norms
+    keys = ("x", "x1", "u", "m", "action", "c", "wrench", "tau")  # PenLearner.update_norms
     for _ in range(T):
         rec, _ = env.step(mx.array(rng.uniform(-1, 1, (N, 20)).astype(np.float32)))
         buf.add(rec)
@@ -329,3 +330,79 @@ def test_compiled_update_sees_the_level():
     on = rollout()
     assert abs(on - off) > 1e-3 * abs(off)
     np.testing.assert_allclose(update(), on, rtol=1e-4)
+
+
+def test_head_charge_from_recorded_forces():
+    """The termination head's input on a recorded transition (its normalizer's, and the true branch with the next
+    memory in world-model windows) advances the overcurrent charge with the replay's actuator forces: its charge is
+    the one the environment's memory holds after the step. The PD law on the recorded pre-step state gives another."""
+    from supermimic_mlx.dex.pen.task import unflatten_memory
+
+    env = _env(8, mode="final", seed=2)
+    L = _learner(env, head_true_memory="next")
+    rng = np.random.default_rng(1)
+    recs = [env.step(mx.array(rng.uniform(-1, 1, (8, 20)).astype(np.float32)))[0] for _ in range(4)]
+    r0, r1 = recs[2], recs[3]
+    keep = ~r0["done"]
+    assert keep.any()
+    x, x1, m, a, u, c, tau = (mx.array(r0[k]) for k in ("x", "x1", "m", "action", "u", "c", "tau"))
+    xi = mx.array(env.xi)
+    ch = slice(58 + 301, 58 + 321)
+    want = np.array(unflatten_memory(mx.array(r1["m"]))["charge"])[keep]
+    got = np.array(L.true_features(x1, m, a, u, c, tau, xi))[:, ch][keep]
+    np.testing.assert_allclose(got, want, atol=1e-6)
+    kp, kd = L.gains(xi)
+    pd = env.task.pd_torque(x, u, kp, kd, mx.array(env.limits))
+    assert np.abs(np.array(L.true_features(x1, m, a, u, c, pd, xi))[:, ch][keep] - want).max() > 1e-4
+    _, wm, _ = _replay(env, L)
+    _, (_, true) = L._wm_loss(wm, None)
+    mask = np.array(wm["mask"])
+    for j in range(L.cfg.wm_window - 1):
+        live = mask[:, j + 1] > 0
+        nxt = np.array(unflatten_memory(wm["m"][:, j + 1])["charge"])
+        np.testing.assert_allclose(np.array(true[:, j, ch])[live], nxt[live], atol=1e-5)
+
+
+def test_imagined_velocity_noise_4x():
+    """imag_vel_noise_4x (pen_dexsupermimic): the imagined observation's joint-velocity term is 0.25 (qd + U(+-0.2)),
+    4x the simulator's U(+-0.05) on the same draws; the joint-position noise and every other term are unchanged
+    (each deviation is from the noise-free observation of the same imagined step)."""
+    env = _env(8, mode="trained", seed=3)
+    rng = np.random.default_rng(1)
+    for _ in range(3):
+        rec, _ = env.step(mx.array(rng.uniform(-1, 1, (8, 20)).astype(np.float32)))
+    obs = {}
+    for name, kw in (("clean", dict(imag_obs_noise=False)), ("sim", {}), ("4x", dict(imag_vel_noise_4x=True))):
+        L = _learner(env, horizon=2, **kw)
+        seen = []
+        L.actor = lambda o, seen=seen: (seen.append(o), mx.zeros((o.shape[0], 20)))[1]
+        L.wm = _TrueWorld(rec["x1"], rec["contact"])
+        L._rollout(_start(env, rec), mx.array(0.0), mx.random.key(5))
+        obs[name] = np.array(seen[1])  # the first imagined observation (of the world model's x1)
+    sim, x4 = obs["sim"] - obs["clean"], obs["4x"] - obs["clean"]
+    q, qd = slice(89, 109), slice(109, 129)
+    np.testing.assert_allclose(x4[:, q], sim[:, q], atol=1e-6)
+    assert np.abs(sim[:, q]).max() > 0
+    np.testing.assert_allclose(x4[:, qd], 4 * sim[:, qd], atol=1e-6)
+    assert 0 < np.abs(sim[:, qd]).max() <= 0.25 * 0.05 + 1e-6 and np.abs(x4[:, qd]).max() <= 0.25 * 0.2 + 1e-6
+    rest = np.r_[0:89, 129:155]
+    np.testing.assert_array_equal(x4[:, rest], 0.0)
+    np.testing.assert_array_equal(sim[:, rest], 0.0)
+
+
+def test_reorient_options_rejected():
+    """The reorient learner's options with nothing to act on in the pen (no imagined pushes, no cube outliers, no cube
+    symmetry) are errors, not silently ignored; so is the reorient task's step."""
+    from supermimic_mlx.dex.pen.learner import PenLearner
+
+    env = _env(2, mode="final")
+    for kw, name in ((dict(imag_push=False), "imag_push"), (dict(imag_obs_outliers=False), "imag_obs_outliers")):
+        with pytest.raises(ValueError, match=name):
+            PenLearner(env.task, 46, LearnerCfg(**{**TINY, **kw}), ref=env.ref)
+    PenLearner(env.task, 46, LearnerCfg(**{**TINY, "imag_obs_noise": False, "imag_obs_outliers": False}), ref=env.ref)
+    L = _learner(env)
+    _, wm, _ = _replay(env, L, T=6)
+    with pytest.raises(ValueError, match="sym"):
+        L._wm_loss(dict(wm, sym=mx.zeros((wm["x"].shape[0], 3, 3))), None)
+    with pytest.raises(NotImplementedError):
+        L.step_task(*[None] * 9)

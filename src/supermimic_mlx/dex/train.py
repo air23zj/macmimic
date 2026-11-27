@@ -1,7 +1,9 @@
-"""Training of the Wuji Hand 2 cube-reorientation task on Apple silicon (the hand SuperMimic variant, MLX).
+"""Training of the Wuji hand tasks on Apple silicon (the hand SuperMimic variant, MLX): cube reorientation (Hand 1,
+Hand 2) and the Hand 2 pen spin (--task hand2-pen-spin, its pen_* presets).
 
     python -m supermimic_mlx.dex.train --preset dexsupermimic --log_dir logs/dex/dsm_s0 --seed 0
     python -m supermimic_mlx.dex.train --preset macmimic --log_dir logs/dex/mm_s0 --seed 0
+    python -m supermimic_mlx.dex.train --task hand2-pen-spin --preset pen_dexsupermimic --log_dir logs/dex/pen_dsm_s0
 
 Presets:
 - dexsupermimic: Dex-Supermimic's recipe (its code defaults and the released checkpoints' stored configs): 1024
@@ -12,8 +14,12 @@ Presets:
   design.md, section 6): world model 3 x 1024 with Muon at 8x the step size and 3 updates per iteration (the policy
   keeps upstream's Adam), no world-model-only warm-up, bf16 LayerNorm, and a policy batch of 4,096 imagined starts
   (one batch of 1,024 gives a gradient that is mostly noise; 4x the batch costs 2.1x the iteration time).
+- pen_dexsupermimic / pen_macmimic: the pen spin (supermimic_mlx.dex.pen: PenEnv, PenLearner) with Dex-Supermimic's
+  pen recipe, or with macmimic30's levers that carry over (see PRESETS). The reorient-only options (the cube's
+  world-model inputs and symmetry, goals, COM, cage logic, release layout, staggered starts) are errors there.
 Every preset value can be overridden by its flag. Checkpoints are evaluated as they are written (supermimic_mlx.dex.
-evaluate, 64 worlds) and pruned like the humanoid runs' (newest, best, not yet evaluated).
+evaluate, 64 worlds; the pen: supermimic_mlx.dex.pen.evaluate in "trained" mode at the run's curriculum) and pruned like
+the humanoid runs' (newest, best, not yet evaluated).
 """
 
 from __future__ import annotations
@@ -37,6 +43,12 @@ from .buffer import DexReplay
 from .learner import AUX_DIM, MEM_DIM, NJ, Learner, LearnerCfg, cosine_lr, cube_rotations
 from .networks import Actor
 
+PEN_TASK = "hand2-pen-spin"
+# the reorient tasks' options at their neutral values (the cube's world-model inputs and symmetry, imagined goals, its
+# exact COM, the release layout, the hard cage logic, staggered first episodes): any other value is an error for the pen
+REORIENT_ONLY = dict(wm_cube_sym=False, imag_goal_frac=0.0, wm_gravity=False, wm_hand_geom=False,
+                     wm_geom_reuse_fk=False, wm_hand_sdf=False, wm_hand_vel=False, wm_kin_prior=False, wm_geom_sg=False,
+                     stagger_starts=False, exact_com=False, release_layout=False, hard_task=False)  # fmt: skip
 PRESETS = {
     "dexsupermimic": dict(),
     # the policy stays on upstream's Adam at 2e-4: Muon at the same step size moves weights ~5x less (its update is
@@ -58,13 +70,29 @@ PRESETS = {
 # episode length (no wave of simultaneous timeouts at the takeoff) and the hand kinematics as one Metal kernel with
 # a closed-form gradient (the same values; 1.46 it/s solo on the M4 Pro: ~2,190 iterations in 25 minutes)
 PRESETS["macmimic25"] = dict(PRESETS["macmimic30"], stagger_starts=True, fk_grad="analytic")
+# the pen spin (docs/superpowers/specs/2026-11-26-pen-spin-spec.md). Dex-Supermimic's pen recipe: its reorient
+# hyperparameters (the parser's defaults: world model 3 x 2048, utd 0.4, horizon 32, 1,024 starts, Adam everywhere, the
+# termination head from iteration 500 + 300) on 2,048 worlds (41 M transitions in 8,000 iterations), with imagination's
+# joint-velocity noise 4x the simulator's as theirs; checkpoints evaluated on the upstream protocol's 2,000 steps
+PRESETS["pen_dexsupermimic"] = dict(task=PEN_TASK, num_envs=2048, imag_vel_noise_4x=True, eval_steps=2000)
+# macmimic30's levers that carry over to the pen (with macmimic25's kinematics kernel; not the cube's symmetry, its
+# hand-in-cube world-model inputs or the staggered first episodes) on 1,024 worlds (a 3.05 GB replay); the simulator's
+# velocity noise; the termination head from iteration 800 as upstream's (no world-model-only phase here)
+PRESETS["pen_macmimic"] = dict(task=PEN_TASK, num_envs=1024, wm_hidden="768,768,768", wm_batches=6, wm_lr_mult=8.0,
+                               wm_opt="muon", wm_only_iters=0, ln_bf16=True, pi_batch=2048, head_true_memory="next",
+                               action_noise=0.5, pi_lr_mult=4.0, overlap=True, critic_rows=8192, pi_ema=0.99,
+                               precision="bf16", fk_grad="analytic", failure_warmup_iters=800, eval_steps=2000)  # fmt: skip
 
 
 def parse(argv=None):
     p = argparse.ArgumentParser()
     a = p.add_argument
     a("--preset", default="dexsupermimic", choices=sorted(PRESETS))
-    a("--task", default="hand2-reorient", choices=("hand1-reorient", "hand2-reorient"))
+    a("--task", default="hand2-reorient", choices=("hand1-reorient", "hand2-reorient", PEN_TASK))
+    a("--recipe", default="03", help=f"--task {PEN_TASK}: the clip recipe (data/dex/pen_spin; 03: continuous "
+      "multi-axis, the release's)")
+    a("--imag_vel_noise_4x", action="store_true", help=f"--task {PEN_TASK}: imagination's joint-velocity noise 4x the "
+      "simulator's (Dex-Supermimic's discrepancy, LearnerCfg.imag_vel_noise_4x)")
     a("--log_dir", default="logs/dex/run")
     a("--seed", type=int, default=0)
     a("--num_envs", type=int, default=1024)
@@ -190,7 +218,24 @@ def parse(argv=None):
     for k, v in PRESETS[args.preset].items():  # a preset sets what the command line left out
         if k not in given:
             setattr(args, k, v)
+    _check_task_options(p, args, given)
     return args
+
+
+def _check_task_options(p: argparse.ArgumentParser, args, given: set) -> None:
+    """Options of another task are errors, not ignored: the reorient-only ones (REORIENT_ONLY, the cube's observation
+    outliers) for the pen, the pen's presets and options for the reorient tasks."""
+    if args.task == PEN_TASK:
+        bad = [f"--{k}" for k, v in REORIENT_ONLY.items() if getattr(args, k) != v]
+        bad += ["--imag_obs_noise no_outliers"] if args.imag_obs_noise == "no_outliers" else []
+        if bad:
+            p.error(f"{', '.join(bad)}: reorientation options (the cube's geometry, symmetry, goals, COM, outliers, "
+                    f"cage, release layout or staggered starts), not for --task {PEN_TASK}")  # fmt: skip
+    else:
+        bad = [f"--preset {args.preset}"] if PRESETS[args.preset].get("task") == PEN_TASK else []
+        bad += [f"--{k}" for k in ("recipe", "imag_vel_noise_4x") if k in given]
+        if bad:
+            p.error(f"{', '.join(bad)}: pen-spin options, for --task {PEN_TASK} only")
 
 
 def _late(it: int, args) -> bool:
@@ -259,6 +304,12 @@ def fields(N: int, num_contacts: int = 32) -> dict:
             "contact": ((num_contacts,), f32), "reward": ((), f32), "terminated": ((), b), "done": ((), b), "valid": ((), b)}  # fmt: skip
 
 
+def pen_fields(env) -> dict:
+    """The pen's replay fields: its environment's record (pen.sim.PenEnv.replay_fields) without push, always zero there
+    (the pen's disturbances are wrenches) and read by nothing: 0.5 GB less at 2,048 worlds x 1,000 steps."""
+    return {k: v for k, v in env.replay_fields().items() if k != "push"}
+
+
 def main(argv=None):
     args = parse(argv)
     os.makedirs(args.log_dir, exist_ok=True)
@@ -279,30 +330,48 @@ def main(argv=None):
 
     from .sim import DexEnv
 
+    pen = args.task == PEN_TASK
     max_common = args.warmup_steps + int(args.iterations / args.utd)
-    env = DexEnv(args.num_envs, seed=args.seed, max_common_steps=max_common, nthread=args.sim_threads, exact_com=args.exact_com, stagger_starts=args.stagger_starts,
-                 release_layout=args.release_layout, task=args.task)  # fmt: skip
+    if pen:
+        from .pen.learner import PenLearner
+        from .pen.sim import PenEnv
+
+        env = PenEnv(args.num_envs, seed=args.seed, recipe=args.recipe, nthread=args.sim_threads)
+    else:
+        env = DexEnv(args.num_envs, seed=args.seed, max_common_steps=max_common, nthread=args.sim_threads, exact_com=args.exact_com, stagger_starts=args.stagger_starts,
+                     release_layout=args.release_layout, task=args.task)  # fmt: skip
     lcfg = LearnerCfg(wm_hidden=tuple(int(h) for h in args.wm_hidden.split(",")), wm_window=args.wm_window, wm_batch=args.wm_batch,
                       pi_batch=args.pi_batch, horizon=args.horizon, critic_epochs=args.critic_epochs,
                       critic_minibatches=args.critic_minibatches, critic_rows=args.critic_rows, lr=args.lr, wm_lr_mult=args.wm_lr_mult, pi_lr_mult=args.pi_lr_mult, critic_lr_mult=args.critic_lr_mult, pi_lam=args.pi_lam, imag_obs_noise=args.imag_obs_noise != "off", imag_obs_outliers=args.imag_obs_noise == "full",
                       pi_opt=args.pi_opt, wm_opt=args.wm_opt, wm_wd=args.wm_wd, wm_gravity=args.wm_gravity, wm_hand_geom=args.wm_hand_geom, wm_geom_reuse_fk=args.wm_geom_reuse_fk, wm_hand_sdf=args.wm_hand_sdf, wm_hand_vel=args.wm_hand_vel, wm_kin_prior=args.wm_kin_prior, wm_geom_sg=args.wm_geom_sg, soft_task=not args.hard_task, pi_beta1=args.pi_beta1, pi_muon_scale=args.pi_muon_scale, pi_beta2=args.pi_beta2,
                       head_true_memory=args.head_true_memory, act_grad_clip=args.act_grad_clip, failure_clip=args.failure_clip,
-                      imag_goal_frac=args.imag_goal_frac, imag_goal_max=args.imag_goal_max,
+                      imag_goal_frac=args.imag_goal_frac, imag_goal_max=args.imag_goal_max, imag_vel_noise_4x=args.imag_vel_noise_4x,
                       **({"critic_hidden": (512, 256, 128)} if args.release_layout else {}))  # fmt: skip
-    L = Learner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
+    if pen:
+        L = PenLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, ref=env.ref)
+    else:
+        L = Learner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
     if args.init_from:
         tree = load_tree(args.init_from)
         mods = {"pi": L.actor, "wm": L.wm, "fail": L.fail, "critic": L.critic}
         for part in args.init_parts.split(","):
             mods[part].update(unflat(tree[part]))
         print(f"[dex] {args.init_parts} from {args.init_from}", flush=True)
-    buf = DexReplay(args.buffer_steps, args.num_envs, fields(args.num_envs, env.task.num_contacts), seed=args.seed)
+    rfields = pen_fields(env) if pen else fields(args.num_envs, env.task.num_contacts)
+    buf = DexReplay(args.buffer_steps, args.num_envs, rfields, seed=args.seed)
     rng = np.random.default_rng(args.seed + 1)
     hold_rng = np.random.default_rng(args.seed + 2)  # the logged hold-out loss's draws, apart from training's
     xi_np, bias_np = env.xi, env.bias
     rows = buf.train_envs  # held-out worlds never feed training statistics
     xi_train = mx.array(xi_np[rows])
     norm_keys = ("x", "x1", "u", "m", "aux", "action", "c", "contact")
+    # the replay fields of world-model windows and imagined starts
+    wm_keys = ["x", "x1", "push", "u", "c", "action", "m", "aux", "contact", "terminated"]
+    start_keys = ["x", "m", "aux", "hist"]
+    if pen:  # PenLearner.update_norms, its windows and starts: the wrench and the actuator forces, no push or palm pose
+        norm_keys = ("x", "x1", "u", "m", "action", "c", "wrench", "tau")
+        wm_keys = ["x", "x1", "u", "c", "action", "m", "contact", "terminated", "wrench", "tau"]
+        start_keys = ["x", "m", "hist", "wrench"]
 
     def _norms(*a):
         """The world model's and the termination head's normalizers, from the training worlds' real transitions as
@@ -359,18 +428,22 @@ def main(argv=None):
 
     def wm_sample() -> dict:
         w = buf.sample(args.wm_batch, args.wm_window, failure_frac=args.wm_failure_frac, failure_horizon=args.wm_failure_horizon,
-                       keys=["x", "x1", "push", "u", "c", "action", "m", "aux", "contact", "terminated"])  # fmt: skip
+                       keys=wm_keys)  # fmt: skip
         if args.wm_cube_sym:  # one of the cube's 24 rotations per window relabels its body axes
             w["sym"] = cube_rots[sym_rng.integers(0, len(cube_rots), args.wm_batch)]
         return w
+
+    def push_scale_now() -> float:
+        """Imagination's push scale: the cube's push curriculum now (the pen has no imagined pushes)."""
+        return 0.0 if pen else env.events.linear_progress(env.step_counter) * env.events.curriculum.adaptive.scale
 
     def learner_inputs(i: int) -> dict:
         """--overlap: iteration i's world-model batches and policy starts, materialized (MLX streams are per thread)."""
         wm_in = [to_mx(wm_sample()) for _ in range(wm_batches_at(i, args))]
         starts, push_scale = None, 0.0
         if i >= args.wm_only_iters:
-            starts = [to_mx(buf.sample_starts(pi_batch_at(i, args), ["x", "m", "aux", "hist"], recent=args.start_recent)) for _ in range(args.pi_steps)]
-            push_scale = env.events.linear_progress(env.step_counter) * env.events.curriculum.adaptive.scale
+            starts = [to_mx(buf.sample_starts(pi_batch_at(i, args), start_keys, recent=args.start_recent)) for _ in range(args.pi_steps)]
+            push_scale = push_scale_now()
         mx.eval(wm_in, starts if starts is not None else [])
         return {"it": i, "wm": wm_in, "starts": starts, "push": push_scale}
 
@@ -391,17 +464,20 @@ def main(argv=None):
     LEARNER = LearnerThread(args.seed + 101) if args.overlap else None
     stats = {"reward": [], "ep_goals": [], "ep_len": [], "drops": []}
     t_start = time.time()
+    log_step = env.step_counter  # the pen's rates per world-minute: the collection since the last line (+ the warm-up)
     collect(max(args.warmup_steps, args.wm_window), args.action_noise, stats)
     log_path = os.path.join(args.log_dir, "train_log.csv")
     log_f = open(log_path, "w")
     cols = ["iteration", "wall_h", "sim_steps", "wm_loss", "fail_loss", "wm_holdout", "pi_loss", "v_loss", "imag_survival", "sim_reward",
             "ep_goals", "ep_len", "drop_frac", "curr_adaptive", "lr", "it_per_s", "ms_collect", "ms_wm", "ms_pi"]  # fmt: skip
+    if pen:  # clips completed and drops per world-minute of the collection since the last line; the curriculum level
+        cols[10:14] = ["clips_per_world_min", "drops_per_world_min", "ep_len", "curriculum"]
     log_f.write(",".join(cols) + "\n")
     tm = {"collect": 0.0, "wm": 0.0, "pi": 0.0}
     acc, it_t0, last, eval_s = 0.0, time.time(), {}, [0.0]
     eval_csv = os.path.join(args.log_dir, "eval.csv")
     if not os.path.exists(eval_csv):
-        open(eval_csv, "w").write("iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed,goals_per_world_minute,drops_per_world_minute,angle_rad_mean\n")
+        open(eval_csv, "w").write(PEN_EVAL_COLS if pen else "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed,goals_per_world_minute,drops_per_world_minute,angle_rad_mean\n")
     for it in range(args.iterations):
         lr = cosine_lr(it, args.lr, args.lr_decay_iters, args.lr_final_ratio)
         acc += 1.0 / args.utd
@@ -422,9 +498,11 @@ def main(argv=None):
             t = time.time()
             if it >= args.wm_only_iters:
                 L.use_fail = mx.array(1.0 if it >= switch else 0.0)
-                push_scale = env.events.linear_progress(env.step_counter) * env.events.curriculum.adaptive.scale
+                if pen:
+                    L.level = env.level  # the emulated freeze's curriculum level
+                push_scale = push_scale_now()
                 for _ in range(args.pi_steps):
-                    s = to_mx(buf.sample_starts(pi_batch_at(it, args), ["x", "m", "aux", "hist"], recent=args.start_recent))
+                    s = to_mx(buf.sample_starts(pi_batch_at(it, args), start_keys, recent=args.start_recent))
                     pi_loss, v_loss, surv = L.policy_update(s, lr, push_scale, rng, pi_lr_scale(it, args), critic_epochs_at(it, args))
                     if args.pi_steps > 1:
                         mx.eval(pi_loss, v_loss, surv, L.state)  # one update's graph at a time
@@ -440,6 +518,8 @@ def main(argv=None):
             wm_in, starts, push_scale = inp["wm"], inp["starts"], inp["push"]
             if it >= args.wm_only_iters:
                 L.use_fail = mx.array(1.0 if it >= switch else 0.0)
+                if pen:
+                    L.level = env.level
             ACT.update(L.actor.parameters())
 
             def job(wm_in=wm_in, starts=starts, lr=lr, push_scale=push_scale, pis=pi_lr_scale(it, args),
@@ -483,22 +563,32 @@ def main(argv=None):
         wall = time.time() - t_start - eval_s[0]  # training time: the checkpoints' evaluations do not count
         if (it + 1) % args.log_every == 0 or it == 0:
             hold = float(L.wm_holdout_loss(to_mx(buf.sample(args.wm_batch, args.wm_window, holdout=True, rng=hold_rng,
-                                                            keys=["x", "x1", "push", "u", "c", "action", "m", "aux", "contact", "terminated"]))))  # fmt: skip
+                                                            keys=wm_keys))))  # fmt: skip
             k = max(1, args.log_every if it else 1)
             ips = k / max(time.time() - it_t0, 1e-9)
             it_t0 = time.time()
             ep = stats["ep_goals"]
             wm_step = float(wm_loss) / args.wm_window  # per step, like the hold-out loss (the update's loss sums the window)
+            if pen:
+                wmin = (env.step_counter - log_step) * args.num_envs * env.task.dt / 60
+                outcome = [float(np.sum(ep)) / wmin, float(np.sum(stats["drops"])) / wmin,
+                           float(np.mean(stats["ep_len"])) if ep else np.nan, float(env.level)]  # fmt: skip
+            else:
+                outcome = [float(np.mean(ep)) if ep else np.nan, float(np.mean(stats["ep_len"])) if ep else np.nan,
+                           float(np.mean(stats["drops"])) if ep else np.nan, env.events.curriculum.adaptive.level]  # fmt: skip
+            log_step = env.step_counter
             row = [it + 1, wall / 3600, env.step_counter * args.num_envs, wm_step, float(fail_loss), hold,
                    float(last.get("pi_loss", np.nan)), float(last.get("v_loss", np.nan)), float(last.get("surv", np.nan)),
-                   float(np.mean(stats["reward"])) if stats["reward"] else np.nan, float(np.mean(ep)) if ep else np.nan,
-                   float(np.mean(stats["ep_len"])) if ep else np.nan, float(np.mean(stats["drops"])) if ep else np.nan,
-                   env.events.curriculum.adaptive.level, lr, ips] + [1000 * tm[k_] / k for k_ in ("collect", "wm", "pi")]  # fmt: skip
+                   float(np.mean(stats["reward"])) if stats["reward"] else np.nan, *outcome, lr, ips] + [1000 * tm[k_] / k for k_ in ("collect", "wm", "pi")]  # fmt: skip
             log_f.write(",".join(f"{v:.6g}" if isinstance(v, float) else str(v) for v in row) + "\n")
             log_f.flush()
+            if pen:
+                res_s = f"clips {row[10]:.2f} drops {row[11]:.2f} /world-min"
+            else:
+                res_s = f"goals/ep {row[10]:.2f} drop {row[12]:.2f}"
             print(f"it {it + 1:5d} {wall / 60:6.1f} min | wm {wm_step:.4f} (hold-out {hold:.4f}) fail {float(fail_loss):.4f} | pi "
-                  f"{float(last.get('pi_loss', np.nan)):.3f} surv {float(last.get('surv', np.nan)):.3f} | goals/ep "
-                  f"{row[10]:.2f} drop {row[12]:.2f} | {ips:.2f} it/s, ms collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f}", flush=True)  # fmt: skip
+                  f"{float(last.get('pi_loss', np.nan)):.3f} surv {float(last.get('surv', np.nan)):.3f} | {res_s} "
+                  f"| {ips:.2f} it/s, ms collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f}", flush=True)  # fmt: skip
             stats = {k_: [] for k_ in stats}
             tm = {k_: 0.0 for k_ in tm}
         out_of_time = (args.max_hours is not None and wall >= args.max_hours * 3600) or it + 1 == args.stop_after
@@ -559,6 +649,11 @@ def save_checkpoint(args, L: Learner, env, it: int, wall: float, eval_csv: str, 
     if ema is not None:
         state["pi_live"] = flat(L.actor.parameters())
     save_tree(os.path.join(args.log_dir, "last"), state | {"meta": meta})
+    if args.task == PEN_TASK:
+        _evaluate_pen(args, pi, None if ema is None else L.actor, env.step_counter, it, wall, meta, eval_csv, base)
+        if not args.keep_all_ckpts:
+            prune_checkpoints(args.log_dir, strict_best=False)
+        return
     t = time.time()
     res = evaluate(pi, args.eval_envs, args.eval_steps, seed=0, level=1.0, exact_com=args.exact_com, task=args.task)
     # eval.csv in the humanoid layout (prune_checkpoints / time_to_target read norm_return, n_failed): "return" is goals
@@ -582,6 +677,42 @@ def save_checkpoint(args, L: Learner, env, it: int, wall: float, eval_csv: str, 
               f"per world-minute", flush=True)  # fmt: skip
     if not args.keep_all_ckpts:
         prune_checkpoints(args.log_dir, strict_best=False)  # the best by goals, not the one with the fewest drops
+
+
+# eval.csv of the pen: the humanoid layout's columns (norm_return = clips completed per world-minute, n_failed =
+# drops per world-minute: prune_checkpoints, tools/time_to_target.py), then the pen evaluator's metrics
+PEN_EVAL_COLS = ("iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed,"
+                 "clips_per_world_minute,drops_per_world_minute,completed_frac,pos_err_cm,shaft_err_deg,reward_mean\n")
+
+
+def _evaluate_pen(args, pi, live, common_step: int, it: int, wall: float, meta: dict, eval_csv: str, base: str) -> None:
+    """A pen checkpoint's evaluation: upstream's protocol (pen.evaluate.evaluate_pen) in "trained" mode, at the
+    curriculum of the run's common step; with --pi_ema the live actor too, on the same worlds (eval_live.csv)."""
+    from .pen.evaluate import evaluate_pen
+
+    t = time.time()
+    kw = dict(num_envs=args.eval_envs, steps=args.eval_steps, seed=0, mode="trained", recipe=args.recipe,
+              common_step=common_step)
+    res = evaluate_pen(pi, **kw)
+    c, d = res["goals_per_world_minute"], res["drops_per_world_minute"]
+    with open(eval_csv, "a") as f:
+        f.write(f"{it},{wall / 3600:.4f},{meta['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},{c:.4f},{c:.4f},"
+                f"{d:.4f},,{c:.4f},{d:.4f},{res['completed_frac']:.4f},{res['pos_err_cm']:.4f},"
+                f"{res['shaft_err_deg']:.4f},{res['reward_mean']:.5f}\n")  # fmt: skip
+    json.dump(res, open(base + "_eval.json", "w"), indent=1)
+    print(f"[eval] it {it}: {c:.2f} clips completed and {d:.2f} drops per world-minute "
+          f"({100 * res['completed_frac']:.0f} % completed), position error {res['pos_err_cm']:.2f} cm, shaft "
+          f"{res['shaft_err_deg']:.1f} deg ({time.time() - t:.0f} s)", flush=True)  # fmt: skip
+    if live is not None:
+        lv = evaluate_pen(live, **kw)
+        path = os.path.join(args.log_dir, "eval_live.csv")
+        new_file = not os.path.exists(path)
+        with open(path, "a") as f:
+            if new_file:
+                f.write("iteration,clips_per_world_minute,drops_per_world_minute\n")
+            f.write(f"{it},{lv['goals_per_world_minute']:.4f},{lv['drops_per_world_minute']:.4f}\n")
+        print(f"[eval] it {it}, live actor: {lv['goals_per_world_minute']:.2f} clips completed and "
+              f"{lv['drops_per_world_minute']:.2f} drops per world-minute", flush=True)  # fmt: skip
 
 
 if __name__ == "__main__":

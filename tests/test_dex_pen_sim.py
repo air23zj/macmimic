@@ -62,6 +62,7 @@ def test_reference_end_is_a_timeout():
     for name, (shape, dtype) in fields.items():
         assert rec[name].shape == (2,) + shape and rec[name].dtype == dtype, name
     np.testing.assert_array_equal(rec["push"], 0.0)  # the pen's disturbances are wrenches, not state kicks
+    np.testing.assert_array_equal(rec["tau"], info["tau"])  # the actuator forces of the step's last substep
 
 
 def test_reward_reads_stale_pose():

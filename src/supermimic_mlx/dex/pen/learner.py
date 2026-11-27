@@ -10,8 +10,11 @@ observation, the overcurrent charge 20, clip time x dt, xi), trained on the repl
 unstable steps: `terminated`, never a clip's end).
 
 World-model windows take each step's wrench from the replay; the task memory is recursed on the predicted states by
-PenTask.advance (the overcurrent charge from the PD torque of the predicted pre-step state). The pen has no state
-kicks (the replay's push is zero), so a window chains x <- x1.
+PenTask.advance (the overcurrent charge from the PD torque of the predicted pre-step state). On recorded transitions
+(the termination head's normalizer and its true branch with the next memory) the charge takes the replay's actuator
+forces (`tau`), as the environment's own memory does. The pen has no state kicks (the replay's push is zero), so a
+window chains x <- x1. The reorient learner's cube options (its geometry inputs, symmetry, goals, pushes, outliers,
+hard logic) are errors here, not ignored.
 
 Imagination, per step, in the environment's order (supermimic_mlx.dex.pen.sim.PenEnv.step):
 
@@ -86,6 +89,9 @@ class PenLearner(Learner):
                              "geometry, the reorient task's constants) stay off for the pen")  # fmt: skip
         if cfg.imag_goal_frac > 0 or not cfg.soft_task:
             raise ValueError("PenLearner: imag_goal_frac and soft_task=False are reorient options (goals, the cage)")
+        if not cfg.imag_push or (cfg.imag_obs_noise and not cfg.imag_obs_outliers):
+            raise ValueError("PenLearner: imag_push=False and imag_obs_outliers=False switch off the cube's imagined "
+                             "pushes and observation outliers; the pen has neither")  # fmt: skip
         self.ref = ref
         super().__init__(task, xi_dim, cfg, seed)
         self.obs_task = task  # the task whose policy-group noise imagination's observations get
@@ -124,28 +130,32 @@ class PenLearner(Learner):
         frame = self.task.critic_obs(x, self.reference(mem), mem) if frame is None else frame
         return mx.concatenate((frame, mem["charge"], (mem["time"] * self.task.dt)[..., None], xi), -1)
 
-    def _true_step(self, x, x1, mem, action, u, c, xi):
-        """The termination head's input on a recorded transition and the next memory (PenTask.advance with the PD
-        torque of the recorded pre-step state: the replay keeps no actuator forces)."""
-        kp, kd = self.gains(xi)
-        nxt = self.task.advance(mem, action, u, c, self.task.pd_torque(x, u, kp, kd, mem["limits"]), mem["limits"])
+    def step_task(self, *args):
+        raise NotImplementedError("PenLearner: the reorient task's step; the pen's is in _rollout")
+
+    def _true_step(self, x1, mem, action, u, c, tau, xi):
+        """The termination head's input on a recorded transition and the next memory (PenTask.advance with the
+        recorded actuator forces tau, as the environment's)."""
+        nxt = self.task.advance(mem, action, u, c, tau, mem["limits"])
         return mx.concatenate((x1, self.context(x1, nxt, xi)), -1), nxt
 
-    def true_features(self, x, x1, m, action, u, c, xi):
+    def true_features(self, x1, m, action, u, c, tau, xi):
         """_true_step's head input for flat recorded memory m."""
-        return self._true_step(x, x1, unflatten_memory(m), action, u, c, xi)[0]
+        return self._true_step(x1, unflatten_memory(m), action, u, c, tau, xi)[0]
 
-    def update_norms(self, x, x1, u, m, action, c, wrench, xi, ok=None):
+    def update_norms(self, x, x1, u, m, action, c, wrench, tau, xi, ok=None):
         """The world model's and the termination head's normalizers from real transitions as they are collected (the
         base class's `fixed` variant): replay fields x, x1, u (executed target), m, action, c (the controller's new EMA
-        state), wrench of the training worlds; ``ok`` (0-dim bool) skips the batch."""
+        state), wrench, tau of the training worlds; ``ok`` (0-dim bool) skips the batch."""
         self.wm.norm.update(self.wm_inputs(x, xi, wrench, u), ok)
         self.wm.delta_norm.update(difference(x, x1), ok)
-        self.fail.norm.update(self.true_features(x, x1, m, action, u, c, xi), ok)
+        self.fail.norm.update(self.true_features(x1, m, action, u, c, tau, xi), ok)
 
     # ------------------------------------------------------------------ world model + termination head
     def _wm_loss(self, w, lr_unused):
         c, task = self.cfg, self.task
+        if "sym" in w:
+            raise ValueError("PenLearner: world-model windows relabeled by the cube's symmetry (wm_cube_sym)")
         x, mem, xi = w["x"][:, 0], unflatten_memory(w["m"][:, 0]), w["xi"]
         mem_t = mem
         kp, kd = self.gains(xi)
@@ -160,8 +170,8 @@ class PenLearner(Learner):
             xs, xs1 = mx.stop_gradient(x), mx.stop_gradient(x1)
             mem = task.advance(mem, act, u, ema, task.pd_torque(xs, u, kp, kd, mem["limits"]), mem["limits"])
             pred_feat.append(mx.concatenate((xs1, self.context(xs1, mem, xi)), -1))
-            if c.head_true_memory == "next":  # the same recursion on the recorded states
-                feat, mem_t = self._true_step(w["x"][:, j], w["x1"][:, j], mem_t, act, u, ema, xi)
+            if c.head_true_memory == "next":  # the same recursion on the recorded states and forces
+                feat, mem_t = self._true_step(w["x1"][:, j], mem_t, act, u, ema, w["tau"][:, j], xi)
             else:  # upstream: the recorded state x1 under the step's recorded memory
                 x1r = w["x1"][:, j]
                 feat = mx.concatenate((x1r, self.context(x1r, unflatten_memory(w["m"][:, j]), xi)), -1)

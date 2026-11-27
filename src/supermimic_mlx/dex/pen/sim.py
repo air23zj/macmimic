@@ -35,9 +35,10 @@ m (task.flatten_memory) and observation hist; the raw action, the executed joint
 frozen joints held) and the controller's new EMA c; x1, push (state change after x1 other than a reset: none for the
 pen), the 15 collision labels, the reward, terminated (drops and unstable), done (also reference_end and time-out),
 valid, the wrench acting during the step's physics (the robot entity's 28 bodies then the pen, world frame, (174,)),
-the reference frame the step was rewarded on (ref, a flat ClipStore frame id) and the palm pose aux (12). And an info
+the actuator forces of the step's last substep (tau, (20,): what the reward and the overcurrent charge read), the
+reference frame the step was rewarded on (ref, a flat ClipStore frame id) and the palm pose aux (12). And an info
 dict: ended, reward, level, unstable, the tracking errors of every world (pos_err m, shaft_err rad, on x_pose: upstream's
-metrics), x_pose and tau (the actuator forces); for the ended episodes episode_goals (1 = clip completed:
+metrics), x_pose and tau; for the ended episodes episode_goals (1 = clip completed:
 reference_end), episode_len and drops (terminated), counted as upstream's evaluator counts them (a world can count
 both on one step).
 
@@ -151,7 +152,8 @@ class PenEnv:
         return {"x": ((58,), f32), "x1": ((58,), f32), "push": ((58,), f32), "u": ((NJ,), f32), "c": ((NJ,), f32),
                 "action": ((NJ,), f32), "m": ((MEM_DIM,), f32), "aux": ((12,), f32), "hist": ((155,), f32),
                 "contact": ((self.task.num_contacts,), f32), "reward": ((), f32), "terminated": ((), b), "done": ((), b),
-                "valid": ((), b), "wrench": ((len(self.events.ix.wrench_bodies) * 6,), f32), "ref": ((), np.int32)}  # fmt: skip
+                "valid": ((), b), "wrench": ((len(self.events.ix.wrench_bodies) * 6,), f32), "tau": ((NJ,), f32),
+                "ref": ((), np.int32)}  # fmt: skip
 
     # -------------------------------------------------------------- compiled MLX parts of a step
     def _controller(self, action, mem, frozen):
@@ -265,5 +267,5 @@ class PenEnv:
         rec = dict(x=x, x1=x1, push=np.where(done[:, None], 0.0, xn - x1).astype(np.float32), u=u, c=np.array(c),
                    action=np.array(action), m=np.array(flatten_memory(mem0)), aux=self.aux, hist=np.array(hist0),
                    contact=contact, reward=reward, terminated=terminated, done=done, valid=valid, wrench=wrench,
-                   ref=np.array(frame).astype(np.int32))  # fmt: skip
+                   tau=tau, ref=np.array(frame).astype(np.int32))  # fmt: skip
         return rec, info
