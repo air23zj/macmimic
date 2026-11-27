@@ -21,7 +21,7 @@ VERSION_DEPENDENT = {
 }  # fmt: skip
 
 
-@pytest.fixture(scope="module", params=["hand1-reorient", "hand2-reorient"])
+@pytest.fixture(scope="module", params=["hand1-reorient", "hand2-reorient", "hand2-pen-spin"])
 def models(request):
     ref = os.path.join(assets.DATA_DIR, f"{request.param}_scene_mjlab.npz")
     if not os.path.exists(ref):
@@ -74,4 +74,19 @@ def test_mesh_geoms_place_the_same_file_geometry(models):
         b = file_frame(ref["geom_pos"][g], ref["geom_quat"][g], ref["mesh_pos"][ref["geom_dataid"][g]], ref["mesh_quat"][ref["geom_dataid"][g]])
         assert np.abs(a[0] - b[0]).max() < 1e-9 and min(np.abs(a[1] - b[1]).max(), np.abs(a[1] + b[1]).max()) < 1e-9, m.geom(g).name
         n += 1
-    assert n == {25: 34, 32: 55}[m.nbody]  # Hand 1, Hand 2 scenes
+    assert n == int(np.sum(ref["geom_type"] == mujoco.mjtGeom.mjGEOM_MESH))  # the reference's own mesh count
+
+
+def test_pen_scene_constants():
+    """The palm sits at the fixed mount pose; the only sensors are the finger_collision set; nconmax / njmax and timing."""
+    from supermimic_mlx.dex.scene import PEN_DECIMATION, PEN_OPTIONS, build_model, pen_spin_spec
+
+    m = build_model("hand2-pen-spin")
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    palm = d.body("robot/right_palm_link")
+    assert np.allclose(palm.xpos, assets.PEN_MOUNT_POS) and np.allclose(palm.xquat, assets.PEN_MOUNT_QUAT)
+    assert (PEN_OPTIONS.timestep, PEN_DECIMATION) == (0.005, 4)
+    spec = pen_spin_spec()
+    assert (spec.nconmax, spec.njmax) == (192, 4096)
+    assert all(m.sensor(i).name.startswith("finger_collision_") for i in range(m.nsensor))

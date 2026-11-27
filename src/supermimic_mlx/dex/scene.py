@@ -2,7 +2,9 @@
 # Scene assembly follows mjlab 1.6.0 (Copyright 2025, The mjlab Developers; Apache-2.0): Scene._add_entities, the
 # fixed-base mocap wrapper (utils/spec.auto_wrap_fixed_base_mocap), Entity._add_initial_state_keyframe,
 # ContactSensor.edit_spec and MujocoCfg.apply. The reorient sensor set and options follow wuji-mjlab 5fcc711
-# (tasks/reorient/reorient_env_cfg.py, reorient_terms.build_reorient_sensors; Copyright 2026 Wuji Technology Co., Ltd.).
+# (tasks/reorient/reorient_env_cfg.py, reorient_terms.build_reorient_sensors; Copyright 2026 Wuji Technology Co., Ltd.);
+# the pen-spin scene, options and sensor follow the same commit's tasks/pen_spin (pen_spin_env_cfg.py,
+# config/wuji_hand2/env_cfgs.py).
 """Dexterous-hand training scenes as plain MuJoCo models, equal to mjlab's compile of the upstream task scenes.
 
 As in the humanoid port (supermimic_mlx.scene), the scene is built once with MjSpec and then simulated by
@@ -263,11 +265,42 @@ def hand2_reorient_spec() -> mujoco.MjSpec:
     return reorient_spec("hand2-reorient")
 
 
+# ------------------------------------------------------------------ the pen-spin task scene (wuji-mjlab)
+# MujocoCfg of pen spin: 4 substeps of 5 ms (50 Hz, one clip frame per step); nconmax / njmax are mjlab's buffer sizes
+# (A.PEN_NCONMAX / A.PEN_NJMAX), set on the spec as the model holds no such field.
+PEN_OPTIONS = MujocoOptions(timestep=0.005, iterations=10, ls_iterations=20, impratio=2.0)
+PEN_DECIMATION = 4
+
+
+def pen_sensors() -> tuple[ContactSensor, ...]:
+    """The task's one sensor: every finger collision geom (found) against the palm subtree."""
+    return (ContactSensor("finger_collision", ("geom", (r"^right_finger[1-5]_(link[1-4]|tip_sensor)_col$",), "robot"),
+                          ("subtree", "right_palm_link", "robot"), ("found",), "none"),)  # fmt: skip
+
+
+def pen_spin_spec() -> mujoco.MjSpec:
+    """The pen-spin scene: the pen (entity 'object', as the mjlab scene lists it first), and Hand 2 on its fixed mount."""
+    entities = {
+        "object": Entity(A.pen_spec, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), None),
+        "robot": Entity(A.hand2_pen_spec, A.PEN_MOUNT_POS, A.PEN_MOUNT_QUAT, {".*": 0.0}),
+    }
+    spec = assemble(entities, pen_sensors())
+    spec.nconmax, spec.njmax = A.PEN_NCONMAX, A.PEN_NJMAX
+    return spec
+
+
 def build_model(task: str = "hand2-reorient", options: MujocoOptions | None = None, exact_com: bool = False) -> mujoco.MjModel:
     """The task's compiled model with its solver options. exact_com: compile the cube as a general (not "simple")
     body, so the randomized centre-of-mass offset couples its translation and rotation as rigid-body physics does;
     off by default because upstream's simulator (MuJoCo Warp) keeps the simple body's diagonal mass matrix and so
     drops that coupling (see supermimic_mlx.dex.events), and the baseline reproduces upstream."""
+    if task == "hand2-pen-spin":
+        spec = pen_spin_spec()
+        if exact_com:
+            spec.body("object/cube").simple = 0
+        m = spec.compile()
+        (options or PEN_OPTIONS).apply(m)
+        return m
     if task not in SETUPS:
         raise NotImplementedError(task)
     spec = reorient_spec(task)

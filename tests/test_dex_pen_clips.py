@@ -3,13 +3,10 @@
 import numpy as np
 import pytest
 
+from supermimic_mlx.dex import assets
 from supermimic_mlx.dex.pen.clips import PEN_DIR, ClipStore, load_recipe
 
-# RIGHT_FIXED_WRIST_POSE_W of wuji-mjlab's pen-spin Hand 2 config: position, then the wxyz quaternion
-MOUNT = (
-    np.array([-0.028110361960901435, 0.00300004, 0.4952974018391883], np.float32),
-    np.array([0.5416752204197018, 0.45451947767204376, 0.45451947767204376, 0.5416752204197018], np.float32),
-)
+MOUNT = (np.array(assets.PEN_MOUNT_POS, np.float32), np.array(assets.PEN_MOUNT_QUAT, np.float32))
 
 pytestmark = pytest.mark.skipif(
     not (PEN_DIR / "clips" / "03_continuous_multi_axis" / "index.json").exists(),
