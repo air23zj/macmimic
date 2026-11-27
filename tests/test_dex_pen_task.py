@@ -241,3 +241,36 @@ def test_camera_measurement_noise():
         shaft = (pts[:, 0] - pts[:, 1]) / 0.2
         jitter_R = np.arccos(np.clip((shaft * biased_shaft).sum(-1) / np.linalg.norm(shaft, axis=-1), -1, 1))
         assert jitter_R.max() <= 0.015 + 1e-3 and jitter_R.max() > 0.01
+
+
+def test_pd_torque_matches_mujoco(task):
+    """The analytic actuator force (imagination's torque) equals MuJoCo's for the identified position actuators."""
+    import mujoco
+
+    from supermimic_mlx.dex.scene import build_model
+
+    m = build_model("hand2-pen-spin")
+    d = mujoco.MjData(m)
+    rng = np.random.default_rng(10)
+    lim = np.array(task.nominal_limits)
+    for _ in range(5):
+        d.qpos[task.qadr] = rng.uniform(-0.5, 0.5, 20)
+        d.qvel[task.dadr] = rng.normal(0, 2, 20)
+        d.ctrl[:] = d.qpos[task.qadr] + rng.normal(0, 0.2, 20)  # some forces saturate at the limits
+        mujoco.mj_forward(m, d)
+        x = mx.zeros((1, 58))
+        x[:, :20], x[:, 20:40] = mx.array(d.qpos[task.qadr][None]), mx.array(d.qvel[task.dadr][None])
+        one = mx.ones((1, 20))
+        tau = np.array(task.pd_torque(x, mx.array(d.ctrl[None].astype(np.float32)), one, one, mx.array(lim[None])))[0]
+        np.testing.assert_allclose(tau, d.actuator_force, atol=1e-5)
+
+
+def test_unstable_flags(task):
+    """numerical_instability: a non-finite state, the pen beyond 3 m or faster than 80 m/s, a joint faster than 80 rad/s."""
+    qpos, qvel = np.zeros((5, 27)), np.zeros((5, 26))
+    qpos[:, task.pen_qadr + 2], qpos[:, task.pen_qadr + 3] = 0.5, 1.0
+    qvel[1, task.dadr[3]] = np.nan
+    qpos[2, task.pen_qadr] = 3.1
+    qvel[3, task.pen_dadr + 1] = -81.0
+    qvel[4, task.dadr[7]] = 81.0
+    assert task.unstable(qpos, qvel).tolist() == [False, True, True, True, True]
