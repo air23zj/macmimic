@@ -210,6 +210,9 @@ class LearnerCfg:
     # (relabel_goals; the world model never sees the goal, so only imagination's start distribution changes)
     imag_goal_frac: float = 0.0
     imag_goal_max: float = 1.0
+    # pen (PenLearner) only: imagination's joint-velocity noise 0.25 qd + U(+-0.05), 4x the simulator's U(+-0.0125)
+    # (Dex-Supermimic's discrepancy, reproduced by the pen_dexsupermimic preset); off: the simulator's noise
+    imag_vel_noise_4x: bool = False
 
 
 GOAL_TIMERS = ("hold", "goal_timer", "in_window", "window_timer", "reward_window_timer", "reward_hold", "reward_hold_snapshot", "within")
@@ -259,12 +262,7 @@ class Learner:
     def __init__(self, task: ReorientTask, xi_dim: int, cfg: LearnerCfg, seed: int = 0):
         self.task, self.cfg, self.xi_dim = task, cfg, xi_dim
         mx.random.seed(seed)
-        self.context_dim = task.frame_dim + xi_dim
-        self.wm_in = 58 + xi_dim + 9 + NJ + (3 if cfg.wm_gravity else 0) + (3 * hand_points(task) if cfg.wm_hand_geom else 0) + (hand_points(task) if cfg.wm_hand_sdf else 0) + (3 * hand_points(task) if cfg.wm_hand_vel else 0)
-        self.actor = Actor(207, NJ)
-        self.wm = WorldModel(self.wm_in, task.num_contacts, cfg.wm_hidden, (task.dt, task.substeps) if cfg.wm_kin_prior else None)
-        self.fail = FailureHead(self.context_dim)
-        self.critic = Critic(self.context_dim, cfg.critic_hidden)
+        self._networks()
         mk = lambda mod, kind, b2=0.999, b1=0.9, ms=0.2, wd=0.0: MuonAdam(flat(mod.trainable_parameters()), mod.net.hidden_weight_paths("net") if kind == "muon" else (),  # noqa: E731
                                                                           betas=(b1, b2), muon_scale=ms, weight_decay=wd)
         self.opt_pi = mk(self.actor, cfg.pi_opt, cfg.pi_beta2, cfg.pi_beta1, cfg.pi_muon_scale)
@@ -282,6 +280,17 @@ class Learner:
         self._pi_c = mx.compile(self._pi_update, inputs=self.state, outputs=self.state)
         self._v_c = mx.compile(self._v_update, inputs=self.state, outputs=self.state)
         self._act_c = mx.compile(self._act, inputs=self.state, outputs=self.state)
+
+    def _networks(self) -> None:
+        """The actor, world model, termination head and critic, in this order (they draw their initial weights from
+        the seeded generator); another task's learner overrides their sizes."""
+        task, cfg, xi_dim = self.task, self.cfg, self.xi_dim
+        self.context_dim = task.frame_dim + xi_dim
+        self.wm_in = 58 + xi_dim + 9 + NJ + (3 if cfg.wm_gravity else 0) + (3 * hand_points(task) if cfg.wm_hand_geom else 0) + (hand_points(task) if cfg.wm_hand_sdf else 0) + (3 * hand_points(task) if cfg.wm_hand_vel else 0)
+        self.actor = Actor(207, NJ)
+        self.wm = WorldModel(self.wm_in, task.num_contacts, cfg.wm_hidden, (task.dt, task.substeps) if cfg.wm_kin_prior else None)
+        self.fail = FailureHead(self.context_dim)
+        self.critic = Critic(self.context_dim, cfg.critic_hidden)
 
     # ------------------------------------------------------------------ shared pieces
     def wm_inputs(self, x, xi, aux, u, fk=None, geom_sg=False):

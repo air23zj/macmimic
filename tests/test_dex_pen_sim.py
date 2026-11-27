@@ -106,6 +106,37 @@ def test_reward_reads_stale_pose():
     np.testing.assert_array_equal(np.array(env.task.terminated(mx.array(xs), ref1)), rec["terminated"])
 
 
+def test_wrench_is_the_previous_steps_disturbance():
+    """The record's wrench is the one acting during the step's physics: for a world that went on, what events.disturb
+    wrote after the previous step's physics; zero for a world reset after the previous step (MuJoCo's reset clears its
+    xfrc_applied, even when disturb had just written a pulse or bump) and on the first step after reset_all."""
+    from supermimic_mlx.dex.pen.events import Starts
+
+    N = 8
+    env = _env(N, seed=2, mode="final")
+    k = int(np.argmax(env.store.clip_len))
+    n = int(env.store.clip_len[k])
+    t0 = np.array([n - 4] + [10 * i for i in range(1, N)])  # world 0 completes its clip on the 3rd step
+    env.reset_all(Starts(np.full(N, k), t0, np.zeros(N, np.int64)))
+    written, disturb = [], env.events.disturb
+    env.events.disturb = lambda step, age: written.append(disturb(step, age)) or written[-1]
+    rng = np.random.default_rng(0)
+    recs = [env.step(mx.array(rng.uniform(-0.3, 0.3, (N, 20)).astype(np.float32)))[0] for _ in range(80)]
+    np.testing.assert_array_equal(recs[0]["wrench"], 0.0)
+    assert recs[2]["done"][0]
+    cleared = carried = 0
+    for t in range(1, len(recs)):
+        prev = written[t - 1].reshape(N, -1).astype(np.float32)  # the record is float32
+        for i in range(N):
+            if recs[t - 1]["done"][i]:
+                np.testing.assert_array_equal(recs[t]["wrench"][i], 0.0)
+                cleared += bool(np.abs(prev[i]).max() > 0)
+            else:
+                np.testing.assert_array_equal(recs[t]["wrench"][i], prev[i])
+                carried += bool(np.abs(prev[i]).max() > 0)
+    assert cleared > 0 and carried > 0, (cleared, carried)
+
+
 @pytest.mark.parametrize("bad", [math.nan, 1e12])
 def test_unstable_world_is_reset_and_invalid(bad):
     """A NaN (or beyond MuJoCo's 1e10 bound, which MuJoCo answers by resetting the world to its defaults) joint velocity
