@@ -62,7 +62,10 @@ uv run python tools/eval_metrics.py logs/macmimic_s0/ckpt_001400 logs/macmimic_s
 
 How the presets were found, with every rejected variant: [docs/macmimic_hillclimb.md](docs/macmimic_hillclimb.md).
 
-## Wuji hand: in-hand cube reorientation
+## <a id="wuji-hand-in-hand-cube-reorientation"></a>Wuji Hand 2: in-hand cube reorientation
+
+Dex-Supermimic has three tasks, each in its own section here: this one,
+[Hand 1's cube reorientation](#wuji-hand-1-in-hand-cube-reorientation) and [Hand 2's pen spin](#wuji-hand-2-pen-spin).
 
 The task of [Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic) on Wuji's Hand 2, as Wuji's
 `WujiHand2_Reorient_50Hz` defines it: a 20-joint robot hand, its mount tilted at random each episode, turns a 5.4 cm
@@ -85,6 +88,10 @@ it scores the same in Dex-Supermimic's own evaluator (13.6-13.8 goals, 2.0-2.2 d
 | `--preset macmimic30`, mean of 4 seeds | 30.0 min | 13.93 / 14.02 | 1.30 / 1.51 |
 | `--preset macmimic`, seeds 0 / 1 | 2.9 h | 16.03 / 15.84, 13.85 / 13.29 | 1.43 / 1.52, 1.24 / 1.64 |
 
+Means of the two evaluation seeds, as the project page charts them: `macmimic25` 15.0 goals and 1.3 drops per
+world-minute (9 % more goals and 36 % fewer drops than the release), `macmimic30` 14.0 / 1.4, the release 13.8 / 2.1;
+`macmimic` 15.9 and 13.6 goals in its two runs.
+
 Each `macmimic25` and `macmimic30` run trained alone on the Mac for exactly 25 / 30 minutes of wall-clock time
 (`--max_hours`; the checkpoints' own evaluations are not counted) and was then evaluated:
 
@@ -103,10 +110,10 @@ Each `macmimic25` and `macmimic30` run trained alone on the Mac for exactly 25 /
   signed distances in the cube's frame as world-model inputs, the cube's 24-fold symmetry as augmentation, a 768-wide
   world model, 2,048 starts x 6 world-model updates, collection noise 0.5, a 4x policy step with a policy average, and
   the learner overlapped with the simulator. `macmimic25` adds two changes: the first episodes' ends spread over the
-  episode length (otherwise every world times out together near iteration 1,000, just as goals start), and the hand
-  kinematics as one Metal kernel with a closed-form gradient (the same values). With the GPU also started on each
-  piece of an update as soon as it is built (now for every preset), it runs 1.46 iterations per second where
-  `macmimic30` was verified at 1.25.
+  episode length (otherwise every world times out together near iteration 1,000, just as goals start; with the spread,
+  goals start ~90 iterations earlier), and the hand kinematics as one Metal kernel with a closed-form gradient (the
+  same values). With the GPU also started on each piece of an update as soon as it is built (now for every preset), it
+  runs 1.46 iterations per second where `macmimic30` was verified at 1.25.
 - Everything is simulation; no policy here has run on a physical hand.
 
 Reproduce (assets first: `bash tools/download_dex_assets.sh`):
@@ -117,3 +124,159 @@ uv run python -m supermimic_mlx.dex.evaluate --ckpt logs/dex/macmimic25_s0/ckpt_
 ```
 
 How the presets were found, with every rejected variant and the profiles: [docs/dex_hillclimb.md](docs/dex_hillclimb.md).
+
+## Wuji Hand 1: in-hand cube reorientation
+
+Dex-Supermimic's Hand 1 task (`--task hand1-reorient`): the same cube reorientation on Wuji's Hand 1. Wuji registers
+no 50 Hz Hand 1 task, so, as in Dex-Supermimic, Wuji's Hand 1 reorient config gets the same 50 Hz overrides as Hand 2;
+the cube, the goals, the randomization, the pushes and the terminations are Hand 2's. The hand differs (Wuji Hand 1:
+20 joints like Hand 2, but 21 bodies under the palm instead of 28 and actuators about 3x weaker than Hand 2's measured
+gains), and with it the root and cube poses, the contact geoms and the reset pitch (`supermimic_mlx.dex.scene.SETUPS`).
+The port checks are Hand 2's: every compiled scene field equals mjlab's compile of Wuji's Hand 1 scene
+(`tests/test_dex_scene.py`), and every reward term equals upstream's on a dump of Dex-Supermimic's Hand 1 task with its
+released policy (`tests/test_dex_parity.py`).
+
+Evaluation: as Hand 2's (64 worlds x 2,000 control steps at the final curriculum level, two evaluation seeds shown as
+seed 0 / seed 1; goals and drops per world-minute; the evaluator reads the task from the checkpoint's run). The
+reference is Dex-Supermimic's released Hand 1 policy (`model_hand1_reorient_8000`, 8,000 iterations on an NVIDIA GPU),
+scored by the same evaluator in this simulator; Dex-Supermimic's own evaluator gives it 14.51 / 13.73 goals and 0.61 /
+0.54 drops, the same within noise (an evaluation counts only ~25-35 drops at these rates).
+
+| Policy | Training on the M4 Pro | Goals / world-min | Drops / world-min |
+|---|---|---|---|
+| Dex-Supermimic's released Hand 1 policy | (NVIDIA GPU) | 13.9 / 13.9 | 0.82 / 0.59 |
+| **`--preset macmimic25`, seed 0, 45 min (one run)** | **45.0 min** | **18.42 / 18.84** | **0.52 / 0.59** |
+| `--preset macmimic25`, seed 0, 35 min | 35.0 min | 17.20 / 18.02 | 1.20 / 0.75 |
+| `--preset macmimic25`, seed 0, 25 min | 25.0 min | 14.74 / 14.93 | 1.38 / 1.10 |
+
+Means of the two evaluation seeds, as the project page charts them: 45 min 18.6 goals and 0.6 drops per world-minute
+(34 % more goals than the release), 25 min 14.8 / 1.2, the release 13.9 / 0.7.
+
+Each run is Hand 2's `macmimic25`, unchanged, on Hand 1, seed 0, stopped by `--max_hours` and evaluated at its last
+checkpoint:
+
+| Run | Wall-clock | Iterations | On the Mac at the same time |
+|---|---|---|---|
+| 45 min (`--max_hours 0.75`) | 45.0 min | 4,069 (1.51 it/s) | a concurrent CPU job |
+| 35 min | 35.0 min | 3,194 | light CPU work only |
+| 25 min | 25.0 min | 2,276 (1.52 it/s; Hand 2: 1.46) | nothing |
+
+- The headline is one run (seed 0), as Hand 2's; its last checkpoint (`ckpt_004069`) is the one in the video.
+- The 45-minute run trained beside a concurrent CPU job, so its wall time is not a clean solo timing (the hill-climb
+  record reads it by iteration): 4,069 iterations at 1.51 it/s, where the solo 25-minute run ran at 1.52.
+- At 25 minutes Hand 1 does not yet match the release: more goals (+6-7 %), but about twice its drops. Hand 1's drops
+  fall with iterations and pass below the release's only after ~3,500 iterations; at 35 minutes (3,194) they are
+  still above it. The 45-minute checkpoint is the first with more goals on both evaluation seeds and fewer drops on
+  average (lower on seed 0, equal on seed 1).
+- Two levers for the grip, one run each, not adopted: `--failure_clip 0.3` with the actor step falling 4x -> 1x over
+  iterations 2,000-3,200 (35 minutes alone: 17.84 / 18.31 goals, 0.91 / 0.52 drops: the release's mean drops, still
+  above them on seed 0); 2,048 worlds instead of 1,024 (45 minutes: 18.49 / 18.42 goals, 0.84 / 0.68 drops: no help).
+- Everything is simulation; no policy here has run on a physical hand.
+
+Reproduce (assets first: `bash tools/download_dex_assets.sh`):
+
+```bash
+uv run python -m supermimic_mlx.dex.train --task hand1-reorient --preset macmimic25 --max_hours 0.75 --seed 0 --log_dir logs/dex/h1_m45_s0
+uv run python -m supermimic_mlx.dex.evaluate --ckpt logs/dex/h1_m45_s0/ckpt_<last iteration> --envs 64 --steps 2000 --seeds 0 1
+uv run python tools/render_dex.py --task hand1-reorient --ckpt logs/dex/h1_m45_s0/ckpt_<last iteration> --world 0 --distance 0.33 --seconds 24 --crf 26 --out hand1.mp4
+```
+
+How Hand 1 was set up, and every variant tried:
+[docs/dex_hillclimb.md](docs/dex_hillclimb.md#hand-1-cube-reorientation-2026-11-26-all-three-dex-supermimic-tasks-on-macmimic)
+(and the later Hand 1 entries in its pen section).
+
+## Wuji Hand 2: pen spin
+
+Dex-Supermimic's pen task (`--task hand2-pen-spin`, `supermimic_mlx.dex.pen`): Wuji's pen spin from wuji-mjlab, with
+Dex-Supermimic's play termination. Hand 2, its wrist bolted to a fixed mount, spins a 25 cm pen (14.9 mm x 250 mm)
+along Wuji's retargeted recordings of human pen spinning (recipe 03, continuous spins about several axes: 9 clips), one
+clip frame per 50 Hz control step. The policy adds a smoothed correction to the clip's joint angles and is rewarded for
+the pen's position and shaft direction, the hand's link positions and joint angles, smooth actions and low torque. An
+episode is completed at its clip's end; it is a drop when the pen strays more than 5 cm or 60 deg from the reference
+pen. In training the hand's and the pen's physical parameters (the pen's size among them) are randomized, the policy
+sees the pen through a simulated camera (a calibration bias, jitter, a one-step lag and dropouts) and noisy
+observations, and an adaptive sampler starts episodes where the policy tends to fail. The task's curriculum, which adds
+pen pushes, fingertip bumps, joint freezes and reset noise, starts only at 40,000 simulator steps per world: neither
+the release (20,064) nor these runs (30,064) reach it, so both train, and are evaluated here, without them.
+
+Port checks: the scene equals mjlab's compile field by field; all 8 reward terms, the terminations, the controller,
+the reference and the critic observation equal upstream's on a 16-world x 400-step dump (to 1.5e-5).
+
+Evaluation: `python -m supermimic_mlx.dex.pen.evaluate --ckpt <ckpt> --mode trained play --seeds 0 1 2 3`, the
+protocol of Dex-Supermimic's pen evaluation in this simulator: 64 worlds x 2,000 control steps (40 s), the actor in
+fp32, deterministic actions, four evaluation seeds (means shown; per-seed values in brackets). Two modes:
+
+- trained: the training task as above, at the curriculum level training ended on (0). Clips completed and drops per
+  world-minute, and the pen's position error (cm) and shaft-angle error (deg) to the reference pen, over every world
+  and step.
+- play: Dex-Supermimic's play configuration: clips from their first frame (after a 1 s hold), no randomization,
+  disturbances or observation noise, the true pen pose instead of the camera, a drop only when the pen is 0.20 m off.
+  Deterministic, it tests which of the 9 clips a policy can spin through. Shown: the share of clips completed (the
+  release fails one clip, clip 6, every time and scores 85 %).
+
+The reference is Dex-Supermimic's released pen policy (`model_hand2_pen_spin_8000`, 8,000 iterations on an NVIDIA GPU),
+scored by the same evaluator. In this simulator it scores as in Dex-Supermimic's own evaluator (evaluation seeds 0 / 1,
+means; upstream's evaluator in brackets): 4.11 (3.86) clips and 1.50 (1.73) drops per world-minute, 1.15 (1.12) cm,
+8.0 (8.2) deg, play 85 % (83 %). Over 10 evaluation seeds its drops average 1.66 (sd 0.43): a single seed's drop rate
+is noisy.
+
+| Policy | Training on the M4 Pro | Clips / world-min | Drops / world-min | Position | Shaft | Play completed |
+|---|---|---|---|---|---|---|
+| Dex-Supermimic's released pen policy | (NVIDIA GPU) | 4.26 | 1.44 | 1.16 cm | 8.2 deg | 85 % |
+| **`--preset pen_macmimic12k`, mean of 3 runs** | **PEN_SOLO_WALL** (12,000 iterations) | **4.04** | **0.92** | **0.87 cm** | **6.1 deg** | **95 %** |
+
+Against the release: 0.64x its drops (about a third fewer) and closer tracking of the reference pen, ~5 % fewer clips
+per minute (the release spins slightly faster), and play at or above the release's in every run. Per run, at the
+pre-registered checkpoint (each run's last, 12,000 iterations):
+
+| Run | Clips / world-min | Drops / world-min (evaluation seeds 0 / 1 / 2 / 3) | Position | Shaft | Play completed |
+|---|---|---|---|---|---|
+| seed 0 | 4.13 | 0.79 (0.07 / 2.13 / 0.42 / 0.54) | 0.85 cm | 5.6 deg | 100 % (all four evaluation seeds) |
+| seed 1 | 3.93 | 0.85 (0.38 / 1.73 / 1.01 / 0.28) | 0.87 cm | 6.1 deg | 100 % (all four) |
+| seed 2 | 4.07 | 1.13 (1.50 / 1.48 / 0.84 / 0.70) | 0.90 cm | 6.5 deg | 85 % (82 / 88 / 83 / 86) |
+| release | 4.26 | 1.44 (1.05 / 1.95 / 1.15 / 1.59) | 1.16 cm | 8.2 deg | 85 % (81 / 88 / 83 / 86) |
+
+The headline checkpoint, each run's last (12,000), was fixed before any result came in. The bar set before these runs,
+from the release in this simulator: clips >= ~3.9, drops <= ~1.7, position <= ~1.1 cm, shaft <= ~8 deg, play >= ~83 %;
+all three runs meet every one. The curve (same protocol; clips / drops / play completed):
+
+| Run | 10,000 iterations | 11,000 | 12,000 (headline) |
+|---|---|---|---|
+| seed 0 | 4.01 / 1.44 / 85 % | 3.60 / 1.01 / 100 % | **4.13 / 0.79 / 100 %** |
+| seed 1 | 3.90 / 1.92 / 69 % | 4.14 / 1.33 / 100 % | **3.93 / 0.85 / 100 %** |
+| seed 2 | 4.02 / 2.12 / 51 % | 3.94 / 2.21 / 100 % | **4.07 / 1.13 / 85 %** |
+
+`pen_macmimic12k` is `pen_macmimic` for 12,000 iterations with the actor's step multiplier falling from 4x to 1x and the
+collection noise from 0.5 to 0.1, both linearly over the last 4,000 iterations. `pen_macmimic` carries over the cube
+recipe's levers that apply to the pen: a 768-wide world model trained by Muon at 8x the step size, 6 world-model
+updates and 2,048 imagined starts per iteration, collection noise 0.5, a 4x actor step with a policy average, the
+learner overlapped with the simulator, bf16 and the kinematics kernel, on 1,024 worlds (not the cube's symmetry, its
+hand-in-cube world-model inputs or the staggered first episodes).
+
+- Training time: PEN_SOLO_WALL for the 12,000 iterations alone on the Mac (a separate timing run of seed 0). The three
+  runs above trained concurrently, three at once on the Mac: 5.8 h each.
+- The anneal is what brought the drops down. `pen_macmimic` for 8,000 iterations dropped the pen 2-3x as often as the
+  release (two runs: 3.42 and 4.40 drops per world-minute, evaluation seeds 0 / 1, where the release scores 1.50), and
+  so did Dex-Supermimic's own recipe in this port (`pen_dexsupermimic`: 3.23 / 3.40); an independent audit found no
+  logic difference from upstream's training path. Two runs continued to 12,000 iterations at a constant step and noise
+  reached ~2 (1.93 and 2.29); with the late anneal, the three runs above average 0.92.
+- The trainer's own checkpoint evaluations (its log and `eval.csv`) run the actor in bf16; they are not comparable with
+  these fp32 reference evaluations and are not reported.
+- Neither policy trained with the curriculum's pushes, bumps or joint freezes, and this comparison does not test them.
+- The pen-spin clips are Wuji's: `tools/download_dex_assets.sh` downloads them from wuji-mjlab's release assets and
+  checks each against its sha256. This repository does not include or redistribute them.
+- Everything is simulation; no policy here has run on a physical hand.
+
+Reproduce (assets first: `bash tools/download_dex_assets.sh`, which also fetches the pen-spin clips):
+
+```bash
+uv run python -m supermimic_mlx.dex.train --task hand2-pen-spin --preset pen_macmimic12k --seed 0 --log_dir logs/dex/pen_m12k_s0
+uv run python -m supermimic_mlx.dex.pen.evaluate --ckpt logs/dex/pen_m12k_s0/ckpt_012000 --mode trained play --seeds 0 1 2 3
+uv run python tools/render_pen.py --ckpt logs/dex/pen_m12k_s0/ckpt_012000 --mode play --seconds 20 --crf 26 --out pen.mp4
+```
+
+The project page's pen video is the last command's output for seed 0's run (play mode, world 0: mean position error
+0.71 cm, no episode ended).
+
+How the recipe was found, with every rejected variant:
+[docs/dex_hillclimb.md](docs/dex_hillclimb.md#pen-spin-hand-2-hand2-pen-spin-2026-11-26).

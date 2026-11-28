@@ -3,18 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MacMimic: humanoid motion tracking in 22 minutes and in-hand manipulation in 25, on a MacBook</title>
-<meta name="description" content="MacMimic trains a whole-body motion-tracking policy for the Unitree G1 on Apple silicon: MuJoCo on the CPU, a differentiable world model in MLX on the GPU. 22 minutes to the benchmark target on a MacBook Pro, 2x faster than a BlinkMimic port on the same Mac. New: a Wuji robot hand learns in-hand cube reorientation in 25 minutes. Open source, MIT.">
+<title>MacMimic: a humanoid in 22 minutes and a robot hand in 25, trained on a MacBook</title>
+<meta name="description" content="MacMimic trains robot policies with world-model reinforcement learning on Apple silicon: MuJoCo on the CPU, MLX on the GPU. Whole-body control: a simulated Unitree G1 humanoid tracks 40 motions in 22 minutes, 2x faster than a BlinkMimic port on the same Mac. Dexterous manipulation: a Wuji robot hand turns a cube to any orientation in 25 minutes, ahead of Dex-Supermimic's released policy. Open source, MIT.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="MacMimic: a simulated humanoid learns 40 motions in 22 minutes on a MacBook">
-<meta property="og:description" content="Whole-body motion tracking for the Unitree G1, trained end to end on Apple silicon with MLX and MuJoCo. No CUDA, no cloud. Open source.">
+<meta property="og:title" content="MacMimic: a humanoid learns 40 motions in 22 minutes, a robot hand learns to turn a cube in 25, on a MacBook">
+<meta property="og:description" content="Whole-body control and dexterous manipulation, trained end to end on Apple silicon with MLX and MuJoCo. No CUDA, no cloud. Open source.">
 <meta property="og:url" content="https://air23zj.github.io/macmimic/">
 <meta property="og:image" content="https://air23zj.github.io/macmimic/assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="MacMimic: a simulated humanoid learns 40 motions in 22 minutes on a MacBook">
-<meta name="twitter:description" content="Whole-body motion tracking for the Unitree G1, trained end to end on Apple silicon with MLX and MuJoCo. Open source.">
+<meta name="twitter:title" content="MacMimic: a humanoid learns 40 motions in 22 minutes, a robot hand learns to turn a cube in 25, on a MacBook">
+<meta name="twitter:description" content="Whole-body control and dexterous manipulation, trained end to end on Apple silicon with MLX and MuJoCo. Open source.">
 <meta name="twitter:image" content="https://air23zj.github.io/macmimic/assets/og.png">
 <meta name="theme-color" content="#e6e7e9">
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
@@ -74,7 +74,7 @@
   @media (max-width: 600px) { .wrap { padding: 0 16px; } }
 
   /* top bar */
-  .bar { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 24px; padding: 22px 0; }
   .mark {
     font-weight: 800; font-variation-settings: var(--wide); font-size: 19px; letter-spacing: -0.01em;
     color: var(--ink); text-decoration: none;
@@ -83,22 +83,34 @@
   .bar nav a { color: var(--ink); text-decoration: none; }
   .bar nav a:hover { text-decoration: underline; }
 
-  /* hero */
-  .hero { display: grid; grid-template-columns: 11fr 13fr; gap: 48px; align-items: center; padding: 36px 0 72px; }
+  /* hero: one claim in two parallel lines, then the two robots side by side at equal size */
+  .hero { padding: 36px 0 72px; }
+  .claim { display: grid; grid-template-columns: 1fr auto; gap: 18px 48px; align-items: end; margin-bottom: 52px; }
   h1 {
-    margin: 0 0 22px;
-    font-weight: 850; font-variation-settings: "wdth" 116;
-    font-size: clamp(32px, 3.3vw, 48px); line-height: 1.05; letter-spacing: -0.02em;
+    margin: 0; grid-column: 1 / -1;
+    font-weight: 850; font-variation-settings: "wdth" 108;
+    font-size: clamp(30px, 3.55vw, 46px); line-height: 1.08; letter-spacing: -0.022em;
   }
-  .lede { margin: 0 0 30px; color: var(--ink-2); font-size: 18px; max-width: 46ch; }
+  h1 span { display: block; text-wrap: balance; }
+  .lede { margin: 0; color: var(--ink-2); font-size: 18px; max-width: 64ch; }
   .actions { display: flex; flex-wrap: wrap; gap: 12px; }
   .btn {
     display: inline-block; padding: 12px 20px; border-radius: 999px; font-weight: 650; font-size: 16px;
-    text-decoration: none; border: 1.5px solid var(--ink); color: var(--ink);
+    text-decoration: none; border: 1.5px solid var(--ink); color: var(--ink); white-space: nowrap;
   }
   .btn.primary { background: var(--ink); color: var(--alu); }
   .btn:hover { background: var(--ink); color: var(--alu); }
   .btn.primary:hover { background: transparent; color: var(--ink); }
+
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+  .tile .screen video { aspect-ratio: 16 / 9; object-fit: cover; }
+  .tile .hand-cam { object-position: 50% 38%; }
+  .tile-name {
+    display: inline-block; margin: 18px 0 4px; font-weight: 800; font-variation-settings: "wdth" 112;
+    font-size: 22px; line-height: 1.2; letter-spacing: -0.01em; color: var(--ink); text-decoration: none;
+  }
+  .tile-name:hover { text-decoration: underline; }
+  .tile p { margin: 0; color: var(--ink-2); font-size: 15.5px; max-width: 58ch; }
 
   .screen {
     background: var(--screen); color: var(--screen-ink); border-radius: 18px; overflow: hidden;
@@ -117,6 +129,18 @@
   }
   .intro { color: var(--ink-2); max-width: var(--measure); margin: 0 0 32px; }
   p { max-width: var(--measure); }
+
+  /* the two robots' sections share one outline: the target, what made it fast, about these numbers */
+  .track > .intro { font-size: 18px; color: var(--ink); }
+  .track > h3 { margin: 48px 0 12px; font-size: 21px; font-weight: 750; line-height: 1.25; }
+  .track > h3 + p { margin-top: 0; }
+  .track > p:not(.intro) { color: var(--ink-2); }
+
+  /* the hand's three tasks: one row of videos, then a block per task */
+  .trio { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+  .trio .tile .screen video { aspect-ratio: 4 / 3; }
+  .trio .tile-name { margin-top: 16px; font-size: 19px; }
+  .trio .tile p { font-size: 15px; }
 
   /* chart */
   .chart { padding: 28px 28px 20px; position: relative; }
@@ -138,6 +162,7 @@
   }
   .tip.on { opacity: 1; transform: none; }
   .tip b { font-weight: 650; }
+  .tip code { font-size: 0.92em; }
   .after { margin-top: 22px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
@@ -152,7 +177,7 @@
   .steps p { margin: 0; color: var(--ink-2); font-size: 16px; }
   .loopnote { margin-top: 28px; color: var(--ink-2); font-size: 15.5px; }
 
-  /* table */
+  /* tables */
   .tablewrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { border-collapse: collapse; width: 100%; font-size: 16px; }
   th, td { text-align: left; vertical-align: top; padding: 13px 16px 13px 0; border-bottom: 1px solid var(--line); }
@@ -160,18 +185,6 @@
   td:first-child { font-weight: 600; width: 44%; }
   td code, p code, li code { font-size: 0.9em; }
   tr.group th { padding-top: 26px; color: var(--ink); font-size: 16px; font-weight: 750; }
-
-  /* the hand */
-  .newlink { margin: 22px 0 0; font-size: 15.5px; }
-  .newlink a { color: var(--ink); text-decoration: none; }
-  .newlink a:hover { text-decoration: underline; }
-  .newlink span {
-    display: inline-block; margin-right: 8px; padding: 2px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 700;
-    letter-spacing: 0.04em; text-transform: uppercase; background: var(--accent); color: #fff;
-  }
-  .hand figure { max-width: 760px; margin-bottom: 36px; }
-  .hand .screen video { aspect-ratio: 4 / 3; }
-  .hand .tablewrap { margin-bottom: 28px; }
 
   /* notes */
   .notes { margin: 0; padding-left: 1.1em; max-width: var(--measure); }
@@ -185,11 +198,15 @@
   }
   code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
   pre .c { color: var(--screen-ink-2); }
-  .qs { display: grid; grid-template-columns: 7fr 5fr; gap: 40px; align-items: start; }
-  .hero > *, .qs > *, .steps > li { min-width: 0; }  /* long code lines scroll inside their block, not the page */
-  .qs p { margin-top: 0; }
+  .setup { display: grid; grid-template-columns: 7fr 5fr; gap: 40px; align-items: start; margin-bottom: 40px; }
+  .setup p { margin-top: 0; }
+  .qs { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; align-items: start; }
+  .qs h3, .credits h3 { margin: 0 0 12px; font-size: 19px; font-weight: 750; }
+  .qs p { color: var(--ink-2); font-size: 15.5px; margin: 16px 0 0; }
+  .claim > *, .pair > *, .trio > *, .setup > *, .qs > *, .steps > li, .credits > * { min-width: 0; }  /* long code lines scroll inside their block, not the page */
 
-  .credits { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 40px; margin: 0; padding: 0; list-style: none; }
+  .credits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px 40px; }
+  .credits ul { margin: 0; padding: 0; list-style: none; }
   .credits li { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 15.5px; }
   .credits span { color: var(--ink-2); }
 
@@ -197,10 +214,14 @@
   footer p { margin: 0 0 6px; }
 
   @media (max-width: 920px) {
-    .hero { grid-template-columns: 1fr; gap: 32px; padding-top: 12px; }
+    .hero { padding-top: 12px; }
+    .claim { grid-template-columns: 1fr; margin-bottom: 36px; }
     .steps { grid-template-columns: 1fr; gap: 28px; }
-    .qs { grid-template-columns: 1fr; gap: 20px; }
+    .setup { grid-template-columns: 1fr; gap: 20px; }
     .credits { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 760px) {
+    .pair, .trio, .qs { grid-template-columns: 1fr; gap: 36px; }
   }
   @media (max-width: 600px) {
     body { font-size: 16px; }
@@ -208,6 +229,7 @@
     .chart { padding: 18px 14px 12px; }
     section { padding: 48px 0; }
     td:first-child { width: 50%; }
+    .track > .intro { font-size: 17px; }
   }
   @media (prefers-reduced-motion: reduce) {
     .tip { transition: none; }
@@ -219,6 +241,7 @@
   <header class="bar">
     <a class="mark" href="./">MacMimic</a>
     <nav aria-label="Primary">
+      <a href="#humanoid">Humanoid</a>
       <a href="#hand">Hand</a>
       <a href="#quickstart">Quickstart</a>
       <a href="https://github.com/air23zj/macmimic">GitHub</a>
@@ -227,35 +250,87 @@
 
   <main>
     <div class="hero">
-      <div>
-        <h1>Teach a simulated humanoid 40 motions in 22&nbsp;minutes, on a MacBook.</h1>
-        <p class="lede">A simulated Unitree G1 humanoid learns to copy 40 human motion-capture clips, from walking and sprinting to
-          dancing, getting up off the floor and a cartwheel, on a MacBook Pro (M4 Pro). MuJoCo simulates 4,096 robots on the CPU while
-          MLX trains the networks on the GPU. No CUDA, no cloud, MIT licensed.</p>
+      <div class="claim">
+        <h1><span>A humanoid learns 40 motions in 22&nbsp;minutes.</span>
+          <span>A robot hand learns to turn a cube in&nbsp;25.</span>
+          <span>On a MacBook.</span></h1>
+        <p class="lede">MacMimic trains robot policies with world-model reinforcement learning on Apple silicon: MuJoCo
+          simulates the robots on the CPU while MLX trains the networks on the GPU of one MacBook Pro (M4 Pro). One method
+          for whole-body control and for dexterous manipulation. No CUDA, no cloud, MIT licensed.</p>
         <div class="actions">
           <a class="btn primary" href="https://github.com/air23zj/macmimic">View the code</a>
           <a class="btn" href="#quickstart">Train it yourself</a>
         </div>
-        <p class="newlink"><a href="#hand"><span>New</span> A robot hand learns to turn a cube in 25 minutes on the same Mac &rarr;</a></p>
       </div>
-      <figure>
-        <div class="screen">
-          <video id="hero-video" src="assets/hero.mp4" poster="assets/poster.jpg" muted loop playsinline preload="metadata"
-            aria-label="The simulated Unitree G1, in white, tracking a cartwheel, a get-up, a sprint, a dance and jumps next to the human reference motion, in blue."></video>
-        </div>
-        <figcaption>The policy after 21 minutes of training on a MacBook Pro (M4 Pro), tracking motions from its 40-clip
-          training set. White: the simulated robot. <span class="swatch" style="background:#4d8cff" aria-hidden="true"></span>Blue: the human
-          motion it follows. Each clip is simulated from its first frame, as in the evaluation.</figcaption>
-      </figure>
+
+      <div class="pair">
+        <figure class="tile">
+          <div class="screen">
+            <video id="humanoid-video" src="assets/hero.mp4" poster="assets/poster.jpg" muted loop playsinline preload="metadata"
+              aria-label="The simulated Unitree G1, in white, tracking a cartwheel, a get-up, a sprint, a dance and jumps next to the human reference motion, in blue."></video>
+          </div>
+          <figcaption>
+            <a class="tile-name" href="#humanoid">Whole-body control</a>
+            <p>A Unitree G1 humanoid copies 40 human motion-capture clips, from sprints to a cartwheel; here after 21
+              minutes of training. White: the simulated robot. <span class="swatch" style="background:#4d8cff" aria-hidden="true"></span>Blue:
+              the motion it follows.</p>
+          </figcaption>
+        </figure>
+        <figure class="tile">
+          <div class="screen">
+            <video id="hand-video" class="hand-cam" src="assets/hand.mp4" poster="assets/hand_poster.jpg" muted loop playsinline preload="metadata"
+              aria-label="The simulated Wuji hand turning a cube with coloured faces in its palm until it matches the translucent goal cube beside it; the goal cube flashes green when a goal is reached and then shows the next target."></video>
+          </div>
+          <figcaption>
+            <a class="tile-name" href="#hand">Dexterous manipulation</a>
+            <p>A Wuji robot hand turns a cube in its palm to one target after another, while being pushed; here after 25
+              minutes of training. The translucent cube is the target and flashes green when it is reached.</p>
+          </figcaption>
+        </figure>
+      </div>
     </div>
 
-    <section aria-labelledby="race">
-      <h2 id="race">Time to the benchmark target</h2>
-      <p class="intro">The target: each of the 40 clips is played from its first frame to its last, and the robot must
-        score at least 0.82 on average (1.0 is a perfect copy of the motion) without failing any clip (failing means
-        falling or straying from the motion: the pelvis more than 25 cm above or below the reference's, or the torso
-        tilted far from it). This has to hold at three checkpoints in a row, 100 training iterations apart; the time
-        shown is the first of the three. All runs used the same MacBook and the same simulator, rewards and evaluation.</p>
+    <section aria-labelledby="how">
+      <h2 id="how">How it works</h2>
+      <p class="intro">Both robots learn with the same method, SuperMimic's: first learn a model of the robot's physics,
+        then improve the policy by differentiating through that model. MacMimic runs it with XMimic's overlap of simulator
+        and learner, tuned for a Mac. One training iteration, about 0.9 seconds for the humanoid and 0.7 for the hand,
+        runs these three steps:</p>
+      <ol class="steps">
+        <li>
+          <h3>Simulate</h3>
+          <p>Copies of the robot, 4,096 humanoids or 1,024 hands, run in MuJoCo on the CPU cores, each acting with the
+            current policy. Every step is stored.</p>
+        </li>
+        <li>
+          <h3>Learn the physics</h3>
+          <p>A neural network, the world model, learns to predict the next state (the robot's, and for the hand also the
+            cube's or the pen's) from the current state and the motor commands, trained on the stored steps on the GPU
+            with MLX.</p>
+        </li>
+        <li>
+          <h3>Learn the skill</h3>
+          <p>The policy plays 32 steps (0.64 s) ahead inside the world model and is improved by backpropagating its reward
+            through them: the tracking error for the humanoid and the pen, the turn toward the target for the cube. A
+            second network, the critic, estimates how things go on after that.</p>
+        </li>
+      </ol>
+      <p class="loopnote">The CPU and the GPU work at the same time, on separate threads, sharing the Mac's unified memory.
+        Each robot then adds its own refinements, listed under What made it fast below.</p>
+    </section>
+
+    <section class="track" aria-labelledby="humanoid">
+      <h2 id="humanoid">Whole-body control</h2>
+      <p class="intro">A simulated Unitree G1 humanoid learns to copy 40 human motion-capture clips from LAFAN1, from walking
+        and sprinting to dancing, getting up off the floor and a cartwheel. It reaches the benchmark target in 22 minutes,
+        2.04 times faster than a port of BlinkMimic on the same Mac.</p>
+
+      <h3>The target</h3>
+      <p>Each of the 40 clips is played from its first frame to its last, and the robot must score at least 0.82 on average
+        (1.0 is a perfect copy of the motion) without failing any clip (failing means falling or straying from the motion:
+        the pelvis more than 25 cm above or below the reference's, or the torso tilted far from it). This has to hold at
+        three checkpoints in a row, 100 training iterations apart; the time shown is the first of the three. All runs used
+        the same MacBook and the same simulator, rewards and evaluation.</p>
       <figure>
         <div class="screen chart" id="chart">
           <svg class="wide" viewBox="0 0 720 236" role="img" aria-labelledby="chart-title chart-desc">
@@ -347,46 +422,16 @@
               <text class="val in" x="248" y="167" text-anchor="end">not reached in 57 min</text>
             </g>
           </svg>
-          <div class="tip" id="tip" role="status" aria-live="polite"></div>
+          <div class="tip" role="status" aria-live="polite"></div>
         </div>
         <figcaption>Hover, tap or focus a bar for details. Baselines are this repository's MLX ports of BlinkMimic and XMimic,
           run on the same machine; full tables in <a href="https://github.com/air23zj/macmimic/blob/main/RESULTS.md">RESULTS.md</a>.</figcaption>
       </figure>
-      <p class="after">MacMimic reaches the target 2.04 times faster than the BlinkMimic port and at least 2.6 times faster
-        than the XMimic port.</p>
-    </section>
 
-    <section aria-labelledby="how">
-      <h2 id="how">How it works</h2>
-      <p class="intro">MacMimic is BlinkMimic's algorithm (SuperMimic's method, refined), run with XMimic's overlap of
-        simulator and learner, and tuned for a Mac. The idea: first learn a model of the robot's physics, then improve the
-        policy by differentiating through that model. One training iteration, about 0.9 seconds, runs these three steps:</p>
-      <ol class="steps">
-        <li>
-          <h3>Simulate</h3>
-          <p>4,096 copies of the G1 run in MuJoCo on the CPU cores, each following a stretch of one clip with the current
-            policy. Every step is stored.</p>
-        </li>
-        <li>
-          <h3>Learn the physics</h3>
-          <p>A neural network, the world model, learns to predict the robot's next state from its current state and motor
-            commands, trained on the stored steps on the GPU with MLX.</p>
-        </li>
-        <li>
-          <h3>Learn the motion</h3>
-          <p>The policy plays 32 steps (0.64 s) ahead inside the world model and is improved by backpropagating the tracking
-            error through them; a second network, the critic, estimates how the motion goes on after that.</p>
-        </li>
-      </ol>
-      <p class="loopnote">The CPU and the GPU work at the same time, on separate threads, sharing the Mac's unified memory.
-        Every 60 iterations, a probe also plays all 40 clips with the current policy, in 12-second windows, to find where
-        it fails; afterwards, 30% of the robots' restarts begin just before those spots.</p>
-    </section>
-
-    <section aria-labelledby="fast">
-      <h2 id="fast">What made it fast</h2>
-      <p class="intro">From the BlinkMimic port's 44 minutes to 29 with the first version, then to 22. The changes that held
-        up across runs:</p>
+      <h3>What made it fast</h3>
+      <p>From the BlinkMimic port's 44 minutes to 29 with the first version, then to 22. Some changes concern the probe:
+        every 60 iterations it plays all 40 clips with the current policy, in 12-second windows, to find where it fails;
+        afterwards, 30% of the robots' restarts begin just before those spots. The changes that held up across runs:</p>
       <div class="tablewrap">
         <table>
           <thead><tr><th scope="col">Change</th><th scope="col">Effect</th></tr></thead>
@@ -409,10 +454,8 @@
       </div>
       <p class="after">The experiments that did not help are recorded too, more than 100 training runs in all:
         <a href="https://github.com/air23zj/macmimic/blob/main/docs/macmimic_hillclimb.md">what worked and what didn't</a>.</p>
-    </section>
 
-    <section aria-labelledby="numbers">
-      <h2 id="numbers">About these numbers</h2>
+      <h3>About these numbers</h3>
       <ul class="notes">
         <li>The baselines are this repository's ports of BlinkMimic and XMimic to MLX, timed on the same MacBook. This is not
           a comparison with the original CUDA code on an NVIDIA GPU.</li>
@@ -426,109 +469,493 @@
       </ul>
     </section>
 
-    <section class="hand" aria-labelledby="hand">
-      <h2 id="hand">A dexterous hand, in 25 minutes</h2>
-      <p class="intro">The same MacBook also trains Wuji's 20-joint robot hand to turn a cube in its palm to any target
-        orientation, the in-hand task of <a href="https://github.com/CumulusAlpha/Dex-Supermimic">Dex-Supermimic</a>:
-        a goal counts when the cube stays within 0.2 rad (11&deg;) of the target for a quarter of a second, and then the
-        next target appears. The hand's mount is tilted at random, its masses, friction and motor gains are randomized,
-        the cube gets pushed, and the observations are noisy. After 25 minutes of training, a run of MacMimic's recipe
-        reaches more goals per minute than Dex-Supermimic's released policy and drops the cube less often.</p>
+    <section class="track" aria-labelledby="hand">
+      <h2 id="hand">Dexterous manipulation</h2>
+      <p class="intro">Wuji's 20-joint robot hands learn the three in-hand tasks of
+        <a href="https://github.com/CumulusAlpha/Dex-Supermimic">Dex-Supermimic</a>: Hand 2 and Hand 1 turn a 5.4 cm cube
+        to one random target orientation after another, and Hand 2 spins a pen along recorded human pen spins. In each
+        task the policy trained on the MacBook drops the cube or the pen less often, on average, than Dex-Supermimic's
+        released policy, trained on an NVIDIA GPU; the cube policies also reach more goals per minute, and the pen policy
+        follows the recorded pen more closely.</p>
+
+      <div class="trio">
+        <figure class="tile">
+          <div class="screen">
+            <video src="assets/hand.mp4" poster="assets/hand_poster.jpg" muted loop playsinline preload="metadata"
+              aria-label="The simulated Wuji Hand 2 turning a cube with coloured faces in its palm until it matches the translucent goal cube beside it; the goal cube flashes green when a goal is reached and then shows the next target."></video>
+          </div>
+          <figcaption>
+            <a class="tile-name" href="#hand2-cube">Hand 2 turns a cube</a>
+            <p>After 25 minutes of training, with the cube pushed and the mount tilted at random. The translucent cube
+              is the target and flashes green when it is reached.</p>
+          </figcaption>
+        </figure>
+        <figure class="tile">
+          <div class="screen">
+            <video src="assets/hand1.mp4" poster="assets/hand1_poster.jpg" muted loop playsinline preload="metadata"
+              aria-label="The simulated Wuji Hand 1, in light blue, turning a cube with coloured faces in its palm until it matches the translucent goal cube beside it; the goal cube flashes green when a goal is reached and then shows the next target."></video>
+          </div>
+          <figcaption>
+            <a class="tile-name" href="#hand1-cube">Hand 1 turns a cube</a>
+            <p>The same task on Wuji's Hand 1, whose motors are about three times weaker; after 45 minutes of
+              training.</p>
+          </figcaption>
+        </figure>
+        <figure class="tile">
+          <div class="screen">
+            <video src="assets/pen.mp4" poster="assets/pen_poster.jpg" muted loop playsinline preload="metadata"
+              aria-label="The simulated Wuji Hand 2 spinning a white pen across and around its fingers, following a translucent green copy of the pen that replays a recorded human pen spin."></video>
+          </div>
+          <figcaption>
+            <a class="tile-name" href="#pen">Hand 2 spins a pen</a>
+            <p>After 12,000 iterations (PEN_SOLO_WALL), shown without the training's randomization. The translucent
+              green pen replays the recorded human spin the hand follows.</p>
+          </figcaption>
+        </figure>
+      </div>
+
+      <h3 id="hand2-cube">Hand 2 turns a cube: 25 minutes</h3>
+      <p>A goal counts when the cube stays within 0.2 rad (11&deg;) of the target for a quarter of a second; then the next
+        target appears. The hand's mount is tilted at random, its masses, friction and motor gains are randomized, the cube
+        gets pushed, and the observations are noisy. The bar is Dex-Supermimic's released policy, trained for 8,000
+        iterations on an NVIDIA GPU, scored by the same evaluator in the same simulator.</p>
       <figure>
-        <div class="screen">
-          <video id="hand-video" src="assets/hand.mp4" poster="assets/hand_poster.jpg" muted loop playsinline preload="metadata"
-            aria-label="The simulated Wuji hand turning a cube with coloured faces in its palm until it matches the translucent goal cube beside it; the goal cube flashes green when a goal is reached and then shows the next target."></video>
+        <div class="screen chart" id="chart-hand">
+          <svg class="wide" viewBox="0 0 720 236" role="img" aria-labelledby="hchart-title hchart-desc">
+            <title id="hchart-title">Goals and drops per minute after training on a MacBook Pro (M4 Pro), against Dex-Supermimic's released policy</title>
+            <desc id="hchart-desc">Goals per minute, higher is better, and drops per minute, lower is better; means of two evaluation seeds. MacMimic after 25 minutes, one run: 15.0 goals, 1.3 drops. MacMimic after 30 minutes, mean of 4 runs: 14.0 goals, 1.4 drops. Dex-Supermimic's released policy, trained for 8,000 iterations on an NVIDIA GPU: 13.8 goals, 2.1 drops.</desc>
+            <!-- plot: x 176..596 = 0..16 goals per minute (26.25 px per goal); drops column at x 676 -->
+            <g stroke="#262a31" stroke-width="1">
+              <line x1="176" y1="14" x2="176" y2="196"/>
+              <line x1="281" y1="14" x2="281" y2="196"/>
+              <line x1="386" y1="14" x2="386" y2="196"/>
+              <line x1="491" y1="14" x2="491" y2="196"/>
+              <line x1="596" y1="14" x2="596" y2="196"/>
+            </g>
+            <g text-anchor="middle">
+              <text class="tick" x="176" y="218">0</text>
+              <text class="tick" x="281" y="218">4</text>
+              <text class="tick" x="386" y="218">8</text>
+              <text class="tick" x="491" y="218">12</text>
+              <text class="tick" x="596" y="218">16 goals</text>
+              <text class="tick" x="676" y="218">drops</text>
+            </g>
+
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,187 iterations)&lt;br&gt;goals 14.98 / 15.02, drops 1.24 / 1.41 per minute (evaluation seeds 0 / 1)">
+              <rect class="hit" x="0" y="20" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="40">MacMimic, 25 min</text>
+              <text class="sub" x="0" y="57">one run</text>
+              <path d="M176 31 H566 Q570 31 570 35 V49 Q570 53 566 53 H176 Z" fill="#3987e5"/>
+              <text class="val" x="580" y="47">15.0</text>
+              <text class="val" x="676" y="47" text-anchor="middle">1.3</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic30&lt;/code&gt;, 4 runs&lt;br&gt;30.0 min on the MacBook (about 2,260 iterations)&lt;br&gt;goals 13.93 / 14.02, drops 1.30 / 1.51 per minute; one run reached about 80% of the released policy's goals">
+              <rect class="hit" x="0" y="80" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="100">MacMimic, 30 min</text>
+              <text class="sub" x="0" y="117">mean of 4 runs</text>
+              <path d="M176 91 H539 Q543 91 543 95 V109 Q543 113 539 113 H176 Z" fill="#3987e5" fill-opacity="0.6"/>
+              <text class="val" x="553" y="107">14.0</text>
+              <text class="val" x="676" y="107" text-anchor="middle">1.4</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;Dex-Supermimic's released Hand 2 policy&lt;/b&gt;&lt;br&gt;8,000 iterations on an NVIDIA GPU&lt;br&gt;goals 13.59 / 13.97, drops 1.66 / 2.46 per minute, scored by this repository's evaluator">
+              <rect class="hit" x="0" y="140" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="160">Released policy</text>
+              <text class="sub" x="0" y="177">on an NVIDIA GPU</text>
+              <path d="M176 151 H534 Q538 151 538 155 V169 Q538 173 534 173 H176 Z" fill="#5b616b"/>
+              <text class="val" x="548" y="167">13.8</text>
+              <text class="val" x="676" y="167" text-anchor="middle">2.1</text>
+            </g>
+          </svg>
+          <!-- narrow screens: names above the bars; plot x 0..260 = 0..16 goals per minute (16.25 px per goal); drops at x 322 -->
+          <svg class="narrow" viewBox="0 0 340 214" role="img" aria-labelledby="hchart-title-n hchart-desc-n">
+            <title id="hchart-title-n">Goals and drops per minute after training on a MacBook Pro (M4 Pro), against Dex-Supermimic's released policy</title>
+            <desc id="hchart-desc-n">Goals per minute, higher is better, and drops per minute, lower is better; means of two evaluation seeds. MacMimic after 25 minutes, one run: 15.0 goals, 1.3 drops. MacMimic after 30 minutes, mean of 4 runs: 14.0 goals, 1.4 drops. Dex-Supermimic's released policy, trained for 8,000 iterations on an NVIDIA GPU: 13.8 goals, 2.1 drops.</desc>
+            <g stroke="#262a31" stroke-width="1">
+              <line x1="0.5" y1="30" x2="0.5" y2="182"/>
+              <line x1="65" y1="30" x2="65" y2="182"/>
+              <line x1="130" y1="30" x2="130" y2="182"/>
+              <line x1="195" y1="30" x2="195" y2="182"/>
+              <line x1="260" y1="30" x2="260" y2="182"/>
+            </g>
+            <g text-anchor="middle">
+              <text class="tick" x="4" y="202">0</text>
+              <text class="tick" x="65" y="202">4</text>
+              <text class="tick" x="130" y="202">8</text>
+              <text class="tick" x="195" y="202">12</text>
+              <text class="tick" x="256" y="202">16 goals</text>
+              <text class="tick" x="322" y="202">drops</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,187 iterations)&lt;br&gt;goals 14.98 / 15.02, drops 1.24 / 1.41 per minute (evaluation seeds 0 / 1)">
+              <rect class="hit" x="-4" y="0" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="17">MacMimic, 25 min <tspan class="sub">one run</tspan></text>
+              <path d="M0 28 H240 Q244 28 244 32 V44 Q244 48 240 48 H0 Z" fill="#3987e5"/>
+              <text class="val" x="250" y="43">15.0</text>
+              <text class="val" x="322" y="43" text-anchor="middle">1.3</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic30&lt;/code&gt;, 4 runs&lt;br&gt;30.0 min on the MacBook (about 2,260 iterations)&lt;br&gt;goals 13.93 / 14.02, drops 1.30 / 1.51 per minute; one run reached about 80% of the released policy's goals">
+              <rect class="hit" x="-4" y="62" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="79">MacMimic, 30 min <tspan class="sub">mean of 4 runs</tspan></text>
+              <path d="M0 90 H223 Q227 90 227 94 V106 Q227 110 223 110 H0 Z" fill="#3987e5" fill-opacity="0.6"/>
+              <text class="val" x="233" y="105">14.0</text>
+              <text class="val" x="322" y="105" text-anchor="middle">1.4</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;Dex-Supermimic's released Hand 2 policy&lt;/b&gt;&lt;br&gt;8,000 iterations on an NVIDIA GPU&lt;br&gt;goals 13.59 / 13.97, drops 1.66 / 2.46 per minute, scored by this repository's evaluator">
+              <rect class="hit" x="-4" y="124" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="141">Released policy <tspan class="sub">on an NVIDIA GPU</tspan></text>
+              <path d="M0 152 H220 Q224 152 224 156 V168 Q224 172 220 172 H0 Z" fill="#5b616b"/>
+              <text class="val" x="230" y="167">13.8</text>
+              <text class="val" x="322" y="167" text-anchor="middle">2.1</text>
+            </g>
+          </svg>
+          <div class="tip" role="status" aria-live="polite"></div>
         </div>
-        <figcaption>The policy after 25 minutes of training on the MacBook Pro (M4 Pro), under evaluation conditions, with
-          random pushes. The translucent cube shows the current target orientation and flashes green when the goal is
-          reached. This hand reaches 8 goals in these 24 seconds; over 64 hands the policy averages 15 per minute.</figcaption>
+        <figcaption>Hover, tap or focus a bar for details. Goals and drops per simulated hand and minute, from 64 hands playing
+          40 seconds each at the final difficulty; means of two evaluation seeds. Full tables in
+          <a href="https://github.com/air23zj/macmimic/blob/main/RESULTS.md#wuji-hand-2-in-hand-cube-reorientation">RESULTS.md</a>.</figcaption>
       </figure>
+      <p class="after">After 25 minutes, 9% more goals per minute than the released policy and 36% fewer drops.</p>
+
+      <h3 id="hand1-cube">Hand 1 turns a cube: 45 minutes</h3>
+      <p>The same task on Wuji's Hand 1, whose motors are about three times weaker than Hand 2's. With Hand 2's
+        25-minute recipe, unchanged, it needs longer for a secure grip: its drops fall below the released policy's only
+        after about 3,500 iterations, so the result shown is a 45-minute run. The bar is Dex-Supermimic's released Hand 1
+        policy, trained for 8,000 iterations on an NVIDIA GPU, scored the same way.</p>
+      <figure>
+        <div class="screen chart" id="chart-hand1">
+          <svg class="wide" viewBox="0 0 720 236" role="img" aria-labelledby="h1chart-title h1chart-desc">
+            <title id="h1chart-title">Hand 1: goals and drops per minute after training on a MacBook Pro (M4 Pro), against Dex-Supermimic's released Hand 1 policy</title>
+            <desc id="h1chart-desc">Goals per minute, higher is better, and drops per minute, lower is better; means of two evaluation seeds. MacMimic after 45 minutes, one run: 18.6 goals, 0.6 drops. MacMimic after 25 minutes, one run: 14.8 goals, 1.2 drops. Dex-Supermimic's released Hand 1 policy, trained for 8,000 iterations on an NVIDIA GPU: 13.9 goals, 0.7 drops.</desc>
+            <!-- plot: x 176..596 = 0..20 goals per minute (21 px per goal); drops column at x 676 -->
+            <g stroke="#262a31" stroke-width="1">
+              <line x1="176" y1="14" x2="176" y2="196"/>
+              <line x1="281" y1="14" x2="281" y2="196"/>
+              <line x1="386" y1="14" x2="386" y2="196"/>
+              <line x1="491" y1="14" x2="491" y2="196"/>
+              <line x1="596" y1="14" x2="596" y2="196"/>
+            </g>
+            <g text-anchor="middle">
+              <text class="tick" x="176" y="218">0</text>
+              <text class="tick" x="281" y="218">5</text>
+              <text class="tick" x="386" y="218">10</text>
+              <text class="tick" x="491" y="218">15</text>
+              <text class="tick" x="596" y="218">20 goals</text>
+              <text class="tick" x="676" y="218">drops</text>
+            </g>
+
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;45.0 min on the MacBook (4,069 iterations), beside a CPU job&lt;br&gt;goals 18.42 / 18.84, drops 0.52 / 0.59 per minute (evaluation seeds 0 / 1)">
+              <rect class="hit" x="0" y="20" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="40">MacMimic, 45 min</text>
+              <text class="sub" x="0" y="57">one run</text>
+              <path d="M176 31 H563 Q567 31 567 35 V49 Q567 53 563 53 H176 Z" fill="#3987e5"/>
+              <text class="val" x="577" y="47">18.6</text>
+              <text class="val" x="676" y="47" text-anchor="middle">0.6</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,276 iterations)&lt;br&gt;goals 14.74 / 14.93, drops 1.38 / 1.10 per minute: more goals than the released policy, about twice its drops">
+              <rect class="hit" x="0" y="80" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="100">MacMimic, 25 min</text>
+              <text class="sub" x="0" y="117">one run</text>
+              <path d="M176 91 H483 Q487 91 487 95 V109 Q487 113 483 113 H176 Z" fill="#3987e5" fill-opacity="0.6"/>
+              <text class="val" x="497" y="107">14.8</text>
+              <text class="val" x="676" y="107" text-anchor="middle">1.2</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;Dex-Supermimic's released Hand 1 policy&lt;/b&gt;&lt;br&gt;8,000 iterations on an NVIDIA GPU&lt;br&gt;goals 13.9 / 13.9, drops 0.82 / 0.59 per minute, scored by this repository's evaluator">
+              <rect class="hit" x="0" y="140" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="160">Released policy</text>
+              <text class="sub" x="0" y="177">on an NVIDIA GPU</text>
+              <path d="M176 151 H464 Q468 151 468 155 V169 Q468 173 464 173 H176 Z" fill="#5b616b"/>
+              <text class="val" x="478" y="167">13.9</text>
+              <text class="val" x="676" y="167" text-anchor="middle">0.7</text>
+            </g>
+          </svg>
+          <!-- narrow screens: names above the bars; plot x 0..260 = 0..20 goals per minute (13 px per goal); drops at x 322 -->
+          <svg class="narrow" viewBox="0 0 340 214" role="img" aria-labelledby="h1chart-title-n h1chart-desc-n">
+            <title id="h1chart-title-n">Hand 1: goals and drops per minute after training on a MacBook Pro (M4 Pro), against Dex-Supermimic's released Hand 1 policy</title>
+            <desc id="h1chart-desc-n">Goals per minute, higher is better, and drops per minute, lower is better; means of two evaluation seeds. MacMimic after 45 minutes, one run: 18.6 goals, 0.6 drops. MacMimic after 25 minutes, one run: 14.8 goals, 1.2 drops. Dex-Supermimic's released Hand 1 policy, trained for 8,000 iterations on an NVIDIA GPU: 13.9 goals, 0.7 drops.</desc>
+            <g stroke="#262a31" stroke-width="1">
+              <line x1="0.5" y1="30" x2="0.5" y2="182"/>
+              <line x1="65" y1="30" x2="65" y2="182"/>
+              <line x1="130" y1="30" x2="130" y2="182"/>
+              <line x1="195" y1="30" x2="195" y2="182"/>
+              <line x1="260" y1="30" x2="260" y2="182"/>
+            </g>
+            <g text-anchor="middle">
+              <text class="tick" x="4" y="202">0</text>
+              <text class="tick" x="65" y="202">5</text>
+              <text class="tick" x="130" y="202">10</text>
+              <text class="tick" x="195" y="202">15</text>
+              <text class="tick" x="256" y="202">20 goals</text>
+              <text class="tick" x="322" y="202">drops</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;45.0 min on the MacBook (4,069 iterations), beside a CPU job&lt;br&gt;goals 18.42 / 18.84, drops 0.52 / 0.59 per minute (evaluation seeds 0 / 1)">
+              <rect class="hit" x="-4" y="0" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="17">MacMimic, 45 min <tspan class="sub">one run</tspan></text>
+              <path d="M0 28 H238 Q242 28 242 32 V44 Q242 48 238 48 H0 Z" fill="#3987e5"/>
+              <text class="val" x="248" y="43">18.6</text>
+              <text class="val" x="322" y="43" text-anchor="middle">0.6</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,276 iterations)&lt;br&gt;goals 14.74 / 14.93, drops 1.38 / 1.10 per minute: more goals than the released policy, about twice its drops">
+              <rect class="hit" x="-4" y="62" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="79">MacMimic, 25 min <tspan class="sub">one run</tspan></text>
+              <path d="M0 90 H188 Q192 90 192 94 V106 Q192 110 188 110 H0 Z" fill="#3987e5" fill-opacity="0.6"/>
+              <text class="val" x="198" y="105">14.8</text>
+              <text class="val" x="322" y="105" text-anchor="middle">1.2</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;Dex-Supermimic's released Hand 1 policy&lt;/b&gt;&lt;br&gt;8,000 iterations on an NVIDIA GPU&lt;br&gt;goals 13.9 / 13.9, drops 0.82 / 0.59 per minute, scored by this repository's evaluator">
+              <rect class="hit" x="-4" y="124" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="141">Released policy <tspan class="sub">on an NVIDIA GPU</tspan></text>
+              <path d="M0 152 H177 Q181 152 181 156 V168 Q181 172 177 172 H0 Z" fill="#5b616b"/>
+              <text class="val" x="187" y="167">13.9</text>
+              <text class="val" x="322" y="167" text-anchor="middle">0.7</text>
+            </g>
+          </svg>
+          <div class="tip" role="status" aria-live="polite"></div>
+        </div>
+        <figcaption>Hover, tap or focus a bar for details. Goals and drops per simulated hand and minute, as for Hand 2; means
+          of two evaluation seeds. Full tables, and a 35-minute run, in
+          <a href="https://github.com/air23zj/macmimic/blob/main/RESULTS.md#wuji-hand-1-in-hand-cube-reorientation">RESULTS.md</a>.</figcaption>
+      </figure>
+      <p class="after">After 45 minutes, 34% more goals per minute than the released policy and fewer drops on average
+        (0.52 and 0.59 per minute on the two evaluation seeds, against 0.82 and 0.59). After 25 minutes it already
+        reaches more goals, but drops the cube about twice as often.</p>
+
+      <h3 id="pen">Hand 2 spins a pen: PEN_SOLO_WALL</h3>
+      <p>Hand 2 spins a 25 cm pen along 9 of Wuji's recordings of human pen spinning, retargeted to the hand, and is
+        scored on how closely its pen follows the recorded one at every step. A clip is completed if the pen stays within
+        5 cm and 60&deg; of it to the end; otherwise the pen counts as dropped. In training the physical parameters are
+        randomized, the hand sees the pen through a simulated camera with noise, lag and dropouts, and clips start where
+        the policy tends to fail. A second test, play, spins every clip from its start without randomization or camera
+        and counts the share completed. Three runs of 12,000 iterations; the bar is Dex-Supermimic's released pen
+        policy, trained for 8,000 iterations on an NVIDIA GPU, scored the same way.</p>
+      <figure>
+        <div class="screen chart" id="chart-pen">
+          <svg class="wide" viewBox="0 0 720 176" role="img" aria-labelledby="pchart-title pchart-desc">
+            <title id="pchart-title">Pen spin: drops per minute after training on a MacBook Pro (M4 Pro), against Dex-Supermimic's released pen policy, lower is better</title>
+            <desc id="pchart-desc">Drops per minute, lower is better, with clips completed per minute and the share of clips completed in the play test; means of four evaluation seeds. MacMimic, mean of 3 runs of 12,000 iterations: 0.92 drops, 4.04 clips, 95% completed in play. Dex-Supermimic's released pen policy, trained for 8,000 iterations on an NVIDIA GPU: 1.44 drops, 4.26 clips, 85% completed in play.</desc>
+            <!-- plot: x 176..536 = 0..2 drops per minute (180 px per drop); clips column at x 606, play column at x 676 -->
+            <g stroke="#262a31" stroke-width="1">
+              <line x1="176" y1="14" x2="176" y2="136"/>
+              <line x1="266" y1="14" x2="266" y2="136"/>
+              <line x1="356" y1="14" x2="356" y2="136"/>
+              <line x1="446" y1="14" x2="446" y2="136"/>
+              <line x1="536" y1="14" x2="536" y2="136"/>
+            </g>
+            <g text-anchor="middle">
+              <text class="tick" x="176" y="158">0</text>
+              <text class="tick" x="266" y="158">0.5</text>
+              <text class="tick" x="356" y="158">1</text>
+              <text class="tick" x="446" y="158">1.5</text>
+              <text class="tick" x="536" y="158">2 drops</text>
+              <text class="tick" x="606" y="158">clips</text>
+              <text class="tick" x="676" y="158">play</text>
+            </g>
+
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, 3 runs of 12,000 iterations&lt;br&gt;drops 0.79, 0.85 and 1.13 per minute&lt;br&gt;play 100%, 100% and 85%">
+              <rect class="hit" x="0" y="20" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="40">MacMimic</text>
+              <text class="sub" x="0" y="57">mean of 3 runs</text>
+              <path d="M176 31 H338 Q342 31 342 35 V49 Q342 53 338 53 H176 Z" fill="#3987e5"/>
+              <text class="val" x="352" y="47">0.92</text>
+              <text class="val" x="606" y="47" text-anchor="middle">4.04</text>
+              <text class="val" x="676" y="47" text-anchor="middle">95%</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;Dex-Supermimic's released pen policy&lt;/b&gt;&lt;br&gt;8,000 iterations on an NVIDIA GPU&lt;br&gt;scored by this repository's evaluator">
+              <rect class="hit" x="0" y="80" width="720" height="44" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="100">Released policy</text>
+              <text class="sub" x="0" y="117">on an NVIDIA GPU</text>
+              <path d="M176 91 H431 Q435 91 435 95 V109 Q435 113 431 113 H176 Z" fill="#5b616b"/>
+              <text class="val" x="445" y="107">1.44</text>
+              <text class="val" x="606" y="107" text-anchor="middle">4.26</text>
+              <text class="val" x="676" y="107" text-anchor="middle">85%</text>
+            </g>
+          </svg>
+          <!-- narrow screens: names above the bars; plot x 0..200 = 0..2 drops per minute (100 px per drop); clips at x 262, play at x 322 -->
+          <svg class="narrow" viewBox="0 0 340 152" role="img" aria-labelledby="pchart-title-n pchart-desc-n">
+            <title id="pchart-title-n">Pen spin: drops per minute after training on a MacBook Pro (M4 Pro), against Dex-Supermimic's released pen policy, lower is better</title>
+            <desc id="pchart-desc-n">Drops per minute, lower is better, with clips completed per minute and the share of clips completed in the play test; means of four evaluation seeds. MacMimic, mean of 3 runs of 12,000 iterations: 0.92 drops, 4.04 clips, 95% completed in play. Dex-Supermimic's released pen policy, trained for 8,000 iterations on an NVIDIA GPU: 1.44 drops, 4.26 clips, 85% completed in play.</desc>
+            <g stroke="#262a31" stroke-width="1">
+              <line x1="0.5" y1="30" x2="0.5" y2="120"/>
+              <line x1="50" y1="30" x2="50" y2="120"/>
+              <line x1="100" y1="30" x2="100" y2="120"/>
+              <line x1="150" y1="30" x2="150" y2="120"/>
+              <line x1="200" y1="30" x2="200" y2="120"/>
+            </g>
+            <g text-anchor="middle">
+              <text class="tick" x="4" y="140">0</text>
+              <text class="tick" x="50" y="140">0.5</text>
+              <text class="tick" x="100" y="140">1</text>
+              <text class="tick" x="150" y="140">1.5</text>
+              <text class="tick" x="200" y="140">2 drops</text>
+              <text class="tick" x="262" y="140">clips</text>
+              <text class="tick" x="322" y="140">play</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, 3 runs of 12,000 iterations&lt;br&gt;drops 0.79, 0.85 and 1.13 per minute&lt;br&gt;play 100%, 100% and 85%">
+              <rect class="hit" x="-4" y="0" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="17">MacMimic <tspan class="sub">mean of 3 runs</tspan></text>
+              <path d="M0 28 H88 Q92 28 92 32 V44 Q92 48 88 48 H0 Z" fill="#3987e5"/>
+              <text class="val" x="98" y="43">0.92</text>
+              <text class="val" x="262" y="43" text-anchor="middle">4.04</text>
+              <text class="val" x="322" y="43" text-anchor="middle">95%</text>
+            </g>
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;Dex-Supermimic's released pen policy&lt;/b&gt;&lt;br&gt;8,000 iterations on an NVIDIA GPU&lt;br&gt;scored by this repository's evaluator">
+              <rect class="hit" x="-4" y="62" width="344" height="58" fill="transparent" rx="6"/>
+              <text class="name" x="0" y="79">Released policy <tspan class="sub">on an NVIDIA GPU</tspan></text>
+              <path d="M0 90 H140 Q144 90 144 94 V106 Q144 110 140 110 H0 Z" fill="#5b616b"/>
+              <text class="val" x="150" y="105">1.44</text>
+              <text class="val" x="262" y="105" text-anchor="middle">4.26</text>
+              <text class="val" x="322" y="105" text-anchor="middle">85%</text>
+            </g>
+          </svg>
+          <div class="tip" role="status" aria-live="polite"></div>
+        </div>
+        <figcaption>Hover, tap or focus a bar for details. Drops and clips completed per simulated hand and minute, from 64
+          hands spinning for 40 seconds in the training task; play: the share of clips completed in the play test. Means
+          of four evaluation seeds. Per-run tables in
+          <a href="https://github.com/air23zj/macmimic/blob/main/RESULTS.md#wuji-hand-2-pen-spin">RESULTS.md</a>.</figcaption>
+      </figure>
+      <p class="after">Over the three runs, 0.64 times the released policy's drops, a closer track of the recorded pen
+        (0.87 cm and 6.1&deg; average error, against 1.16 cm and 8.2&deg;) and 95% of play clips completed against 85%.
+        The released policy spins a little faster: MacMimic completes about 5% fewer clips per minute.</p>
+
+      <h3>What made it fast</h3>
+      <p>For Hand 2, from 2.9 hours for the first recipe that matched the released policy on the Mac, to 30 minutes, then
+        to 25. Hand 1 and the pen start from that recipe. The changes in each:</p>
       <div class="tablewrap">
         <table>
-          <thead><tr><th scope="col">Policy</th><th scope="col">Training</th><th scope="col">Goals per minute</th><th scope="col">Drops per minute</th></tr></thead>
+          <thead><tr><th scope="col">Change</th><th scope="col">Effect</th></tr></thead>
           <tbody>
-            <tr><td>Dex-Supermimic's released Hand 2 policy</td><td>8,000 iterations on an NVIDIA GPU</td><td>13.6 / 14.0</td><td>1.7 / 2.5</td></tr>
-            <tr><td><b>MacMimic hand (<code>macmimic25</code>), one run</b></td><td><b>25 minutes on the MacBook</b></td><td><b>15.0 / 15.0</b></td><td><b>1.2 / 1.4</b></td></tr>
-            <tr><td>MacMimic hand (<code>macmimic30</code>), mean of 4 runs</td><td>30 minutes on the MacBook</td><td>13.9 / 14.0</td><td>1.3 / 1.5</td></tr>
+            <tr class="group"><th colspan="2" scope="colgroup">2.9 hours: the first recipe (<code>--preset macmimic</code>)</th></tr>
+            <tr><td>Dex-Supermimic's method with the humanoid's first changes: the world model trained at 8 times the step size, 3 updates per iteration, a policy batch of 4,096</td><td>about the released policy's goal rate on the Mac: 15.9 and 13.6 goals per minute in two runs, against 13.8</td></tr>
+            <tr class="group"><th colspan="2" scope="colgroup">2.9 hours to 30 minutes (<code>--preset macmimic30</code>)</th></tr>
+            <tr><td>The world model also gets the hand's points and their distances to the cube's surface, in the cube's frame</td><td>it sees the contact geometry directly instead of inferring it from joint angles</td></tr>
+            <tr><td>The cube's 24 rotational symmetries as data augmentation, and wider exploration noise while collecting</td><td>the world model sees more of the cube turning; the policy starts reaching goals earlier</td></tr>
+            <tr><td>A 768-wide world model, 2,048 policy starts and 6 world-model updates per iteration; a 4 times larger policy step with a policy average</td><td>a recipe sized for 30 minutes instead of 3 hours</td></tr>
+            <tr><td>Simulator and learner run at the same time, as for the humanoid</td><td>the GPU no longer waits for the simulator</td></tr>
+            <tr class="group"><th colspan="2" scope="colgroup">30 to 25 minutes (<code>--preset macmimic25</code>)</th></tr>
+            <tr><td>The first episodes' ends spread over the episode length</td><td>otherwise every hand times out at once near iteration 1,000, just as goals start; the policy starts reaching goals about 90 iterations earlier</td></tr>
+            <tr><td>The hand's kinematics as one GPU kernel with a hand-derived gradient (the same values); the GPU starts on each piece of an update as soon as it is built</td><td>1.25 to 1.46 iterations per second</td></tr>
+            <tr class="group"><th colspan="2" scope="colgroup">Hand 1 (<code>--task hand1-reorient --preset macmimic25</code>)</th></tr>
+            <tr><td>Hand 2's 25-minute recipe, unchanged, trained for 45 minutes</td><td>Hand 1's drops fall more slowly: below the released policy's only after about 3,500 iterations</td></tr>
+            <tr class="group"><th colspan="2" scope="colgroup">The pen (<code>--task hand2-pen-spin --preset pen_macmimic12k</code>)</th></tr>
+            <tr><td>The cube recipe's changes that carry over to the pen: the world model's size, step size and updates, wider exploration noise while collecting, a 4 times larger policy step with a policy average, simulator and learner at the same time</td><td>after 8,000 iterations, still two to three times the released policy's drops</td></tr>
+            <tr><td>4,000 more iterations, over which the policy step falls from 4 times to 1 and the exploration noise from 0.5 to 0.1</td><td>the drops fall to 0.64 times the released policy's</td></tr>
           </tbody>
         </table>
       </div>
+      <p class="after">Every experiment, including the ones that did not help:
+        <a href="https://github.com/air23zj/macmimic/blob/main/docs/dex_hillclimb.md">the hand's hill-climb log</a>.</p>
+
+      <h3>About these numbers</h3>
       <ul class="notes">
-        <li>Per simulated hand and minute, from 64 hands playing 40 seconds each at the final difficulty, on two evaluation
-          seeds (shown as first / second). Both policies are scored by the same evaluator in this repository's simulator;
-          the released policy scores the same in Dex-Supermimic's own evaluator.</li>
-        <li>Each run trained alone on the Mac for exactly 25 minutes. The runs differ mostly in when the policy starts to
-          reach goals. The 25-minute result is one run; at 30 minutes, four runs averaged the released policy's goal
-          rate, but one of them reached only about 80% of it, so another run may fall short at 25 minutes.</li>
-        <li>What made it fast, from 2.9 hours for the first working recipe: a world model fed the hand's finger points in
-          the cube's frame and trained with the cube's 24 rotational symmetries, a faster policy step, episodes that do
-          not all time out at once, and the hand's kinematics as one GPU kernel with a hand-derived gradient.
-          <a href="https://github.com/air23zj/macmimic/blob/main/docs/dex_hillclimb.md">Every experiment</a>.</li>
+        <li>In each task both policies are scored by the same evaluator in this repository's simulator; the released
+          policies score about the same in Dex-Supermimic's own evaluator. This is not a timing comparison with
+          Dex-Supermimic's training on an NVIDIA GPU.</li>
+        <li>Hand 2's runs trained alone on the Mac for exactly 25 or 30 minutes. The runs differ mostly in when the policy
+          starts to reach goals. The 25-minute result is one run; at 30 minutes, four runs averaged the released policy's
+          goal rate, but one of them reached only about 80% of it, so another run may fall short at 25 minutes.</li>
+        <li>Hand 1's result is one run too, trained for 45 minutes beside another job on the CPU, so its time is not a
+          clean solo timing (it ran 1.51 iterations per second; the solo 25-minute run, 1.52).</li>
+        <li>The pen's numbers are means of three runs, each scored at its last checkpoint (12,000 iterations), chosen
+          before any result came in; all three drop the pen less often and track it more closely than the released
+          policy. Its time, PEN_SOLO_WALL, is the 12,000 iterations alone on the Mac. Neither pen policy trained or was
+          scored with the pushes and joint freezes that the task's curriculum adds later.</li>
+        <li>Everything here is simulation. No policy has been run on a physical hand.</li>
       </ul>
     </section>
 
     <section aria-labelledby="quickstart">
       <h2 id="quickstart">Train it yourself</h2>
-      <div class="qs">
+      <div class="setup">
         <pre><code>git clone https://github.com/air23zj/macmimic
 cd macmimic
-uv sync
-bash tools/download_data.sh   <span class="c"># motion clips and robot model</span>
+uv sync</code></pre>
+        <div>
+          <p>You need a Mac with Apple silicon, <a href="https://docs.astral.sh/uv/">uv</a> and curl. Each robot's data is
+            downloaded by its own script and not redistributed here.</p>
+        </div>
+      </div>
+      <div class="qs">
+        <div>
+          <h3>Whole-body control</h3>
+          <pre><code>bash tools/download_data.sh   <span class="c"># motion clips, robot</span>
 uv run python tools/urdf_to_mjcf.py
-bash scripts/train.sh macmimic logs/macmimic_s0 --seed 0
-
-<span class="c"># the hand: cube reorientation, 25 minutes</span>
-bash tools/download_dex_assets.sh
+bash scripts/train.sh macmimic \
+  logs/macmimic_s0 --seed 0</code></pre>
+          <p>The full 2,000 iterations take about 30 minutes on an M4 Pro; the target is usually reached by iteration
+            1,400&ndash;1,500. Settings that only affect speed and memory (simulator threads, bf16 or fp32, memory limits)
+            are chosen automatically for the Mac you run on. The same repository trains SuperMimic, BlinkMimic and XMimic
+            (<code>--preset</code>), evaluates checkpoints and renders videos.</p>
+        </div>
+        <div>
+          <h3>Dexterous manipulation</h3>
+          <pre><code>bash tools/download_dex_assets.sh   <span class="c"># hands, cube, pen</span>
 uv run python -m supermimic_mlx.dex.train \
   --preset macmimic25 --max_hours 0.4167 \
-  --log_dir logs/dex/macmimic25_s0</code></pre>
-        <div>
-          <p>You need a Mac with Apple silicon, <a href="https://docs.astral.sh/uv/">uv</a> and curl. The full 2,000
-            iterations take about 30 minutes on an M4 Pro; the target is usually reached by iteration 1,400&ndash;1,500. Settings that
-            only affect speed and memory (simulator threads, bf16 or fp32, memory limits) are chosen automatically for the
-            Mac you run on.</p>
-          <p>The same repository trains SuperMimic, BlinkMimic and XMimic (<code>--preset</code>), evaluates checkpoints and
-            renders videos like the one above.</p>
-          <p>The hand needs Wuji's hand model and cube, downloaded by the script (not redistributed here), and trains for
-            exactly 25 minutes with <code>--max_hours 0.4167</code>; <code>tools/render_dex.py</code> renders it.</p>
+  --log_dir logs/dex/macmimic25_s0
+<span class="c"># Hand 1: the same recipe for 45 minutes</span>
+uv run python -m supermimic_mlx.dex.train \
+  --task hand1-reorient --preset macmimic25 \
+  --max_hours 0.75 --log_dir logs/dex/h1_s0
+<span class="c"># the pen spin: 12,000 iterations</span>
+uv run python -m supermimic_mlx.dex.train \
+  --task hand2-pen-spin --preset pen_macmimic12k \
+  --log_dir logs/dex/pen_s0</code></pre>
+          <p>Trains Hand 2 for exactly 25 minutes (<code>--max_hours 0.4167</code>), Hand 1 for 45, and the pen for 12,000
+            iterations (PEN_SOLO_WALL on an M4 Pro), with Wuji's hand models, cube, pen and pen-spin clips.
+            <code>supermimic_mlx.dex.evaluate</code> and <code>supermimic_mlx.dex.pen.evaluate</code> score checkpoints as
+            in the charts above; <code>tools/render_dex.py</code> and <code>tools/render_pen.py</code> render videos.</p>
         </div>
       </div>
     </section>
 
     <section aria-labelledby="credits">
       <h2 id="credits">Built on</h2>
-      <ul class="credits">
-        <li><a href="https://github.com/fuyichen0725/blinkmimic">BlinkMimic</a> <span>the algorithm and presets ported here (MIT)</span></li>
-        <li><a href="https://github.com/HybridRobotics/supermimic">SuperMimic</a> <span>the method, Liao et al. 2026 (Apache-2.0)</span></li>
-        <li><a href="https://github.com/nico-bohlinger/xmimic">XMimic</a> <span>running the simulator and the learner at the same time</span></li>
-        <li><a href="https://github.com/zita-ch/supermimic_vibed">supermimic_vibed</a> and <a href="https://github.com/Huy-Quang-Dao/instantTrack">InstantTrack</a> <span>code BlinkMimic builds on (MIT)</span></li>
-        <li><a href="https://github.com/CumulusAlpha/Dex-Supermimic">Dex-Supermimic</a> <span>the hand task and method, reimplemented here</span></li>
-        <li><a href="https://github.com/wuji-technology/wuji-mjlab">wuji-mjlab</a> and <a href="https://github.com/wuji-technology/wuji-description">wuji-description</a> <span>the Wuji hand's task definitions (Apache-2.0) and model (MIT)</span></li>
-        <li><a href="https://github.com/mujocolab/mjlab">mjlab</a> <span>scene assembly the hand scene follows (Apache-2.0)</span></li>
-        <li><a href="https://mujoco.org">MuJoCo</a> <span>physics simulation, on the CPU</span></li>
-        <li><a href="https://github.com/ml-explore/mlx">MLX</a> <span>the world model, policy and critic, trained on the GPU</span></li>
-        <li>LAFAN1 by Ubisoft La Forge, G1 by Unitree <span>motions (CC BY-NC-ND 4.0) and robot model (BSD-3-Clause)</span></li>
-      </ul>
+      <div class="credits">
+        <div>
+          <h3>Both robots</h3>
+          <ul>
+            <li><a href="https://github.com/HybridRobotics/supermimic">SuperMimic</a> <span>the method, Liao et al. 2026 (Apache-2.0)</span></li>
+            <li><a href="https://github.com/nico-bohlinger/xmimic">XMimic</a> <span>running the simulator and the learner at the same time</span></li>
+            <li><a href="https://mujoco.org">MuJoCo</a> <span>physics simulation, on the CPU</span></li>
+            <li><a href="https://github.com/ml-explore/mlx">MLX</a> <span>the world model, policy and critic, trained on the GPU</span></li>
+          </ul>
+        </div>
+        <div>
+          <h3>Whole-body control</h3>
+          <ul>
+            <li><a href="https://github.com/fuyichen0725/blinkmimic">BlinkMimic</a> <span>the algorithm and presets ported here (MIT)</span></li>
+            <li><a href="https://github.com/zita-ch/supermimic_vibed">supermimic_vibed</a> and <a href="https://github.com/Huy-Quang-Dao/instantTrack">InstantTrack</a> <span>code BlinkMimic builds on (MIT)</span></li>
+            <li>LAFAN1 by Ubisoft La Forge <span>the motions (CC BY-NC-ND 4.0)</span></li>
+            <li>G1 by Unitree <span>the robot model (BSD-3-Clause)</span></li>
+          </ul>
+        </div>
+        <div>
+          <h3>Dexterous manipulation</h3>
+          <ul>
+            <li><a href="https://github.com/CumulusAlpha/Dex-Supermimic">Dex-Supermimic</a> <span>the three hand tasks and the method, reimplemented here</span></li>
+            <li><a href="https://github.com/wuji-technology/wuji-mjlab">wuji-mjlab</a> <span>the Wuji hands' task definitions (Apache-2.0) and the pen-spin clips</span></li>
+            <li><a href="https://github.com/wuji-technology/wuji-description">wuji-description</a> <span>the Wuji hands' models (MIT)</span></li>
+            <li><a href="https://github.com/mujocolab/mjlab">mjlab</a> <span>scene assembly the hand scene follows (Apache-2.0)</span></li>
+          </ul>
+        </div>
+      </div>
     </section>
   </main>
 
   <footer>
-    <p>Code under the MIT License. The motion data and the Wuji hand model are downloaded at setup and not
-      redistributed; videos and checkpoints derived from LAFAN1 are for non-commercial research use.</p>
+    <p>Code under the MIT License. The motion data, the Wuji hand models and the pen-spin clips are downloaded at setup
+      and not redistributed; videos and checkpoints derived from LAFAN1 are for non-commercial research use.</p>
     <p><a href="https://github.com/air23zj/macmimic">github.com/air23zj/macmimic</a></p>
   </footer>
 </div>
 
 <script>
-  // The videos play muted in a loop, unless the viewer asked for reduced motion; the hand's only while it is on screen.
+  // The videos play muted in a loop while on screen, unless the viewer asked for reduced motion.
   (function () {
     var still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    ["hero-video", "hand-video"].forEach(function (id) {
-      var v = document.getElementById(id);
-      if (!v) return;
+    document.querySelectorAll("video").forEach(function (v) {
       if (still) { v.controls = true; v.removeAttribute("loop"); return; }
       function play() { var p = v.play(); if (p && p.catch) p.catch(function () { v.controls = true; }); }
-      if (id === "hand-video" && "IntersectionObserver" in window) {
+      if ("IntersectionObserver" in window) {
         new IntersectionObserver(function (es) {
           es.forEach(function (e) { if (e.isIntersecting) play(); else v.pause(); });
         }, { threshold: 0.25 }).observe(v);
@@ -540,8 +967,8 @@ uv run python -m supermimic_mlx.dex.train \
   })();
 
   // Chart tooltips on hover and keyboard focus.
-  (function () {
-    var box = document.getElementById("chart"), tip = document.getElementById("tip");
+  document.querySelectorAll(".chart").forEach(function (box) {
+    var tip = box.querySelector(".tip");
     function show(row, x, y) {
       tip.innerHTML = row.getAttribute("data-tip");
       tip.classList.add("on");
@@ -562,7 +989,7 @@ uv run python -m supermimic_mlx.dex.train \
       row.addEventListener("blur", hide);
       row.addEventListener("click", function (e) { show(row, e.clientX, e.clientY); });
     });
-  })();
+  });
 </script>
 </body>
 </html>

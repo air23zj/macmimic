@@ -9,8 +9,10 @@ robots on the CPU while MLX trains a differentiable world model and the policy o
 MacMimic is BlinkMimic's algorithm (SuperMimic's method, refined), run with XMimic's overlap of simulator and learner,
 and tuned for a Mac.
 
-New: a dexterous hand. A simulated Wuji robot hand learns in-hand cube reorientation in
-25 minutes on the same Mac, matching the goal rate of Dex-Supermimic's released policy ([below](#a-dexterous-hand-cube-reorientation-in-25-minutes)).
+New: dexterous manipulation. On the same Mac, simulated Wuji robot hands learn Dex-Supermimic's three in-hand tasks:
+Hand 2 turns a cube to any orientation in 25 minutes and Hand 1 in 45, both with more goals per minute than
+Dex-Supermimic's released policies and fewer drops on average, and Hand 2 learns to spin a pen in PEN_SOLO_WALL,
+dropping it about a third less often than the release ([below](#dexterous-manipulation-three-wuji-hand-tasks)).
 
 [Project page](https://air23zj.github.io/macmimic/) · [Results](RESULTS.md) ·
 [What worked and what didn't](docs/macmimic_hillclimb.md) · [the hand's](docs/dex_hillclimb.md)
@@ -36,36 +38,66 @@ held for three checkpoints in a row.
   than `macmimic` (0.822, 4.4 cm). Tracking metrics for every checkpoint shown are in [RESULTS.md](RESULTS.md).
 - Everything is simulation; the policy has not been run on a physical robot.
 
-## A dexterous hand: cube reorientation in 25 minutes
+## Dexterous manipulation: three Wuji hand tasks
 
-<p align="center"><img src="docs/assets/hand.gif" width="480" alt="The simulated Wuji robot hand turning a coloured cube in its palm to match a translucent goal cube beside it"></p>
+<p align="center"><img src="docs/assets/hand.gif" width="270" alt="The simulated Wuji Hand 2 turning a coloured cube in its palm to match a translucent goal cube beside it"> <img src="docs/assets/hand1_poster.jpg" width="270" alt="The simulated Wuji Hand 1 holding a coloured cube in its palm, a translucent goal cube beside it"> <img src="docs/assets/pen_poster.jpg" width="270" alt="The simulated Wuji Hand 2 balancing a white pen across its fingers, a translucent green reference pen just below it"></p>
 
-**The same Mac trains the simulated Wuji Hand 2 to turn a cube to any target orientation: in 25 minutes, a run reaches
-more goals per minute than Dex-Supermimic's released policy, with fewer drops.** The task and method are
-[Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic)'s (SuperMimic's world-model learning applied to
-in-hand manipulation); `supermimic_mlx/dex/` is this repository's own MLX implementation of it on CPU MuJoCo, with the
-task definitions of Wuji's [wuji-mjlab](https://github.com/wuji-technology/wuji-mjlab).
+**The same Mac trains simulated Wuji robot hands on Dex-Supermimic's three in-hand tasks, and each policy drops its
+cube or pen less often, on average, than Dex-Supermimic's released policy for that task: Hand 2 turns a cube to any
+target orientation in 25 minutes, Hand 1 in 45, and Hand 2 learns to spin a pen in PEN_SOLO_WALL.** The tasks and
+method are [Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic)'s (SuperMimic's world-model learning
+applied to in-hand manipulation); `supermimic_mlx/dex/` is this repository's own MLX implementation of them on CPU
+MuJoCo, with the task definitions of Wuji's [wuji-mjlab](https://github.com/wuji-technology/wuji-mjlab). Videos of all
+three: [project page](https://air23zj.github.io/macmimic/#hand).
 
-| Policy | Training | Goals / world-min | Drops / world-min |
+| Cube reorientation | Training | Goals / world-min | Drops / world-min |
 |---|---|---|---|
-| Dex-Supermimic's released Hand 2 policy | 8,000 iterations, NVIDIA GPU | 13.59 / 13.97 | 1.66 / 2.46 |
-| `macmimic25` (this repository), one run | **25 min**, M4 Pro | **14.98 / 15.02** | **1.24 / 1.41** |
-| `macmimic30`, mean of 4 seeds | 30 min, M4 Pro | 13.93 / 14.02 | 1.30 / 1.51 |
+| Hand 2: Dex-Supermimic's released policy | 8,000 iterations, NVIDIA GPU | 13.59 / 13.97 | 1.66 / 2.46 |
+| Hand 2: `macmimic25` (this repository), one run | **25 min**, M4 Pro | **14.98 / 15.02** | **1.24 / 1.41** |
+| Hand 2: `macmimic30`, mean of 4 seeds | 30 min, M4 Pro | 13.93 / 14.02 | 1.30 / 1.51 |
+| Hand 1: Dex-Supermimic's released policy | 8,000 iterations, NVIDIA GPU | 13.9 / 13.9 | 0.82 / 0.59 |
+| Hand 1: `macmimic25` for 45 min, one run | **45 min**, M4 Pro | **18.42 / 18.84** | **0.52 / 0.59** |
+| Hand 1: `macmimic25` for 25 min, one run | 25 min, M4 Pro | 14.74 / 14.93 | 1.38 / 1.10 |
 
-- Both policies are scored by the same evaluator in this simulator (Dex-Supermimic's protocol: 64 worlds x 40 s at the
-  final curriculum level, two evaluation seeds shown as seed 0 / seed 1); the released policy scores the same in
-  Dex-Supermimic's own evaluator. Per-seed results and the protocol: [RESULTS.md](RESULTS.md#wuji-hand-in-hand-cube-reorientation).
-- Each run trained alone on the Mac for exactly 25 (30) minutes of wall-clock time. `macmimic25` was run on one seed;
-  runs differ mostly in when the policy starts reaching goals, and at 30 minutes one of four seeds reached only ~80 %
-  of the release's goal rate, so another seed may fall short at 25 minutes.
-- How it got from 2.9 hours to 25 minutes, with every variant that did not help:
-  [docs/dex_hillclimb.md](docs/dex_hillclimb.md).
+| Pen spin (Hand 2) | Training | Clips / world-min | Drops / world-min | Position / shaft error | Play completed |
+|---|---|---|---|---|---|
+| Dex-Supermimic's released policy | 8,000 iterations, NVIDIA GPU | 4.26 | 1.44 | 1.16 cm / 8.2 deg | 85 % |
+| `pen_macmimic12k` (this repository), mean of 3 runs | **PEN_SOLO_WALL**, M4 Pro | 4.04 | **0.92** | **0.87 cm / 6.1 deg** | **95 %** |
+
+- In each task both policies are scored by the same evaluator in this simulator, and the released policies score
+  about the same in Dex-Supermimic's own evaluator. The cube: Dex-Supermimic's protocol, 64 worlds x 40 s at the final
+  curriculum level, two evaluation seeds shown as seed 0 / seed 1. The pen: 64 worlds x 40 s of the training task,
+  means of four evaluation seeds; "play" spins every clip from its start without randomization or sensor noise, and
+  counts the share completed. Per-seed results and the protocols in RESULTS.md:
+  [Hand 2](RESULTS.md#wuji-hand-2-in-hand-cube-reorientation), [Hand 1](RESULTS.md#wuji-hand-1-in-hand-cube-reorientation),
+  [the pen](RESULTS.md#wuji-hand-2-pen-spin).
+- Hand 2's runs trained alone on the Mac for exactly 25 (30) minutes of wall-clock time. `macmimic25` was run on one
+  seed; runs differ mostly in when the policy starts reaching goals, and at 30 minutes one of four seeds reached only
+  ~80 % of the release's goal rate, so another seed may fall short at 25 minutes.
+- Hand 1 runs Hand 2's `macmimic25` unchanged (one run per duration, seed 0). At 25 minutes it reaches more goals than
+  the release but about twice its drops; its drops pass below the release's only after ~3,500 iterations. The
+  45-minute run (4,069 iterations; trained beside a CPU job, at 1.51 it/s where the solo 25-minute run ran at 1.52)
+  drops less often on average (as often on one of the two evaluation seeds).
+- The pen: `pen_macmimic12k` anneals the policy's step and the collection noise over the last 4,000 of its 12,000
+  iterations; without the anneal the drops stayed at 2-3x the release's. Each of three runs is scored at its last
+  checkpoint, fixed in advance; all three drop less often and track the pen more closely than the release, with ~5 %
+  fewer clips per minute (the release spins slightly faster). The time shown, PEN_SOLO_WALL, is the 12,000 iterations
+  alone on the Mac.
+- How Hand 2 got from 2.9 hours to 25 minutes and the pen from 2-3x the release's drops to 0.64x, with every variant
+  that did not help: [docs/dex_hillclimb.md](docs/dex_hillclimb.md).
+- Everything is simulation; no policy here has run on a physical hand.
 
 ```bash
-bash tools/download_dex_assets.sh                     # Wuji Hand 2 model + cube -> data/dex/ (not redistributed)
+bash tools/download_dex_assets.sh   # Wuji Hand 1 / Hand 2 models, cube, pen, Wuji's pen-spin clips -> data/dex/ (not redistributed)
 uv run python -m supermimic_mlx.dex.train --preset macmimic25 --max_hours 0.4167 --seed 0 --log_dir logs/dex/macmimic25_s0
 uv run python -m supermimic_mlx.dex.evaluate --ckpt logs/dex/macmimic25_s0/ckpt_<last iteration> --envs 64 --steps 2000
 uv run python tools/render_dex.py --ckpt logs/dex/macmimic25_s0/ckpt_<last iteration> --world 2 --distance 0.33 --out hand.mp4
+# Hand 1: the same recipe for 45 minutes
+uv run python -m supermimic_mlx.dex.train --task hand1-reorient --preset macmimic25 --max_hours 0.75 --seed 0 --log_dir logs/dex/h1_m45_s0
+# the pen spin: 12,000 iterations
+uv run python -m supermimic_mlx.dex.train --task hand2-pen-spin --preset pen_macmimic12k --seed 0 --log_dir logs/dex/pen_m12k_s0
+uv run python -m supermimic_mlx.dex.pen.evaluate --ckpt logs/dex/pen_m12k_s0/ckpt_012000 --mode trained play --seeds 0 1 2 3
+uv run python tools/render_pen.py --ckpt logs/dex/pen_m12k_s0/ckpt_012000 --mode play --seconds 20 --crf 26 --out pen.mp4
 ```
 
 ## Quickstart
@@ -208,10 +240,11 @@ src/supermimic_mlx/
   buffer.py         replay buffer                    mirror.py   left-right mirror augmentation
   train.py          training (all presets)           evaluate.py checkpoint evaluation
   dex/              the Wuji hand: scene, task model (mdp.py), events, batched simulator, MLX kinematics with a
-                    Metal kernel, world model / policy / critic learner, training (macmimic25, ...) and evaluation
+                    Metal kernel, world model / policy / critic learner, training (macmimic25, ...) and evaluation;
+                    dex/pen/ the pen spin: environment, events, camera, clips, task model, learner, evaluation
 tools/              data download, MJCF, mjlab reference scene, env check, render, time to target,
                     tracking metrics, failure diagnostics (probe_failmap.py, move_diag.py);
-                    the hand's asset download, reference scenes, checkpoint conversion and render_dex.py
+                    the hand's asset download, reference scenes, checkpoint conversion, render_dex.py, render_pen.py
 docs/               project page (index.html, GitHub Pages) and the hill-climb records (humanoid, hand)
 ```
 
@@ -226,9 +259,9 @@ Code: MIT. Ported from [BlinkMimic](https://github.com/fuyichen0725/blinkmimic) 
 reference scene. **Hand:** task and method of [Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic) (reimplemented here; no
 code of it is included, its repository has no license); task definitions from Wuji's
 [wuji-mjlab](https://github.com/wuji-technology/wuji-mjlab) (Apache-2.0) and scene assembly as
-[mjlab](https://github.com/mujocolab/mjlab) (Apache-2.0); the Wuji Hand model
-([wuji-description](https://github.com/wuji-technology/wuji-description), MIT) and the cube are downloaded at setup, not
-redistributed. Details in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). **Data:** LAFAN1 motions by Ubisoft La Forge, CC BY-NC-ND 4.0; G1 retargets and description by Unitree
+[mjlab](https://github.com/mujocolab/mjlab) (Apache-2.0); the Wuji Hand models
+([wuji-description](https://github.com/wuji-technology/wuji-description), MIT), the cube, the pen and Wuji's pen-spin
+clips are downloaded at setup, not redistributed. Details in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). **Data:** LAFAN1 motions by Ubisoft La Forge, CC BY-NC-ND 4.0; G1 retargets and description by Unitree
 (BSD-3-Clause), via the Hugging Face dataset `lvhaidong/LAFAN1_Retargeting_Dataset`. The data are not included;
 trained checkpoints and videos derived from LAFAN1 (including the media in `docs/assets/`) are for
 non-commercial research use only.

@@ -1098,3 +1098,298 @@ Port checks (the same three as Hand 2's):
 
 First run: `--preset macmimic25 --task hand1-reorient --max_hours 0.41667`, seed 0, alone on the M4 Pro (h1_m25_s0):
 the Hand 2 recipe unchanged.
+- RESULT h1_m25_s0 (Hand 2's macmimic25 unchanged, seed 0, alone on the M4 Pro): stopped at it 2,276 after 25.0 min
+  (1.52 it/s, faster than Hand 2's 1.46: 21 bodies instead of 28). Reference eval (64 x 2,000, seeds 0 / 1): 14.74 /
+  14.93 goals, 1.38 / 1.10 drops per world-minute vs the release in this simulator 13.9 / 13.9 goals, 0.82 / 0.59
+  drops: more goals (+6-7 %), about twice the drops. Quick evals: drops ~1.2-1.5 from it 1,500 on while goals rise
+  (9.2 -> 12.7 -> 13.7 at 1,500 / 2,000 / 2,276).
+- Hypothesis: Hand 1 (actuators ~3x weaker than Hand 2's) needs more iterations to learn a secure grip; the release
+  trained 8,000 iterations with 2,048 worlds. Test: the same recipe for 45 min (h1_m25_long_s0; timings skewed by a
+  concurrent CPU job, read by iteration), checkpoint evals every 500: do drops fall toward the release's 0.6-0.8?
+- RESULT h1_m25_long_s0 (the same recipe, 45 min, 4,069 iterations at 1.51 it/s): quick evals (policy average) goals /
+  drops 15.7 / 0.97 at 2,500, 17.7 / 0.78 at 3,000, 18.0 / 0.78 at 3,500, 18.3 / 0.72 at 4,000; reference eval of
+  it 4,069: 18.42 / 18.84 goals, 0.52 / 0.59 drops: beats the release on both (+34 % goals; drops 0.55 vs 0.71). The
+  hypothesis holds: Hand 1's drops fall with iterations; they reach the release's level between 2,500 and 3,000.
+- Next: a timed 35-min run (h1_m35_s0, ~3,170 iterations) for the headline: does it beat the release on both?
+- RESULT h1_m35_s0 (35.0 min, 3,194 iterations, alone except for light CPU work): reference eval 17.20 / 18.02 goals,
+  1.20 / 0.75 drops (it 3,000: 17.48 / 16.88, 0.94 / 0.96): more goals than the release but still more drops. Drops
+  pass below the release's (0.82 / 0.59) only after ~3,500 iterations; the 45-min run's 4,069 is the first
+  checkpoint that beats it on both. Hand 1 headline (one run, as Hand 2's): 45 min, 18.42 / 18.84 goals, 0.52 / 0.59
+  drops vs the release's 13.9 / 13.9 and 0.82 / 0.59 in this simulator. Open: a Hand 1 lever for the grip (drops
+  fall slowly from ~1.3 at 2,000 to ~0.55 at 4,000 iterations).
+- Hypothesis: 2,048 worlds (the Hand 1 release's count; ours 1,024) give the world model and the termination head twice
+  the drop events per iteration, so drops fall earlier; collection (~110 ms) stays hidden under the learner (~550 ms).
+  Test: h1_m25_n2048_s0, macmimic25 --num_envs 2048, 45 min, compared by iteration with h1_m25_long_s0 (a concurrent
+  CPU job (pen evaluations) skews its wall time).
+- RESULT h1_m25_n2048_s0 (3,988 iterations in 45 min, ~2 % slower per iteration): quick evals 12.9 / 0.75 at 2,000,
+  16.5 / 0.94 at 3,000, 17.4 / 0.88 at 3,500; reference eval of 3,988: 18.49 / 18.42 goals, 0.84 / 0.68 drops vs the
+  1,024-world run's 18.42 / 18.84 and 0.52 / 0.59. DIDN'T HELP (one seed each): the drops are not limited by drop
+  events in the data. Hand 1 stays at 1,024 worlds.
+
+## Pen spin (Hand 2, `hand2-pen-spin`, 2026-11-26)
+
+Ported in `supermimic_mlx.dex.pen` (plan: docs/superpowers/plans/2026-11-26-pen-spin.md). Port checks so far: the scene
+equals mjlab's compile field by field; all 8 reward terms, the terminations, the controller (with freezes), the
+reference and the critic observation equal upstream's on a 16-world x 400-step dump (<= 1.5e-5); the released pen
+actor in this simulator (64 worlds x 2,000 steps, seeds 0 / 1, means; upstream's evaluator in brackets):
+
+| Mode | Clips completed / world-min | Drops / world-min | Completed | Position | Shaft | Reward / step |
+|---|---|---|---|---|---|---|
+| trained (curriculum 0) | 4.11 (3.86) | 1.50 (1.73) | | 1.15 (1.12) cm | 8.0 (8.2) deg | 0.190 (0.191) |
+| final (curriculum 1) | 3.41 (3.44) | 6.99 (7.45) | | | | |
+| play | 1.70 (1.68) | | 85 % (83 %) | | | |
+
+Over 10 evaluation seeds the trained-mode drops average 1.66 (sd 0.43), -4 % from upstream's two seeds (2.09 / 1.36).
+Upstream's pen_eval `reward_mean` was the last step's value (CPU buffer aliasing); the true means are in brackets.
+- Hypotheses (Hand 1 drops after the takeoff), both compared at it 3,194 with h1_m35_s0 (17.20 / 18.02 goals, 1.20 /
+  0.75 drops), run side by side (`--stop_after 3194`, wall time not comparable):
+  (a) h1_fc3_s0 `--failure_clip 0.3` (upstream 0.1): imagined failures cost more, so the policy avoids risky grips;
+  (b) h1_dec_s0 `--pi_lr_end_mult 1.0 --pi_lr_decay_from 2000 --pi_lr_decay_to 3200` (the 4x actor step falls to 1x
+      after the takeoff; Hand 2's decays hurt because they came before it): the policy refines its grip.
+
+Training on the pen (2026-11-27): `--task hand2-pen-spin`, presets `pen_dexsupermimic` (upstream's recipe: 2,048 worlds,
+WM 3 x 2048, utd 0.4, 4x imagined velocity noise, head at it 800, 8,000 iterations) and `pen_macmimic` (the cube's
+macmimic30 levers that carry over, 1,024 worlds). The bar in this simulator: the release's trained mode 4.11 clips
+and 1.50 drops per world-minute (upstream's evaluator 3.86 / 1.73), play 85 % completed.
+- pen_dsm_s0 (the faithful-port check: within ~20 % of the release) and pen_m_s0 (first MacMimic run, up to 4 h)
+  run side by side (wall times not comparable; read by iteration).
+- RESULTS at it 3,194 (reference eval, seeds 0 / 1; h1_m35_s0: 17.20 / 18.02 goals, 1.20 / 0.75 drops):
+  (a) h1_fc3_s0 `--failure_clip 0.3`: 18.38 / 18.54 goals, 0.87 / 0.91 drops: more goals, fewer drops (mean 0.89 vs
+      0.98): mild help;
+  (b) h1_dec_s0 actor step 4x -> 1x over it 2,000-3,200: 17.74 / 17.74 goals, 0.80 / 0.68 drops (mean 0.74): the
+      better drop rate, close to the release's 0.82 / 0.59 but not under it on seed 1.
+  One seed each, run beside two pen trainings. Next (when the GPU is free for a timed run): (a) + (b) together, solo,
+  35 min. Until then Hand 1's headline stays the 45-min run.
+- RESULTS at it 8,000 (reference eval, fp32, 64 worlds x 2,000 steps, seeds 0 / 1; the release in brackets):
+
+  | Run | trained clips / drops | pos / shaft | final clips / drops | play: clips, completed |
+  |---|---|---|---|---|
+  | pen_dsm_s0 (upstream's recipe, 404 min shared) | 3.77 / 3.23, 4.10 / 3.40 | 1.11 cm / 8.5 deg | 3.19 / 7.13, 3.91 / 6.91 | 1.64, 57 % |
+  | pen_m_s0 (macmimic levers, 217 min shared) | 3.84 / 3.61, 3.87 / 3.23 | 1.15 cm / 10.0 deg | 3.66 / 4.59, 3.66 / 4.62 | 1.17, 35 % |
+  | (release) | (4.11 / 1.50) | (1.15 / 8.0) | (3.41 / 6.99) | (1.70, 85 %) |
+
+  The faithful-port check FAILS: upstream's recipe in this port gives 2.2x the release's drops in trained mode and
+  57 % vs 85 % in play (final mode matches). Both recipes land on the same drop rate by iteration (curves within
+  noise from it 500 to 8,000), so the gap sits on a path they share. The trainer's in-run evals read better (2.70 /
+  2.62 drops): the trainer runs the actor's matmuls in bf16, the reference evaluator in fp32, and the rollouts diverge
+  chaotically; only the fp32 two-seed evaluation is compared with the release.
+  - Hypotheses: (a) a learner-side defect on the pen path (replay alignment, failure / clip-end labels, imagination's
+    reference or noise, critic targets): the environment checks cover evaluation only; (b) training-seed variance
+    (one seed each; the release is one sample). Test (a) first: an independent audit of the pen training path against
+    upstream's (read-only), then cheap diagnostics on what it flags; (b) by a second seed only once (a) is clean.
+- Meanwhile (GPU free): h1_fcdec_s0, Hand 1 macmimic25 + `--failure_clip 0.3` + actor step 4x -> 1x over 2,000-3,200,
+  solo, 35 min, the timed test of (a) + (b) above.
+- RESULT h1_fcdec_s0 (solo, 35.0 min, 3,192 iterations, Hand 1 macmimic25 + `--failure_clip 0.3` + actor step 4x -> 1x
+  over 2,000-3,200): reference eval 17.84 / 18.31 goals, 0.91 / 0.52 drops (h1_m35_s0: 17.20 / 18.02, 1.20 / 0.75; the
+  release 13.9 / 13.9, 0.82 / 0.59). Mean drops 0.71 = the release's 0.71, goals +30 %; seed 0 still above the
+  release's drops. WORKED (drops -28 % at the same 35 min) but does not beat the release on both seeds: the Hand 1
+  headline stays the 45-min run (18.42 / 18.84 goals, 0.52 / 0.59 drops).
+- Pen gap, the audit (read-only, against upstream's runner.py / pen.py / buffer.py and the task code): no logic
+  difference in the training path; a 4-world runtime check confirms the replay's time alignment. Differences found:
+  (1) contacts: upstream trains in MuJoCo Warp, which gives cylinder-mesh pairs one contact; our CPU MuJoCo (MULTICCD
+  on, as the scene's flags) gives the pen shaft against the fingertip meshes several (46 % of pairs, 1.46 points per
+  pair); (2) precision: our trainer runs the actor and the termination head in bf16, upstream in fp32 / TF32;
+  (3) imagination starts leave out the held-out worlds (upstream includes them); (4) small reset-ordering effects in
+  the start sampler and the camera.
+- Sensitivity checks (fp32 unless noted, seeds 0 / 1, trained-mode drops; play completed):
+  | Actor | standard | bf16 actor | MULTICCD off |
+  |---|---|---|---|
+  | release | 1.50 (10 seeds 1.66); play 85 % | 1.24 / 2.13 | 1.71 / 3.96; play 81 / 88 % |
+  | pen_dsm_s0 | 3.23 / 3.40; play 57 % | 2.70 / 4.20 | 2.67 / 2.98; play 44 / 54 % |
+  Inference precision: noise. Contacts: single-point physics hurts the release and slightly helps ours; the trained
+  mode drop rate is physics-sensitive and noisy, the play gap holds in both.
+- Play mode is a pass/fail test of 9 clips (deterministic: no noise, randomization or camera): the release fails
+  1 clip (clip 6 at 10 s, all 27 of its drops), pen_dsm_s0 fails 3 (8 at 4 s, 7 at 7 s, 0 at 12 s), pen_m_s0 5. So
+  "completed" = clips passed, in ninths, and the trained-mode drops add the adaptive start sampler, which puts starts
+  on a policy's failure spots. The gap: our policies have more clip segments they cannot pass.
+- Hypotheses: (a) training-seed variance (which segments a run masters); (b) the multi-contact physics are harder
+  to model, so the policy is optimized against a worse world model (ours does worse in its own training physics than
+  in single-contact physics). Tests, side by side (not timed), compared with pen_m_s0 by iteration and by the
+  final reference eval: pen_m_s1 (seed 1) and pen_m_nomccd_s0 (MULTICCD off in training, a scratch wrapper).
+- Normalizer check (the release's stored running statistics vs pen_dsm_s0's, same sample counts to 3 digits): world
+  model inputs (298), deltas (52), termination head (426), critic (301), actor (155) all agree per dimension within
+  2x in std and 1 std in mean, except the context's friction ratio (release 1.031 +- 0.031, ours 1.081 +- 0.082).
+  Ours is the mean over the 26 randomized contact geoms (log-uniform 0.35-1.4 around 0.7: theory 1.082 +- 0.084);
+  upstream's matches the same mean taken over ~70 geoms of which 26 are randomized: an affine rescaling the
+  normalizer removes. So the data the learner trains on matches upstream's in distribution.
+- Next diagnostic: the release's world model and termination head (stored in its .pt) scored against ours on the same
+  fresh windows of this simulator, and our actor trained from scratch on the release's world model + head
+  (`--init_from`): which side (model or actor) carries the gap.
+- RESULT (release parts scored against ours, release-wm-score-report.md in the SDD workspace): the converted release
+  (actor, world model, head, critic) equals upstream's torch modules to <= 7e-5 and its 8-step loss through our learner
+  equals upstream's code path (0.4137653 vs 0.4137654). On the same fresh windows (512 worlds x 400 steps per
+  collecting policy, noise 0.1): (1) WORLD MODEL NOT WORSE: on a neutral policy's data (pen_m_s0's actor) ours /
+  release's loss = 0.968 (95 % CI 0.943-0.996), all six state groups alike; each model wins on its own policy's
+  data. (2) Termination head: as good on its own data, 1.6x the log-loss on neutral data (CI 1.22-2.11), all of it
+  confident false alarms on states that do not terminate (it misses fewer real drops). (3) pen_m_s0's 768-wide
+  Muon world model is 2.3-5x worse in common units than the 3 x 2048 models (its 0.5 collection noise inflates its own
+  hold-out numbers 2-7x, so the logs' hold-out columns are not comparable across noise levels). Also: train.py's
+  logged wm_loss is divided by the window twice (1/8 of the per-step value; hold-out column right).
+- So the gap sits on the actor / head side, not in the world model. Test: pen_ftrel_s0 = upstream's recipe started
+  from ALL the release's parts (`--init_from` the converted release, pi,wm,fail,critic, no warm-up phases), 1,500
+  iterations, checkpoints kept: if our training keeps the release's quality, the pipeline can hold it (the gap is in
+  how training gets there: head false alarms, actor learning); if it decays toward ~3.3 drops, our objective
+  prefers worse policies (a remaining imagination / reward / critic difference).
+- RESULT pen_ftrel_s0 at it 500 (reference eval, fp32, seeds 0 / 1): trained 3.91 / 4.01 clips, 1.36 / 2.74 drops
+  (mean 2.05; release 1.50, 10-seed sd 0.43), play 81 / 88 % (the release's: it still fails only clip 6). Our
+  training HOLDS the release's quality: the objective does not push a good policy toward worse ones. The gap is in
+  how training from scratch gets there. Candidates: the head's off-distribution false alarms (trained in bf16 here,
+  fp32 upstream), the actor in bf16, imagination starts without the held-out worlds. Next: lever 1 = upstream's
+  precision layout (`--precision mixed`: world model + critic bf16, actor + head fp32) and `--imag_starts_holdout`,
+  both in pen_dexsupermimic (the faithful recipe), then tested on the pen.
+- Lever 1 committed (f460afb): `--precision mixed` (world model + critic bf16, actor + termination head fp32, as
+  upstream's autocast layout), `--imag_starts_holdout` (imagination starts from all worlds, held-out ones included),
+  both in pen_dexsupermimic. The logged world-model loss was divided by the window twice: train_log.csv / .out
+  "wm" values before f460afb are 1/8 of the per-step loss (the hold-out column was right); from f460afb on both
+  columns are per step.
+- pen_m_nomccd_s0 stopped at it ~3,700: in-run evals (its own single-contact physics) track pen_m_s0's (drops 9.84 vs
+  9.54 at 2,000, 6.09 vs 7.95 at 3,000, 7.41 vs 6.70 at 3,500): no sign the contact model drives the gap; with the
+  world model's fidelity equal to the release's, (b) is dropped. Its slot: pen_mL1_s0 (pen_macmimic + lever 1).
+- RESULT pen_ftrel_s0 to it 1,500 (reference eval, fp32, seeds 0 / 1): it 1,000 trained 3.63 / 3.96 clips,
+  1.88 / 2.53 drops (mean 2.21), play 81 / 88 %; it 1,500 3.63 / 4.15 clips, 2.06 / 2.48 drops (mean 2.27), play
+  81 / 88 %, position 0.97 / 1.00 cm, shaft 7.6 / 7.8 deg. A slight drift from 2.05 at it 500, within the release's
+  seed spread (10-seed sd 0.43); play unchanged (it still fails only clip 6). Confirms: our pipeline holds a good
+  policy; the gap is in reaching it from scratch. Its slot: pen_mL1_s1 (lever 1, seed 1).
+- pen_mL1_s0 early in-run evals (its actor fp32 under `mixed`, so comparable to the reference eval; pen_m runs'
+  in-run evals are bf16): drops 24.16 / 18.77 / 11.18 at it 500 / 1,000 / 1,500 vs pen_m_s0 26.11 / 18.47 / 14.32,
+  pen_m_s1 22.66 / 20.39 / 16.01. Too early to call.
+- Lever 1 so far (in-run evals, fp32 actor under `mixed`): pen_mL1_s0 drops 9.05 / 7.01 / 6.75 at it 2,500 / 3,000 /
+  3,500 vs pen_m_s0 7.95 at 3,000 and 6.70 at 3,500; pen_mL1_s1 15.35 at 1,500 vs pen_m_s1 16.01. No visible effect
+  yet: precision layout and imagination starts look like noise, as the inference-precision check suggested.
+- Next hypothesis (h): the termination head. The release-parts score found one model deficiency: our head's confident
+  false alarms on states that do not terminate (1.6x the release's log-loss on neutral data), which would truncate
+  imagined rollouts and teach the actor to avoid good states. Cheap test in pen_m_s1's slot when it ends:
+  pen_macmimic from scratch except the termination head initialized from the release (`--init_parts fail`); it
+  trains on our data from it 0 and enters imagination at it 800, as in every run. If it tracks pen_m by iteration,
+  the head's start does not matter (a freeze test would be next); if it pulls ahead, the head is the lead.
+- RESULT pen_m_s1 (pen_macmimic, seed 1, 8,000 it, 215 min with 2-3 runs sharing the Mac; reference eval, fp32,
+  seeds 0 / 1): trained 3.73 / 4.01 clips, 4.10 / 4.69 drops (mean 4.40), play 39 / 52 %, position 1.22 / 1.25 cm,
+  shaft 9.7 / 9.8 deg. pen_m_s0: 3.84 / 3.87 clips, 3.61 / 3.23 drops (3.42), play 35 / 34 %. Two seeds both 2-3x
+  the release's drops: (a) training-seed variance is DROPPED as the explanation.
+- Launched pen_mrf_s0 (hypothesis h: pen_macmimic, seed 0, termination head initialized from the release).
+- pen_mrf_s0 (release head init) in-run evals: 26.11 / 20.60 / 16.69 / 10.08 drops at it 500 / 1,000 / 1,500 / 2,000
+  vs pen_m_s0 26.11 / 18.47 / 14.32 / 9.54 (identical to it 800, when the head enters imagination). The head's
+  starting point does not matter: it retrains on our data. The direct test needs it fixed: `--freeze_head` (being
+  added: no gradient steps, no normalizer updates), then pen_macmimic with the release's head frozen.
+- `--freeze_head` committed (de3ee4f). pen_mrf_s0 stopped at ~it 2,200. Launched pen_mfz_s0: pen_macmimic, seed 0,
+  the release's termination head frozen (weights and normalizer) from it 0, in imagination from it 800. Read: by
+  iteration against pen_m_s0 (same seed, identical to it 800). If it pulls clearly ahead, our head's false alarms
+  hold the policy back (fix: the head's training); if it tracks, the head is DROPPED as the explanation.
+- RESULT pen_mL1_s0 (pen_macmimic + lever 1, seed 0, 8,000 it, 219 min shared; reference eval): trained 3.94 / 3.77
+  clips, 3.28 / 4.05 drops (mean 3.67), play 42 / 51 %, position 1.14 cm, shaft 9.4 / 10.1 deg. vs pen_m_s0 3.42
+  drops, play 35 / 34 %; pen_m_s1 4.40, 39 / 52 %. Lever 1 (upstream's precision layout + imagination starts from
+  all worlds) is within seed noise on drops; play perhaps a little better. DROPPED as the explanation of the gap (kept
+  in pen_dexsupermimic as the faithful recipe; not adopted in pen_macmimic for now). pen_mL1_s1 runs to 8,000.
+- The release's own training config (stored in its .pt, read without torch): every hyperparameter matches
+  pen_dexsupermimic (2,048 worlds, buffer 1,000, warm-up 64, utd 0.4, wm-only 500, window 8, failure frac 0.25 /
+  horizon 16, 10 x 2,048 WM batches, 3 x 2,048, pi batch 1,024, horizon 32, critic 5 x 4, lr 2e-4 no decay over
+  8,000, action noise 0.1, head warm-up 300, failure clip 0.1, amp, hold-out 0.1; actor AdamW betas (0.9, 0.95)),
+  seed 42, 6,504 s on CUDA, common step 20,064. The pen curriculum, level = clamp((step - 40,000) / 200,000), is 0
+  for the whole 8,000-iteration run (20,064 steps): training and trained mode are both perturbation-free.
+- Next (performance, not root cause): is our run under-trained? pen_mcont_s0 continues pen_m_s0 (all parts, from its
+  last checkpoint, no warm-up phases) for 4,000 more iterations, checkpoints kept. If the drops keep falling toward
+  ~2, a longer run is the lever; if they stay at ~3.4, the plateau is the recipe's.
+- RESULT pen_mfz_s0 (release head FROZEN): in-run drops 17.34 / 15.54 / 12.30 / 8.79 / 7.90 at it 1,000 - 3,000 vs
+  pen_m_s0 18.47 / 14.32 / 9.54 / 9.35 / 7.95. A fixed release head changes nothing: (h) the termination head is
+  DROPPED as the explanation. Stopped at it ~3,100.
+- RESULT pen_mcont_s0 (pen_m_s0 continued, reference eval): +500 it trained 2.70 / 3.59 drops, play 71 / 71 %;
+  +1,000 it 3.33 / 3.26 drops, play 84 / 86 % (play drops 0.33 / 0.28). And pen_m_s0's own ckpt_007000: 3.00 / 4.20
+  drops, play 68 / 70 % (its it 8,000: 35 / 34 %). So the play test swings from 35 % to 86 % between checkpoints of
+  one run (a 9-clip pass/fail test), while trained-mode drops stay at ~3.3 (+-0.5) in every checkpoint: more training
+  does not lower them. The robust gap is trained mode's: ours ~3.3 vs the release's 1.50. On clean inputs (play) our
+  checkpoints can match the release (84 / 86 % vs 85 %); under trained mode's randomization, camera, observation noise
+  and failure-seeking starts they drop 2x more. Next: an eval-only ablation of trained mode's components (perfect
+  camera, no dropout, nominal physics, no observation noise, uniform starts) on the release and our actors, to find
+  which one the release tolerates and ours does not.
+- RESULT pen_mL1_s1 (lever 1, seed 1, 8,000 it; reference eval): trained 3.56 / 3.98 clips, 3.61 / 4.20 drops (3.91),
+  play 31 / 40 %. With pen_mL1_s0 (3.67): lever 1 within seed noise, confirmed.
+- RESULT pen_mcont_s0 +2,000 it (10,000 in all; reference eval, seeds 0-3): trained 3.80 / 4.01 / 4.24 / 3.96 clips,
+  1.90 / 2.11 / 1.45 / 1.41 drops (mean 1.72; the release's seeds 0 / 1 1.50, 10 seeds 1.66), 67-75 % completed,
+  position 1.14-1.19 cm, shaft 8.8-9.1 deg: AT the trained-mode bar. Play 42-52 % at this checkpoint (position
+  1.8 cm, shaft 21-24 deg). So trained-mode drops DO fall with more training (3.42 at 8,000, 3.3 at +1,000, 1.72 at
+  +2,000): the 8,000-iteration runs are under-trained for trained mode, and the earlier "plateau" was read too early.
+  Play still swings by checkpoint. Open: is it the extra iterations or the restart (fresh replay, optimizer
+  moments, EMA)? Tests launched: pen_mcont_s1 (the same continuation of pen_m_s1, does it replicate) and pen_m16k_s2
+  (pen_macmimic from scratch, --iterations 16,000, seed 2: no restart; the curriculum level stays ~0 to the end).
+- RESULT robustness ablation (eval only, robustness-ablation-report.md in the SDD workspace; trained mode, seeds 0-3,
+  each variant verified): the release 1.44 drops standard; ours (pen_m_s0, pen_mcont_s0 +1,000, pen_dsm_s0) 2.84-3.09.
+  The ours / release drop ratio per variant: standard 2.06, perfect camera 1.74, camera without dropout 1.91, nominal
+  physics 1.90, no observation noise 1.93, uniform starts 1.72. No component of trained mode explains the gap: ours
+  drop ~2x more under every condition, also on clean inputs and nominal physics. It is general skill, not a missing
+  robustness, consistent with under-training (the continuation's +2,000 checkpoint reaches 1.72 drops). Per-seed
+  noise is large (the release's standard seeds 1.05 / 1.95 / 1.15 / 1.59): 4-seed means resolve ~0.3.
+- RESULT pen_mcont_s0 checkpoints (reference eval, seeds 0-3 unless noted; it = past 8,000):
+  | it | clips | drops | play completed |
+  |---|---|---|---|
+  | +0 (pen_m_s0) | 3.87 | 2.94 | 35 % (2 seeds) |
+  | +1,000 | 3.88 | 2.84 | 85 % (2 seeds) |
+  | +2,000 | 4.00 | 1.72 | 47 % |
+  | +2,500 | 3.96 | 2.18 | 69 % |
+  | +3,000 | 3.81 | 2.77 | 67 % |
+  | +3,500 | 3.91 | 1.69 | 59 % |
+  | +4,000 | 3.80 | 1.93 | 85 % (84 / 86 / 82 / 87), position 1.08 cm, shaft 8.2 deg |
+  The release in the same 4-seed protocol: 4.26 clips, 1.44 drops, play 85 %. Training past 8,000 iterations lowers
+  the drops from ~3 to ~2 (mean over +2,000..+4,000: 2.06) and the last checkpoint passes play like the release; still
+  ~1.4x the release's drops. The restart's fresh replay (400 iterations deep), optimizer moments and EMA wash out in
+  a few hundred iterations, so the gain should be the iterations: pen_m16k_s2 / s3 (16,000 from scratch) test it.
+- Throughput with three pen runs sharing the Mac: ~0.53 it/s each (pen_m16k_s2: 2,350 it in 75 min), so a 16,000-
+  iteration run takes ~8 h shared. The checkpoints are kept every 500: where to stop is read off the curve.
+- Next hypothesis (i): the checkpoint-to-checkpoint swing (1.7-2.8 drops, play 47-85 %) is policy noise from the
+  constant actor step (pi_lr_mult 4) and the 0.5 collection noise; a late anneal (actor step 4 -> 1, collection noise
+  0.5 -> 0.1, linear over the last phase) should both lower and steady the drops. Test (paired with pen_mcont_s0,
+  same start): pen_mdec_s0 = pen_m_s0 continued 4,000 iterations with `--pi_lr_end_mult 1 --pi_lr_decay_to 4000
+  --action_noise_end 0.1 --action_noise_decay_to 4000`, in pen_mcont_s1's slot when it ends. Two knobs at once, as
+  a package: ablate only if it helps.
+- RESULT pen_mcont_s1 (pen_m_s1 continued; reference eval, seeds 0-3): +3,000 4.18 clips, 2.19 drops, play 57 %;
+  +3,500 3.94 / 2.09, play 24 %; +4,000 3.97 / 2.29, play 85 % (84 / 86 / 82 / 86). From 4.40 drops at 8,000 to ~2.2:
+  the longer-training gain replicates on a second seed (seed 0: 2.94 -> ~2.0). At 12,000 iterations the two seeds
+  read 1.93 / 2.29 drops (mean 2.11), 3.80 / 3.97 clips, play 85 / 85 %: play at the release's level at the last
+  checkpoint of both, drops ~1.5x the release's 1.44. Play looks bimodal: a "good" checkpoint passes the same set
+  (84 / 86 / 82 / 86-87 % in both runs; the release 85 %), a bad one 24-69 %.
+- RESULT (i) the late anneal WORKS. pen_mdec_s0 (pen_m_s0 continued, actor step 4 -> 1 and collection noise
+  0.5 -> 0.1 over 4,000 iterations; reference eval, seeds 0-3): +2,000 3.79 clips, 1.66 drops, play 85 %; +2,500
+  (actor step 2.1, noise 0.25 there) 4.02 clips, 0.83 drops [0.59 / 1.17 / 0.75 / 0.82], position 1.02 cm, shaft
+  7.4 deg, play 81 % [78 / 91 / 80 / 77]. Paired pen_mcont_s0 (no anneal): 1.72 / 2.18 drops at the same checkpoints.
+  Trained mode now BEATS the release in the same protocol (1.44 drops, 4.26 clips); play 81 % vs 85 %.
+- So the recipe: pen_macmimic for 8,000 iterations, then the anneal over 4,000 more, in one run from scratch.
+  `--action_noise_decay_from` is needed (the noise schedule starts at iteration 0 today); being added with the preset
+  `pen_macmimic12k` (pen_macmimic, 12,000 iterations, both anneals from 8,000 to 12,000). The headline will be each
+  run's final (12,000) checkpoint, chosen before the results, with the full checkpoint curve alongside.
+- `pen_macmimic12k` committed (afcaf03). pen_m16k_s2 / s3 stopped (superseded; in-run drops at 6,500 / 5,000:
+  4.55 / 3.47, tracking the 8,000-iteration runs). Launched the candidate recipe from scratch: pen_m12k_s0 / s1
+  (seeds 0 / 1). Headline per run: its final checkpoint (12,000), pre-registered.
+- RESULT pen_mdec_s0 checkpoints (reference eval, seeds 0-3; it = past 8,000; anneal over +0..+4,000):
+  | it | clips | drops | position | shaft | play completed |
+  |---|---|---|---|---|---|
+  | +2,000 | 3.79 | 1.66 | 1.06 cm | 8.0 deg | 85 % |
+  | +2,500 | 4.02 | 0.83 | 1.02 cm | 7.4 deg | 81 % |
+  | +3,000 | 3.88 | 0.82 | 0.96 cm | 6.8 deg | 100 % |
+  | +3,500 | 3.88 | 0.66 | 0.91 cm | 6.3 deg | 81 % |
+  | +4,000 | 3.94 | 0.86 | 0.89 cm | 6.0 deg | 100 % (all 9 clips, every seed) |
+  Release (same protocol): 4.26 clips, 1.44 drops, play 85 % (fails clip 6). The final checkpoint meets every bar:
+  clips >= 3.9, drops <= 1.7 (0.86: 0.6x the release's), position <= 1.1 cm, shaft <= 8 deg, play >= 83 % (100 %).
+  The anneal also steadies the run: drops 0.66-0.86 over the last 1,500 iterations (without it: 1.69-2.77).
+  Confirmation from scratch (one run each, no restart): pen_m12k_s0 / s1 / s2 (pen_macmimic12k).
+- RESULT the recipe from scratch: pen_m12k_s0 / s1 (pen_macmimic12k, one run each, no restart; reference eval,
+  seeds 0-3). Pre-registered headline = the final (12,000) checkpoint:
+  | run | it | clips | drops | position | shaft | play completed |
+  |---|---|---|---|---|---|---|
+  | s0 | 10,000 | 4.01 | 1.44 | 1.02 cm | 7.6 deg | 85 % |
+  | s0 | 11,000 | 3.60 | 1.01 | 0.92 cm | 7.0 deg | 100 % |
+  | s0 | **12,000** | **4.13** | **0.79** | **0.85 cm** | **5.6 deg** | **100 %** |
+  | s1 | 10,000 | 3.90 | 1.92 | 1.06 cm | 8.2 deg | 69 % |
+  | s1 | 11,000 | 4.14 | 1.33 | 0.95 cm | 7.1 deg | 100 % |
+  | s1 | **12,000** | **3.93** | **0.85** | **0.87 cm** | **6.1 deg** | **100 %** |
+  Both final checkpoints meet every bar (clips >= 3.9, drops <= 1.7, position <= 1.1 cm, shaft <= 8 deg, play
+  >= 83 %) on the first try, and match the continuation test (pen_mdec_s0 +4,000: 3.94 / 0.86 / 100 %). Against the
+  release in the same protocol (4.26 clips, 1.44 drops, play 85 %): ~0.55x the drops, 3 % / 8 % fewer clips (the
+  release spins slightly faster), all 9 play clips on every seed. Wall time with 3 runs sharing the Mac: 5.83 h
+  (349.6 min, 0.50 it/s); solo timing still to measure.
+- RESULT the third seed, pen_m12k_s2 (same protocol): 10,000 4.02 clips, 2.12 drops, play 51 %; 11,000 3.94 / 2.21,
+  play 100 %; **12,000 4.07 clips, 1.13 drops, position 0.90 cm, shaft 6.5 deg, play 85 %** [82 / 88 / 83 / 86].
+  Meets every bar too: 3 of 3 from-scratch runs pass at the pre-registered checkpoint. Mean of the three final
+  checkpoints: 4.04 clips, 0.92 drops (0.64x the release's 1.44), position 0.87 cm, shaft 6.1 deg, play 95 %
+  (100 / 100 / 85; the release 85 %). The curve says why the final checkpoint is the one to take: at 10,000 (half way
+  through the anneal) the three read 1.44-2.12 drops and play 51-85 %; by 12,000, 0.79-1.13 and 85-100 %.
+- Video: tools/render_pen.py --ckpt logs/dex/pen_m12k_s0/ckpt_012000 --mode play --seconds 20 --crf 26 (world 0,
+  1.92 MB, mean position error 0.71 cm, no episode ended); frames checked.
