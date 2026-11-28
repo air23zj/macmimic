@@ -174,6 +174,46 @@ def test_resume_continues_from_the_saved_prior_optimizer_and_normalizer(run, tmp
     assert [int(r["iteration"]) for r in rows] == [3]
 
 
+def test_resume_with_no_recipe_flags_keeps_the_saved_arguments(teacher, tmp_path):
+    d = tmp_path / "run"
+    recipe = ["--preset", "gpc_prior", "--seed", "5", "--lr", "3e-4", "--minibatch", "128", "--val_percent", "20",
+              "--label_smoothing", "0.02", "--no-bf16_linears"]  # fmt: skip
+    _run("supermimic_mlx.gpc.stage2", "--teacher", str(teacher), *TINY, *recipe, "--log_dir", str(d))
+    from supermimic_mlx.gpc.stage2 import parse_args
+
+    saved = json.loads((d / "ckpt_000002.json").read_text())["args"]
+    resumed = vars(parse_args(["--resume", str(d), "--log_dir", str(d), "--iterations", "3"], saved))
+    assert resumed == dict(saved, iterations=3, resume=str(d))  # checked first: a regression must not run full size
+    out = _run("supermimic_mlx.gpc.stage2", "--resume", str(d), "--log_dir", str(d), "--iterations", "3").stdout
+    a = json.loads((d / "ckpt_000002.json").read_text())
+    c = json.loads((d / "ckpt_000003.json").read_text())
+    assert [a["args"][k] for k in ("preset", "seed", "lr", "val_percent")] == ["gpc_prior", 5, 3e-4, 20]
+    assert c["args"] == dict(a["args"], iterations=3, resume=str(d))
+    assert "changed by the command line: iterations 2 -> 3" in out
+    assert int(_load(d / "ckpt_000003")["opt"]["step"].item()) == 3 * 2  # minibatches of 128: 2 updates per iteration
+    assert c["obs_norm"]["updates"] == 3 * 2
+    assert [int(r["iteration"]) for r in csv.DictReader(open(d / "train_log.csv"))] == [1, 2, 3]  # appended
+    assert (d / "done").read_text().strip() == "3"
+
+
+def test_resume_refuses_a_changed_seed_preset_split_or_architecture(run, tmp_path):
+    from supermimic_mlx.gpc.stage2 import parse_args
+
+    d = run[0]
+    done = _run("supermimic_mlx.gpc.stage2", "--resume", str(d), "--seed", "7", "--log_dir", str(tmp_path / "out"),
+                ok=False)  # fmt: skip
+    assert done.returncode != 0 and "--seed 7 (saved: 1)" in done.stderr, done.stderr[-2000:]
+    assert not list(tmp_path.glob("out/ckpt_*"))
+    saved = json.loads((d / "ckpt_000002.json").read_text())["args"]
+    for flags in (["--preset", "gpc_prior"], ["--val_percent", "20"], ["--d_model", "128"], ["--heads", "4"]):
+        with pytest.raises(SystemExit):
+            parse_args(["--resume", str(d), *flags], saved)
+    a = vars(parse_args(["--resume", str(d), "--iterations", "9", "--ckpt_every", "3", "--lr", "2e-4"], saved))
+    assert (a["iterations"], a["ckpt_every"], a["lr"]) == (9, 3, 2e-4)
+    same = lambda x: {k: v for k, v in x.items() if k not in ("iterations", "ckpt_every", "lr", "resume")}  # noqa: E731
+    assert same(a) == same(saved)
+
+
 def test_collector_records_noisy_frames_and_teacher_tokens_and_keeps_the_teacher(teacher):
     from supermimic_mlx import networks
     from supermimic_mlx.gpc.stage2 import Collector, load_teacher

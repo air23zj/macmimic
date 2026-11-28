@@ -27,9 +27,11 @@ ranks, in-training evaluation (gpc/evaluate_prior.py evaluates the checkpoints) 
 are a subset written to a CSV; one checkpoint (``ckpt_NNNNNN``, MacMimic's safetensors + JSON pair) holds the prior,
 its normalizer (float64 statistics in the JSON), the optimizer, the iteration, the cumulative wall time, the arguments
 and the teacher's path, file sha256 and array digest, instead of super-gpc's policy and resume files with a copy of
-the teacher's weights. ``--resume`` restores all of that; the live episodes restart (as super-gpc's) and the random
-streams (simulator, observation and action noise, minibatch order, dropout) restart from a seed derived from
-(seed, iteration) (``stream_seed``) instead of restoring torch's generator states.
+the teacher's weights. ``--resume`` restores all of that, the arguments included (the flags given on its command line
+override the saved values, except the architecture, preset, seed, held-out share and teacher, which must not change);
+the live episodes restart (as super-gpc's) and the random streams (simulator, observation and action noise, minibatch
+order, dropout) restart from a seed derived from (seed, iteration) (``stream_seed``) instead of restoring torch's
+generator states.
 """
 
 from __future__ import annotations
@@ -61,7 +63,9 @@ from .tokens import NUM_TOKENS, code_stats, codes_to_tokens, tokens_to_codes
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ACTION_CLIP = 20.0  # the Stage 1 tracker's action clip (train.py's collection)
-NET_KEYS = ("d_model", "ff", "layers", "heads")  # the prior's shapes: taken from the checkpoint on --resume
+# --resume: the saved arguments are the defaults under the command line's flags; these must keep their saved values (the
+# teacher too: the same file, by sha256), the rest may be overridden (e.g. --iterations, --log_dir, --ckpt_every)
+LOCKED = ("d_model", "ff", "layers", "heads", "preset", "seed", "val_percent")
 CODE_COLS = ("tok_ppl", "tok_ppl_min", "tok_entropy_ratio", "code_distinct", "extreme_frac", "levels_used")
 LOG_COLS = ("iteration", "wall_h", "examples", "loss", "ce", "ppl", "acc", "acc0", "acc1", "acc2", "acc3", "grad_norm",
             "grad_clipped") + CODE_COLS + ("fail_rate", "term_frac", "episodes", "ep_len", "ms_collect", "ms_train",
@@ -83,7 +87,9 @@ def build_parser() -> argparse.ArgumentParser:
       help="the Stage 1 GPC tracker: a run directory (its newest ckpt_NNNNNN) or a checkpoint; with --resume the "
            "resumed run's by default")  # fmt: skip
     a("--log_dir", type=str, default=os.path.join(REPO, "logs", "gpc_prior"))
-    a("--resume", type=str, default=None, help="a Stage 2 run directory (its newest checkpoint) or checkpoint")
+    a("--resume", type=str, default=None,
+      help="a Stage 2 run directory (its newest checkpoint) or checkpoint to continue, with its saved arguments under "
+           "the flags given (e.g. --iterations, --log_dir)")  # fmt: skip
     a("--iterations", type=int, default=6000, help="stop after this iteration (super-gpc has no default budget)")
     a("--seed", type=int, default=1)
     # collection
@@ -116,11 +122,21 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def parse_args(argv=None):
+def parse_args(argv=None, saved: dict | None = None):
+    """``saved`` (--resume): the resumed run's arguments, which replace the preset's as the defaults, so that only the
+    flags given on the command line change; a LOCKED flag given with another value than the saved one is an error."""
     p = build_parser()
     pre, _ = p.parse_known_args(argv)
     p.set_defaults(**PRESETS[pre.preset])
+    if saved is not None:
+        dests = set(vars(p.parse_args([])))
+        p.set_defaults(**{k: v for k, v in saved.items() if k in dests and k != "resume"})
     args = p.parse_args(argv)
+    if saved is not None:
+        cur = vars(args)
+        bad = [f"--{k} {cur[k]} (saved: {saved[k]})" for k in LOCKED if k in saved and cur[k] != saved[k]]
+        if bad:
+            p.error(f"--resume {args.resume}: these must keep the resumed run's values: {', '.join(bad)}")
     if not args.teacher and not args.resume:
         p.error("--teacher is required (a Stage 1 GPC tracker run or checkpoint), unless --resume")
     if args.d_model % args.heads:
@@ -323,15 +339,18 @@ def save_checkpoint(args, it: int, wall: float, examples: int, prior: CodePrior,
 
 
 def main(argv=None) -> None:
-    args = parse_args(argv)
+    pre, _ = build_parser().parse_known_args(argv)
     ck = None
-    if args.resume:
-        ck = load_tree(resolve_checkpoint(args.resume, "--resume"))
+    if pre.resume:
+        ck = load_tree(resolve_checkpoint(pre.resume, "--resume"))
         if ck["meta"].get("stage") != 2:
-            raise SystemExit(f"stage2: --resume {args.resume} is not a Stage 2 checkpoint")
-        for k in NET_KEYS:
-            setattr(args, k, ck["meta"]["args"][k])
-    t_path, teacher, t_info = load_teacher(args.teacher or ck["meta"]["teacher"]["path"])
+            raise SystemExit(f"stage2: --resume {pre.resume} is not a Stage 2 checkpoint")
+    saved = ck["meta"]["args"] if ck is not None else None
+    args = parse_args(argv, saved)
+    if saved is not None:
+        changed = [f"{k} {saved[k]} -> {v}" for k, v in vars(args).items() if k != "resume" and saved.get(k, v) != v]
+        print(f"--resume: the saved arguments, changed by the command line: {', '.join(changed) or 'none'}", flush=True)
+    t_path, teacher, t_info = load_teacher(args.teacher)  # on --resume: the saved teacher unless --teacher is given
     if ck is not None and ck["meta"]["teacher"]["sha256"] != t_info["sha256"]:
         raise SystemExit(f"stage2: --resume {args.resume} was trained on another teacher than {t_path}")
     args.teacher = t_path
@@ -383,7 +402,7 @@ def main(argv=None) -> None:
         log_f.write(",".join(LOG_COLS) + "\n")
         log_f.flush()
     t_start = time.time() - wall_offset
-    saved = None
+    last_saved = None
     for it in range(start_it, args.iterations):
         t0 = time.time()
         obs, tok, cst = col.collect(args.rollout_steps)
@@ -401,17 +420,17 @@ def main(argv=None) -> None:
         log_f.write(",".join(f"{row[k]:.6g}" if isinstance(row[k], float) else str(row[k]) for k in LOG_COLS) + "\n")
         log_f.flush()
         accs = " ".join(f"{tr[f'acc{k}']:.3f}" for k in range(NUM_TOKENS))
+        codes = (f" | tok_ppl {cs['tok_ppl']:.1f} tok_ppl_min {cs['tok_ppl_min']:.1f} code_distinct "
+                 f"{cs['code_distinct']:.3f} levels_used {cs['levels_used']:.2f}" if cs else "")  # fmt: skip
         print(f"it {it + 1} | {wall / 3600:.3f} h | loss {tr['loss']:.4f} ce {tr['ce']:.4f} ppl {tr['ppl']:.1f} "
               f"acc {tr['acc']:.3f} ({accs}) gn {tr['grad_norm']:.2f} | fail {cst['fail_rate']:.4f} ep_len "
-              f"{cst['ep_len']:.1f} | {ips:.3f} it/s (collect {row['ms_collect']:.0f} train {row['ms_train']:.0f} ms) | "
-              f"gpu peak {row['gpu_peak_gb']:.1f} GB"
-              + (f" | tok_ppl {cs['tok_ppl']:.1f} tok_ppl_min {cs['tok_ppl_min']:.1f} code_distinct "
-                 f"{cs['code_distinct']:.3f} levels_used {cs['levels_used']:.2f}" if cs else ""), flush=True)  # fmt: skip
+              f"{cst['ep_len']:.1f} | {ips:.3f} it/s (collect {row['ms_collect']:.0f} train {row['ms_train']:.0f} "
+              f"ms) | gpu peak {row['gpu_peak_gb']:.1f} GB{codes}", flush=True)  # fmt: skip
         if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
             save_checkpoint(args, it + 1, time.time() - t_start, examples, prior, learner, col, t_info)
-            saved = it + 1
+            last_saved = it + 1
     final = max(start_it, args.iterations)
-    if saved != final:  # nothing left to train after --resume: the restored state, saved again
+    if last_saved != final:  # nothing left to train after --resume: the restored state, saved again
         save_checkpoint(args, final, time.time() - t_start, examples, prior, learner, col, t_info)
     log_f.close()
     with open(done_path, "w") as f:
