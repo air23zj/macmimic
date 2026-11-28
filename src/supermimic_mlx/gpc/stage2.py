@@ -41,12 +41,14 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import time
 
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
+from mlx.utils import tree_map
 
 from .. import networks
 from ..checkpoint import checkpoint_paths, load_tree, save_tree
@@ -68,7 +70,7 @@ ACTION_CLIP = 20.0  # the Stage 1 tracker's action clip (train.py's collection)
 LOCKED = ("d_model", "ff", "layers", "heads", "preset", "seed", "val_percent")
 CODE_COLS = ("tok_ppl", "tok_ppl_min", "tok_entropy_ratio", "code_distinct", "extreme_frac", "levels_used")
 LOG_COLS = ("iteration", "wall_h", "examples", "loss", "ce", "ppl", "acc", "acc0", "acc1", "acc2", "acc3", "grad_norm",
-            "grad_clipped") + CODE_COLS + ("fail_rate", "term_frac", "episodes", "ep_len", "ms_collect", "ms_train",
+            "grad_clipped", "nonfinite") + CODE_COLS + ("fail_rate", "term_frac", "episodes", "ep_len", "ms_collect", "ms_train",
                                            "it_per_s", "gpu_peak_gb")  # fmt: skip
 
 PRESETS = {
@@ -199,6 +201,36 @@ def load_teacher(path: str) -> tuple[str, dict, dict]:
     return path, ck, info
 
 
+def corpus_fingerprint(motion) -> str:
+    """sha256[:12] of the motion corpus: the sorted clip names with their frame counts."""
+    pairs = sorted((n, int(motion.clip_len_np[c])) for c, n in enumerate(motion.names))
+    return hashlib.sha256(json.dumps(pairs).encode()).hexdigest()[:12]
+
+
+def pin_teacher(path: str, log_dir: str) -> str:
+    """Copy (not link) a teacher checkpoint's .safetensors and .json into ``<log_dir>/teacher/``; returns the copy's
+    path (no extension). Already there: nothing to copy."""
+    dst = os.path.join(os.path.abspath(log_dir), "teacher")
+    os.makedirs(dst, exist_ok=True)
+    base = os.path.join(dst, os.path.basename(path))
+    if os.path.abspath(path) != base:
+        for ext in (".safetensors", ".json"):
+            shutil.copyfile(path + ext, base + ".tmp")
+            os.replace(base + ".tmp", base + ext)
+    return base
+
+
+def find_teacher(info: dict, ckpt_dir: str) -> str:
+    """Where to load a checkpoint's teacher from: the pinned copy beside the checkpoint (``<ckpt_dir>/teacher/``), the
+    pinned path in the meta, else the original path (older runs, or a pinned copy that is missing); the sha256 check of
+    the caller applies to whichever is used."""
+    name = os.path.basename(info["path"])
+    for c in (os.path.join(ckpt_dir, "teacher", name), info.get("pinned"), info["path"]):
+        if c and os.path.exists(c + ".safetensors") and os.path.exists(c + ".json"):
+            return c
+    return info["path"]  # resolve_checkpoint then gives the clear "no such checkpoint" error
+
+
 class Teacher:
     """A frozen Stage 1 GPC tracker (a ``load_teacher`` checkpoint): the MDP of its run's options, its policy (the
     saved EMA arrays, normalizers included, never updated; fp32 when ``networks.COMPUTE_DTYPE`` is None, the caller's
@@ -215,7 +247,10 @@ class Teacher:
         self.pi = policy_from_args(a_, self.mdp.obs_dim, motion.goal_dim(self.K), len(g1.JOINT_NAMES))
         if set(flat(self.pi.parameters())) != set(teacher["pi"]):
             raise SystemExit("stage2: the teacher's arrays do not match the policy its arguments build")
-        self.pi.update(unflat(teacher["pi"]))
+        try:  # strict: a missing, extra or wrongly shaped array is an error, not a silent partial load
+            self.pi.load_weights(list(teacher["pi"].items()), strict=True)
+        except ValueError as e:
+            raise SystemExit(f"stage2: the teacher's arrays do not fit the policy its arguments build: {e}") from e
         mx.eval(self.pi.parameters())
 
     def frame(self, s, a_prev, xi, f, fresh, hist, key):
@@ -305,6 +340,15 @@ class Collector:
         return obs, tok, stats
 
 
+def _keep_if(new, old, finite) -> None:
+    """In place on a tree of dicts and lists of arrays: ``new`` where ``finite``, else ``old``."""
+    for k in new if isinstance(new, dict) else range(len(new)):
+        if isinstance(new[k], mx.array):
+            new[k] = mx.where(finite, new[k], old[k])
+        else:
+            _keep_if(new[k], old[k], finite)
+
+
 class Learner:
     """AdamW (bias-corrected, decoupled weight decay on every parameter) on the prior's teacher-forced, label-smoothed
     cross-entropy, with a global gradient-norm clip; the update is one compiled call that reads the normalizer's
@@ -322,45 +366,59 @@ class Learner:
         self.opt.init(prior.trainable_parameters())
         loss_grad = nn.value_and_grad(prior, lambda x, y: prior.loss(x, y, label_smoothing))
 
-        def step(x, y):
+        def step(x, y, ok):
             (loss, (ce, acc)), grads = loss_grad(x, y)
             grads, gn = optim.clip_grad_norm(grads, grad_clip)
+            finite = ok & mx.isfinite(gn) & mx.isfinite(loss)  # ok: the minibatch's observations are finite
+            old_p, old_s = tree_map(lambda a: a, prior.trainable_parameters()), tree_map(lambda a: a, self.opt.state)
             self.opt.update(prior, grads)
-            return mx.concatenate((mx.stack((loss, ce, gn)), acc))
+            # a non-finite update is skipped (train.py's pattern): parameters and optimizer state keep their values
+            prior.update(tree_map(lambda n, o: mx.where(finite, n, o), prior.trainable_parameters(), old_p))
+            _keep_if(self.opt.state, old_s, finite)  # in place: the compiled function holds this state
+            return mx.concatenate((mx.stack((loss, ce, gn, (~finite).astype(mx.float32))), acc))
 
         state = [prior.state, self.opt.state, mx.random.state]  # mx.random.state: the dropout masks
         self._step = mx.compile(step, inputs=state + [prior.obs_norm.arrays], outputs=state)
 
     def train_pass(self, x: np.ndarray, y: np.ndarray, rng: np.random.Generator, minibatch: int) -> np.ndarray:
-        """One shuffled pass over (M, obs_dim) frames and (M, 4) tokens. Returns (minibatches, 7): loss, cross-entropy,
-        gradient norm before the clip, accuracy at the 4 positions."""
+        """One shuffled pass over (M, obs_dim) frames and (M, 4) tokens. Returns (minibatches, 8): loss, cross-entropy,
+        gradient norm before the clip, 1 where the update was skipped (non-finite gradient norm or loss, or a
+        non-finite observation: then the normalizer is not updated either), accuracy at the 4 positions."""
         perm, norm, rows = rng.permutation(len(x)), self.prior.obs_norm, []
         for i in range(0, len(x), minibatch):
             idx = perm[i : i + minibatch]
             xb = x[idx]
-            norm.update(xb)  # the statistics first, then this minibatch is normalized with them (super-gpc's order)
-            rows.append(self._step(mx.array(xb), mx.array(y[idx])))
+            ok = bool(np.isfinite(xb).all())
+            if ok:  # a NaN would poison the statistics for good
+                norm.update(xb)  # the statistics first, then this minibatch is normalized with them (super-gpc's order)
+            rows.append(self._step(mx.array(xb), mx.array(y[idx]), mx.array(ok)))
             mx.async_eval(rows[-1], self.prior.state, self.opt.state)
         mx.eval(rows, self.prior.state, self.opt.state)
         return np.array(mx.stack(rows))
 
 
 def summarize(table: np.ndarray, grad_clip: float) -> dict:
-    acc = table[:, 3:].mean(0)
-    ce = float(table[:, 1].mean())
-    out = {"loss": float(table[:, 0].mean()), "ce": ce, "ppl": math.exp(ce), "acc": float(acc.mean())}
+    """The pass's means over the updates that were made; ``nonfinite`` counts the skipped ones (all skipped: NaN)."""
+    n_bad = int(table[:, 3].sum())
+    t = table[table[:, 3] == 0]
+    if not len(t):
+        t = np.full((1, table.shape[1]), np.nan)
+    acc = t[:, 4:].mean(0)
+    ce = float(t[:, 1].mean())
+    out = {"loss": float(t[:, 0].mean()), "ce": ce, "ppl": math.exp(ce) if math.isfinite(ce) else float("nan"),
+           "acc": float(acc.mean())}  # fmt: skip
     out.update({f"acc{k}": float(acc[k]) for k in range(NUM_TOKENS)})
-    out.update(grad_norm=float(table[:, 2].mean()), grad_clipped=float((table[:, 2] > grad_clip).mean()))
+    out.update(grad_norm=float(t[:, 2].mean()), grad_clipped=float((t[:, 2] > grad_clip).mean()), nonfinite=n_bad)
     return out
 
 
 def save_checkpoint(args, it: int, wall: float, examples: int, prior: CodePrior, learner: Learner, col: Collector,
-                    teacher_info: dict) -> None:  # fmt: skip
+                    teacher_info: dict, corpus_fp: str) -> None:  # fmt: skip
     if arrays_digest(flat(col.pi.parameters())) != teacher_info["digest"]:
         raise RuntimeError("stage2: the teacher's arrays changed during collection (it must stay frozen)")
     n = prior.obs_norm
     meta = {"stage": 2, "iteration": it, "wall_time": wall, "examples": examples, "args": vars(args),
-            "teacher": teacher_info, "obs_norm": {"mean": n.mean.tolist(), "var": n.var.tolist(), "updates": n.updates},
+            "teacher": teacher_info, "corpus_fp": corpus_fp, "obs_norm": {"mean": n.mean.tolist(), "var": n.var.tolist(), "updates": n.updates},
             "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
     tree = {"prior": flat(prior.parameters()), "opt": flat(learner.opt.state), "meta": meta}
     save_tree(os.path.join(args.log_dir, f"ckpt_{it:06d}"), tree)
@@ -373,14 +431,20 @@ def main(argv=None) -> None:
         ck = load_tree(resolve_checkpoint(pre.resume, "--resume"))
         if ck["meta"].get("stage") != 2:
             raise SystemExit(f"stage2: --resume {pre.resume} is not a Stage 2 checkpoint")
+    ckpt_dir = os.path.dirname(resolve_checkpoint(pre.resume, "--resume")) if ck is not None else None
     saved = ck["meta"]["args"] if ck is not None else None
     args = parse_args(argv, saved)
     if saved is not None:
         changed = [f"{k} {saved[k]} -> {v}" for k, v in vars(args).items() if k != "resume" and saved.get(k, v) != v]
         print(f"--resume: the saved arguments, changed by the command line: {', '.join(changed) or 'none'}", flush=True)
-    t_path, teacher, t_info = load_teacher(args.teacher)  # on --resume: the saved teacher unless --teacher is given
+    # on --resume the saved teacher unless --teacher is given: its pinned copy, else the original path
+    resumed_teacher = ck["meta"]["teacher"] if ck is not None and not pre.teacher else None
+    t_path, teacher, t_info = load_teacher(find_teacher(resumed_teacher, ckpt_dir) if resumed_teacher else args.teacher)
     if ck is not None and ck["meta"]["teacher"]["sha256"] != t_info["sha256"]:
         raise SystemExit(f"stage2: --resume {args.resume} was trained on another teacher than {t_path}")
+    t_info["pinned"] = pin_teacher(t_path, args.log_dir)  # a copy in the run directory: the run's teacher for life
+    if resumed_teacher:  # the original path stays the one the run started from
+        t_path = t_info["path"] = resumed_teacher["path"]
     args.teacher = t_path
     start_it = int(ck["meta"]["iteration"]) if ck is not None else 0
     wall_offset = float(ck["meta"]["wall_time"]) if ck is not None else 0.0
@@ -397,6 +461,12 @@ def main(argv=None) -> None:
     kin = Kinematics()
     motion = MotionLib.from_dir(g1.MOTION_DIR, kin, g1.load_motion)
     layout = XiLayout()
+    corpus_fp = corpus_fingerprint(motion)
+    if ck is not None and ck["meta"].get("corpus_fp", corpus_fp) != corpus_fp:
+        raise SystemExit(
+            f"stage2: --resume {args.resume} was trained on the motion corpus {ck['meta']['corpus_fp']}, "
+            f"this one is {corpus_fp} (clip names and frame counts differ)"
+        )
     train_ids, val_ids = motion.split(args.val_percent)
     val_names = [motion.names[c] for c in val_ids]
     with open(os.path.join(args.log_dir, "args.json"), "w") as f:
@@ -425,6 +495,16 @@ def main(argv=None) -> None:
 
     log_path = os.path.join(args.log_dir, "train_log.csv")
     append = start_it > 0 and os.path.exists(log_path)
+    if append:  # rows of iterations past the restored one (a crash after the last checkpoint) are redone below
+        with open(log_path) as f:
+            lines = f.read().splitlines()
+        head = lines[0].split(",")
+        keep = [x for x in lines[1:] if x.split(",")[0].isdigit() and int(x.split(",")[0]) <= start_it]
+        if head != list(LOG_COLS):  # a log of an older format: start a new one
+            append = False
+        else:
+            with open(log_path, "w") as f:
+                f.write("\n".join([lines[0], *keep]) + "\n")
     log_f = open(log_path, "a" if append else "w")
     if not append:
         log_f.write(",".join(LOG_COLS) + "\n")
@@ -455,11 +535,11 @@ def main(argv=None) -> None:
               f"{cst['ep_len']:.1f} | {ips:.3f} it/s (collect {row['ms_collect']:.0f} train {row['ms_train']:.0f} "
               f"ms) | gpu peak {row['gpu_peak_gb']:.1f} GB{codes}", flush=True)  # fmt: skip
         if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
-            save_checkpoint(args, it + 1, time.time() - t_start, examples, prior, learner, col, t_info)
+            save_checkpoint(args, it + 1, time.time() - t_start, examples, prior, learner, col, t_info, corpus_fp)
             last_saved = it + 1
     final = max(start_it, args.iterations)
     if last_saved != final:  # nothing left to train after --resume: the restored state, saved again
-        save_checkpoint(args, final, time.time() - t_start, examples, prior, learner, col, t_info)
+        save_checkpoint(args, final, time.time() - t_start, examples, prior, learner, col, t_info, corpus_fp)
     log_f.close()
     with open(done_path, "w") as f:
         f.write(f"{final}\n")

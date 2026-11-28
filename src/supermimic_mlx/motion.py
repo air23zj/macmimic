@@ -73,7 +73,9 @@ class MotionLib:
         bp, bR, bv, bw = [], [], [], []
         for s in range(0, self.num_frames, 65536):
             e = min(s + 65536, self.num_frames)
-            out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
+            out = kin.forward(
+                self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e]
+            )
             mx.eval(out)
             bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
         self.body_p, self.body_R, self.body_v, self.body_w = (mx.concatenate(x) for x in (bp, bR, bv, bw))
@@ -99,9 +101,13 @@ class MotionLib:
         mx.eval(self.body_p, self.body_R, self.body_v, self.body_w, self.root_v_local, self.root_w_local)
 
     def split(self, val_percent: int = 10) -> tuple[np.ndarray, np.ndarray]:
-        """Train / validation clip ids (sorted int64): clip c is validation when the sha256 of its name, as an integer,
-        mod 100 is below ``val_percent`` (super-gpc's split; stable under adding clips)."""
-        val = np.array([int(hashlib.sha256(n.encode()).hexdigest(), 16) % 100 < val_percent for n in self.names])
+        """Train / validation clip ids (sorted int64): clip c is validation when the sha256 of its name without a
+        trailing ``_M`` (a mirrored take stays in its original's split), as an integer, mod 100, is below
+        ``val_percent`` (stable under adding clips). This is MacMimic's name-based rule; super-gpc hashes the source
+        group (its pairId, or the name without ``_M``) on the first 8 hex digits (motion_library.py:45-47). No change on
+        LAFAN1, whose names have no ``_M`` suffix."""
+        val = np.array([int(hashlib.sha256(n.removesuffix("_M").encode()).hexdigest(), 16) % 100 < val_percent
+                        for n in self.names])  # fmt: skip
         ids = np.arange(len(self.names), dtype=np.int64)
         return ids[~val], ids[val]
 
@@ -136,7 +142,9 @@ class MotionLib:
         Ht = mx.expand_dims(T(yaw_mat(self.root_R[f])), 1)
         dp = mv3(Ht, self.root_p[fut] - mx.expand_dims(self.root_p[f], 1))
         rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
-        feats = mx.concatenate((dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1)
+        feats = mx.concatenate(
+            (dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1
+        )
         return feats.reshape(f.shape[0], -1)
 
     def goal_aligned(self, f: mx.array, K: int, p_t: mx.array, R_t: mx.array) -> mx.array:

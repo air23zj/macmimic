@@ -39,6 +39,16 @@ def test_split_is_deterministic_and_about_ten_percent(env):
     assert len(motion.split(0)[1]) == 0 and len(motion.split(100)[0]) == 0
 
 
+def test_a_mirrored_take_stays_in_its_originals_split():
+    class Lib:
+        names = [f"clip{i}{m}" for i in range(300) for m in ("", "_M")]
+
+    train, val = MotionLib.split(Lib, 10)
+    where = {n: c in set(val.tolist()) for c, n in enumerate(Lib.names)}
+    assert 0 < len(val) < len(Lib.names) // 2
+    assert all(where[f"clip{i}"] == where[f"clip{i}_M"] for i in range(300))
+
+
 def test_uniform_bins_hit_only_the_subset_and_cover_it(env):
     motion, mdp, layout = env
     train, _ = motion.split()

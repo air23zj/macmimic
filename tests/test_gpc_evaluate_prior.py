@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """GPC prior evaluator (gpc/evaluate_prior.py): a tiny prior (a 2-iteration tiny Stage 2 run, as in
 tests/test_gpc_stage2.py) on a genuine GPC Stage 1 teacher at the golden run's sizes, evaluated with 2 starts x 2
 samples x 3 conditions x 60 steps (push at step 20) and a short held-out rollout: the JSON and CSV with every bar key,
@@ -9,6 +8,7 @@ and refused unless its protocol is tiny (no full-size protocol by accident)."""
 import csv
 import json
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -41,13 +41,28 @@ def _run(*cmd, ok: bool = True) -> subprocess.CompletedProcess:
     return done
 
 
+def _fp(*cmd) -> str:
+    from supermimic_mlx.gpc.evaluate_prior import parse_args, protocol_dict, protocol_fingerprint
+
+    return protocol_fingerprint(protocol_dict(parse_args(["--ckpt", "x", *cmd])))
+
+
+OFFICIAL_FP = _fp(*PROTOCOL)  # the tiny protocol stands in for the default one (the full-size protocol never runs here)
+RUNNER = ("import sys; from supermimic_mlx.gpc import evaluate_prior as E; E.DEFAULT_PROTOCOL_FP = sys.argv[1]; "
+          "E.main(sys.argv[2:])")  # fmt: skip
+
+
 def _evaluate(*cmd) -> subprocess.CompletedProcess:
-    """The evaluator in a subprocess, after checking in process that its protocol is the tiny one."""
+    """The evaluator in a subprocess whose "default protocol" is the tiny one (``OFFICIAL_FP``), after checking in
+    process that the command's protocol is tiny."""
     from supermimic_mlx.gpc.evaluate_prior import parse_args
 
     a = parse_args(list(cmd))
     assert (a.starts, a.samples, a.heldout_clips) == (2, 2, 2) and a.steps <= 250 and a.heldout_steps <= 60, a
-    return _run("supermimic_mlx.gpc.evaluate_prior", *cmd)
+    done = subprocess.run([sys.executable, "-c", RUNNER, OFFICIAL_FP, *cmd], cwd=ROOT, capture_output=True, text=True,
+                          timeout=600)  # fmt: skip
+    assert done.returncode == 0, done.stderr[-3000:]
+    return done
 
 
 @pytest.fixture(scope="module")
@@ -80,7 +95,8 @@ def test_watch_evaluates_a_finished_run_into_json_and_csv_with_every_bar_key(run
     d, out = run
     rows = _rows(d)
     assert [int(r["iteration"]) for r in rows] == [1, 2]  # --watch on a finished run: every checkpoint, then exits
-    assert list(rows[0]) == ["iteration", "train_wall_h", SURVIVAL, FALL_STUCK, "passes_bar"]
+    assert list(rows[0]) == ["iteration", "train_wall_h", SURVIVAL, FALL_STUCK, "passes_bar", "protocol"]
+    assert {r["protocol"] for r in rows} == {OFFICIAL_FP}
     for r in rows:
         it = int(r["iteration"])
         res = json.loads((d / f"ckpt_{it:06d}_quality.json").read_text())
@@ -116,6 +132,9 @@ def test_watch_evaluates_a_finished_run_into_json_and_csv_with_every_bar_key(run
         assert p["start_clips"] == ["dance1_subject1", "jumps1_subject2"] and p["floor_starts"] == []
         assert (p["top_p"], p["temperature"]) == (0.9, 1.0)
         assert res["teacher"] == meta["teacher"]
+        from supermimic_mlx.gpc.evaluate_prior import protocol_fingerprint
+
+        assert res["protocol_fp"] == protocol_fingerprint(p) == OFFICIAL_FP
     assert out.count("[quality] it ") == 2
     # pruned after each evaluation: the newest (2) and the best by the bar stay (1 only if it beats 2: ties go to 2)
     a, b = ({k: float(r[k]) for k in ("passes_bar", FALL_STUCK, SURVIVAL)} for r in rows)
@@ -252,11 +271,14 @@ def _ckpts(d: Path, its):
 
 
 def _csv(d: Path, rows):
+    """rows: (iteration, survival, stuck[, protocol]); the protocol defaults to the default fingerprint."""
+    from supermimic_mlx.gpc.evaluate_prior import DEFAULT_PROTOCOL_FP
+
     with open(d / "quality.csv", "w") as f:
-        f.write(f"iteration,train_wall_h,{SURVIVAL},{FALL_STUCK},passes_bar\n")
-        for it, surv, stuck in rows:
+        f.write(f"iteration,train_wall_h,{SURVIVAL},{FALL_STUCK},passes_bar,protocol\n")
+        for it, surv, stuck, *fp in rows:
             ok = int(surv >= 0.9 and stuck <= 0.1)
-            f.write(f"{it},0.1,{surv},{stuck},{ok}\n")
+            f.write(f"{it},0.1,{surv},{stuck},{ok},{fp[0] if fp else DEFAULT_PROTOCOL_FP}\n")
 
 
 def test_prune_keeps_the_newest_the_best_by_the_bar_and_every_unevaluated(tmp_path):
@@ -281,7 +303,128 @@ def test_prune_keeps_the_newest_the_best_by_the_bar_and_every_unevaluated(tmp_pa
     d.mkdir()
     _ckpts(d, [1, 2, 3, 4])
     (d / "ckpt_000004.safetensors").unlink()
-    (d / "quality.csv").write_text(f"iteration,train_wall_h,{SURVIVAL},{FALL_STUCK},passes_bar\n1,0.1,,0.3,0\n"
-                                   f"2,0.1,0.2,0.3,0\n4,0.1,1.0,0.0,1\n")  # fmt: skip
+    from supermimic_mlx.gpc.evaluate_prior import DEFAULT_PROTOCOL_FP as FP
+
+    (d / "quality.csv").write_text(f"iteration,train_wall_h,{SURVIVAL},{FALL_STUCK},passes_bar,protocol\n"
+                                   f"1,0.1,,0.3,0,{FP}\n2,0.1,0.2,0.3,0,{FP}\n4,0.1,1.0,0.0,1,{FP}\n")  # fmt: skip
     assert sorted(Path(p).name for p in prune(str(d))) == ["ckpt_000001.safetensors"]
     assert prune(str(d)) == []  # 2 (best of those left), 3 (newest, unevaluated)
+
+
+def test_the_default_fingerprint_is_computed_from_the_default_protocol_and_ignores_clip_lists():
+    from supermimic_mlx.gpc import evaluate_prior as E
+
+    default = E.parse_args(["--ckpt", "x"])
+    assert (
+        E.DEFAULT_PROTOCOL_FP == E.protocol_fingerprint(E.protocol_dict(default)) and len(E.DEFAULT_PROTOCOL_FP) == 12
+    )
+    for flag, val in (("--steps", "999"), ("--starts", "31"), ("--samples", "7"), ("--push_step", "100"),
+                      ("--seeds", "0"), ("--top_p", "0.8"), ("--temperature", "0.9"), ("--heldout_steps", "400"),
+                      ("--heldout_clips", "16"), ("--pushes", "2.4")):  # fmt: skip
+        other = E.parse_args(["--ckpt", "x", flag, val])
+        assert E.protocol_fingerprint(E.protocol_dict(other)) != E.DEFAULT_PROTOCOL_FP, flag
+    p = dict(E.protocol_dict(default), start_clips=["a"], floor_starts=[], heldout_val_clips=["b"],
+             heldout_train_clips=["c"])  # fmt: skip
+    assert E.protocol_fingerprint(p) == E.DEFAULT_PROTOCOL_FP  # the clip lists are not part of it
+    # --every, --keep_all_ckpts, --threads and --poll do not change the protocol
+    same = E.parse_args(["--run_dir", "x", "--every", "3", "--keep_all_ckpts", "--threads", "1", "--poll", "1"])
+    assert E.protocol_fingerprint(E.protocol_dict(same)) == E.DEFAULT_PROTOCOL_FP
+
+
+def test_only_default_protocol_rows_count_for_the_bar_the_done_set_and_pruning(tmp_path):
+    from supermimic_mlx.gpc.evaluate_prior import DEFAULT_PROTOCOL_FP as FP
+    from supermimic_mlx.gpc.evaluate_prior import bar_scores, prune
+
+    _ckpts(tmp_path, [1, 2, 3])
+    # 1: official, mediocre; 2: official, worse; a non-default evaluation of 2 claims a perfect pass; 3 is the newest
+    _csv(tmp_path, [(1, 0.5, 0.4), (2, 0.4, 0.5), (2, 1.0, 0.0, "abcdef012345"), (3, 0.1, 0.9)])
+    assert set(bar_scores(str(tmp_path))) == {1, 2, 3} and bar_scores(str(tmp_path))[2] == (False, 0.5, 0.4)
+    assert bar_scores(str(tmp_path), "abcdef012345") == {2: (True, 0.0, 1.0)}  # the --watch loop's own protocol
+    assert sorted(Path(p).name for p in prune(str(tmp_path))) == ["ckpt_000002.safetensors"]  # 1 is the best official
+    # a checkpoint evaluated only under another protocol is unevaluated: kept
+    d = tmp_path / "other"
+    d.mkdir()
+    _ckpts(d, [1, 2, 3])
+    _csv(d, [(1, 1.0, 0.0, "abcdef012345"), (2, 0.5, 0.5, FP), (3, 0.1, 0.9, FP)])
+    assert set(bar_scores(str(d))) == {2, 3}
+    assert prune(str(d)) == []
+    # an old quality.csv without the column: its rows are non-default (unevaluated under the current protocol)
+    old = tmp_path / "old"
+    old.mkdir()
+    _ckpts(old, [1, 2, 3])
+    (old / "quality.csv").write_text(f"iteration,train_wall_h,{SURVIVAL},{FALL_STUCK},passes_bar\n1,0.1,1.0,0.0,1\n")
+    assert bar_scores(str(old)) == {} and prune(str(old)) == []
+
+
+def test_write_result_names_a_non_default_json_by_its_fingerprint_and_upgrades_an_old_csv(tmp_path):
+    from supermimic_mlx.gpc.evaluate_prior import DEFAULT_PROTOCOL_FP as FP
+    from supermimic_mlx.gpc.evaluate_prior import write_result
+
+    _ckpts(tmp_path, [7])
+    ck = str(tmp_path / "ckpt_000007")
+    bar = {"survival_rate": 0.8, "fall_stuck_rate": 0.2}
+    res = lambda fp, **kw: {"iteration": 7, "wall_time": 3600.0, "passes_bar": False, "bar": bar,  # noqa: E731
+                            "protocol_fp": fp, **kw}  # fmt: skip
+    (tmp_path / "quality.csv").write_text(
+        f"iteration,train_wall_h,{SURVIVAL},{FALL_STUCK},passes_bar\n1,0.1,1.0,0.0,1\n"
+    )
+    write_result(ck, res("abcdef012345", marker="other"))
+    assert (tmp_path / "ckpt_000007_quality_abcdef012345.json").exists()
+    assert (tmp_path / "ckpt_000007_quality.json").read_text() == "{}"  # the official file is untouched
+    rows = list(csv.DictReader(open(tmp_path / "quality.csv")))
+    assert [(r["iteration"], r["protocol"]) for r in rows] == [("1", ""), ("7", "abcdef012345")]
+    write_result(ck, res(FP, marker="official"))
+    assert json.loads((tmp_path / "ckpt_000007_quality.json").read_text())["marker"] == "official"
+    assert list(csv.DictReader(open(tmp_path / "quality.csv")))[-1]["protocol"] == FP
+
+
+def test_a_non_default_evaluation_never_becomes_the_official_result_or_prunes(run):
+    from supermimic_mlx.gpc.evaluate_prior import bar_scores
+
+    d, _ = run
+    official = (d / "ckpt_000002_quality.json").read_bytes()
+    weights = sorted(p.name for p in d.glob("ckpt_*.safetensors"))
+    scores, n_rows = bar_scores(str(d)), len(_rows(d))
+    other = [*PROTOCOL, "--steps", "50", "--seeds", "0"]
+    fp = _fp(*other)
+    assert fp != OFFICIAL_FP
+    _evaluate("--ckpt", str(d / "ckpt_000002"), *other)
+    assert (d / "ckpt_000002_quality.json").read_bytes() == official
+    mine = json.loads((d / f"ckpt_000002_quality_{fp}.json").read_text())
+    assert mine["protocol_fp"] == fp and mine["protocol"]["steps"] == 50 and mine["protocol"]["seeds"] == [0]
+    assert bar_scores(str(d)) == scores
+    rows = _rows(d)
+    assert len(rows) == n_rows + 1 and rows[-1]["protocol"] == fp
+    # --run_dir with the non-default protocol: evaluates what has no row of its own, never prunes
+    _evaluate("--run_dir", str(d), "--watch", *other)
+    assert sorted(p.name for p in d.glob("ckpt_*.safetensors")) == weights
+    assert (d / "ckpt_000002_quality.json").read_bytes() == official
+    assert bar_scores(str(d)) == scores
+    assert {r["protocol"] for r in _rows(d) if r["protocol"] != OFFICIAL_FP} == {fp}
+
+
+def test_the_prior_pins_its_teacher_for_the_evaluator_too(teacher, tmp_path):
+    orig = tmp_path / "teacher"
+    orig.mkdir()
+    for ext in (".safetensors", ".json"):
+        shutil.copy(teacher / f"{TEACHER_CKPT}{ext}", orig / f"{TEACHER_CKPT}{ext}")
+    d = tmp_path / "prior"
+    _run("supermimic_mlx.gpc.stage2", "--preset", "supergpc_prior", "--teacher", str(orig), *TINY, "--log_dir", str(d))
+    shutil.rmtree(orig)  # the original is gone: the pinned copy in the run directory serves
+    _evaluate("--ckpt", str(d / "ckpt_000002"), *PROTOCOL, "--seeds", "0")
+    assert not (tmp_path / "teacher").exists()
+    assert len(list(d.glob("ckpt_000002_quality_*.json"))) == 1  # (--seeds 0: not the default protocol)
+
+
+def test_the_evaluator_refuses_another_corpus(run, tmp_path):
+    d, _ = run
+    for ext in (".safetensors", ".json"):
+        shutil.copy(d / f"ckpt_000002{ext}", tmp_path / f"ckpt_000002{ext}")
+    meta = json.loads((tmp_path / "ckpt_000002.json").read_text())
+    fp = meta["corpus_fp"]
+    meta["corpus_fp"] = "0" * 12
+    (tmp_path / "ckpt_000002.json").write_text(json.dumps(meta))
+    done = subprocess.run([sys.executable, "-c", RUNNER, OFFICIAL_FP, "--ckpt", str(tmp_path / "ckpt_000002"),
+                           *PROTOCOL], cwd=ROOT, capture_output=True, text=True, timeout=600)  # fmt: skip
+    assert done.returncode != 0 and "0" * 12 in done.stderr and fp in done.stderr, done.stderr[-2000:]
+    assert not list(tmp_path.glob("*_quality*"))

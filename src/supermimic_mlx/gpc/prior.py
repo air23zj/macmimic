@@ -7,8 +7,8 @@ PyTorch ``TransformerEncoderLayer`` is a hand-written post-LN layer with the sam
 initialization and identical starting weights in the layers; the observation statistics live in NumPy float64 outside
 ``parameters()`` (no data-parallel all-reduce); ``generate`` computes position k from the prefix 0..k only (equal to the
 full recompute under the causal mask) and returns tokens only; bf16 for the feed-forward, head and observation-encoder
-matmuls is a module switch taken only by ``logits(train=True)``, so evaluation and generation are always fp32; no ONNX
-export path.
+matmuls is a module switch taken only by ``logits(train=True)``, so evaluation and generation are always fp32 (the bf16
+path adds the bias in fp32; super-gpc adds it in bf16); no ONNX export path.
 """
 
 from __future__ import annotations
@@ -57,7 +57,11 @@ class ObsNorm:
         self.arrays["std"] = mx.array(np.sqrt(self.var.astype(np.float32) + np.float32(self.eps)))
 
     def update(self, x: np.ndarray) -> None:
-        x = np.asarray(x, np.float64).reshape(-1, self.mean.shape[0])
+        dim = self.mean.shape[0]
+        assert np.shape(x)[-1] == dim, (
+            f"ObsNorm.update: observations of width {np.shape(x)[-1]}, the normalizer has {dim}"
+        )
+        x = np.asarray(x, np.float64).reshape(-1, dim)
         d = self.decay
         self.mean = d * self.mean + (1 - d) * x.mean(0)
         self.var = d * self.var + (1 - d) * x.var(0)  # population variance

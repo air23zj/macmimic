@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Quality metrics of the GPC prior on synthetic trajectories (no simulator)."""
 
 import math

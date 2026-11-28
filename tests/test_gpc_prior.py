@@ -2,6 +2,7 @@ import math
 
 import mlx.core as mx
 import numpy as np
+import pytest
 from mlx.utils import tree_flatten
 
 from supermimic_mlx import networks
@@ -216,3 +217,10 @@ def test_compiled_logits_follow_obs_norm_updates():
     assert np.allclose(np.array(fn(obs, tok)), eager, atol=1e-5)
     m.obs_norm.load({"mean": np.zeros(7), "var": np.ones(7), "updates": 0})
     assert np.allclose(np.array(fn(obs, tok)), first, atol=1e-5)
+
+
+def test_obs_norm_update_refuses_the_wrong_width():
+    n = ObsNorm(3)
+    with pytest.raises(AssertionError, match="width 4.*3"):
+        n.update(np.zeros((5, 4)))
+    assert n.updates == 0

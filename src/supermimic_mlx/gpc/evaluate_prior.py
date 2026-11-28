@@ -9,7 +9,15 @@ pass bar.
 Each evaluated checkpoint gets ``ckpt_NNNNNN_quality.json`` (``quality.summarize``'s keys averaged over the seeds,
 ``passes_bar`` and ``bar``, the held-out ``heldout_{val,train}/*`` and ``teacher_{val,train}/*`` keys, the protocol,
 the teacher, and each seed's summary under ``seeds``) and a row of ``quality.csv`` (iteration, the checkpoint's
-training wall time in hours, the two bar metrics, pass). The JSON holds no timings: the same seeds give the same file.
+training wall time in hours, the two bar metrics, pass, protocol). The JSON holds no timings: the same seeds give the same file.
+The protocol's fingerprint (``protocol_fp``: sha256[:12] of the protocol's JSON, sorted keys, without the clip lists;
+the CSV's ``protocol``) tells the official evaluation (the default protocol, ``DEFAULT_PROTOCOL_FP``) from any other:
+only official rows count as done, enter the bar scores or rank for pruning, and a non-default evaluation writes
+``ckpt_NNNNNN_quality_<fp>.json`` (never the official file), appends its row with its fingerprint and never prunes; a
+``--run_dir`` pass with a non-default protocol evaluates the checkpoints without a row of its own fingerprint. An old
+quality.csv without the column gets it, empty (non-default) on its rows: those are evaluated again. A checkpoint's
+teacher is loaded from the copy pinned in the run directory (``teacher/``; older runs: the original path), and a
+checkpoint trained on another motion corpus (``corpus_fp``) is refused.
 ``--run_dir`` evaluates the run's checkpoints that have no row yet, every ``--every``-th by iteration (a multiple of
 ``every`` x the run's ``ckpt_every``, and the run's final checkpoint); ``--watch`` keeps polling until the run's
 ``done`` file exists and nothing is left. ``--ckpt`` evaluates one checkpoint and appends its row (a re-evaluation
@@ -58,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -78,13 +87,14 @@ from ..sim import TrackingSim, XiLayout
 from .prior import CodePrior
 from .quality import (FALL_HEIGHT_M, FALL_STUCK_KEY, FALL_UPRIGHT, SURVIVAL_KEY, condition_name, passes_bar,
                       summarize)  # fmt: skip
-from .stage2 import Teacher, load_teacher, resolve_checkpoint
+from .stage2 import Teacher, corpus_fingerprint, find_teacher, load_teacher, resolve_checkpoint
 from .tokens import NUM_TOKENS, tokens_to_codes
 
 HELDOUT_SEED = 12345  # super-gpc's eval_seed
 CE_BATCH = 4096
 CSV_NAME = "quality.csv"
-CSV_COLS = ("iteration", "train_wall_h", SURVIVAL_KEY, FALL_STUCK_KEY, "passes_bar")
+CSV_COLS = ("iteration", "train_wall_h", SURVIVAL_KEY, FALL_STUCK_KEY, "passes_bar", "protocol")
+CLIP_LISTS = ("start_clips", "floor_starts", "heldout_val_clips", "heldout_train_clips")
 RECORD_KEYS = ("pelvis_z", "upright", "pelvis_xy", "body_world", "body_heading")
 
 
@@ -135,6 +145,26 @@ def parse_args(argv=None):
     if not 0 < args.top_p <= 1 or args.temperature <= 0:
         p.error("--top_p must lie in (0, 1] and --temperature be positive")
     return args
+
+
+# ---------------------------------------------------------------------------------------------------- the protocol
+def protocol_dict(args) -> dict:
+    """The evaluation protocol's settings (no clip lists: they follow from the corpus and these)."""
+    return {"starts": args.starts, "samples": args.samples, "steps": args.steps, "push_step": args.push_step,
+            "pushes": list(args.pushes), "seeds": list(args.seeds), "top_p": args.top_p,
+            "temperature": args.temperature, "nominal_physics": True, "heldout_clips": args.heldout_clips,
+            "heldout_steps": args.heldout_steps}  # fmt: skip
+
+
+def protocol_fingerprint(protocol: dict) -> str:
+    """sha256[:12] of the protocol's JSON (sorted keys) without its clip lists."""
+    p = {k: v for k, v in protocol.items() if k not in CLIP_LISTS}
+    return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()[:12]
+
+
+# The fingerprint of the default protocol (the CLI defaults): only evaluations with it are official, i.e. count as done,
+# enter bar_scores and rank for pruning (evaluate.py's _prunes: a non-standard evaluation never prunes).
+DEFAULT_PROTOCOL_FP = protocol_fingerprint(protocol_dict(build_parser().parse_args(["--ckpt", "x"])))
 
 
 # ---------------------------------------------------------------------------------------------------- clip choice
@@ -189,12 +219,14 @@ class Context:
         self.kin = Kinematics()
         self.motion = MotionLib.from_dir(g1.MOTION_DIR, self.kin, g1.load_motion)
         self.layout = XiLayout()
+        self.corpus_fp = corpus_fingerprint(self.motion)
         self.teacher, self.teacher_sha = None, None
 
-    def teacher_for(self, meta: dict) -> Teacher:
+    def teacher_for(self, meta: dict, ckpt_dir: str) -> Teacher:
+        """The checkpoint's teacher: the pinned copy in the run directory (older runs: the original path)."""
         info = meta["teacher"]
         if info["sha256"] != self.teacher_sha:
-            path, ck, t_info = load_teacher(info["path"])
+            path, ck, t_info = load_teacher(find_teacher(info, ckpt_dir))
             if t_info["sha256"] != info["sha256"]:
                 raise SystemExit(f"evaluate_prior: the teacher {path} changed since the prior was trained on it")
             self.teacher, self.teacher_sha = Teacher(ck, self.motion, self.kin, self.layout), info["sha256"]
@@ -341,7 +373,12 @@ def average_seeds(summaries: list[dict]) -> dict:
 # ---------------------------------------------------------------------------------------------------- a checkpoint
 def evaluate_checkpoint(path: str, args, ctx: Context) -> dict:
     meta, prior = load_prior(path)
-    teacher = ctx.teacher_for(meta)
+    if meta.get("corpus_fp", ctx.corpus_fp) != ctx.corpus_fp:
+        raise SystemExit(
+            f"evaluate_prior: {path} was trained on the motion corpus {meta['corpus_fp']}, this one is "
+            f"{ctx.corpus_fp} (clip names and frame counts differ)"
+        )
+    teacher = ctx.teacher_for(meta, os.path.dirname(resolve_checkpoint(path, "--ckpt")))
     if prior.enc1.weight.shape[1] != teacher.mdp.obs_dim:
         raise SystemExit(f"evaluate_prior: {path}: the prior's frames are not the teacher's ({teacher.mdp.obs_dim})")
     m, layout, run_args = ctx.motion, ctx.layout, meta["args"]
@@ -360,31 +397,39 @@ def evaluate_checkpoint(path: str, args, ctx: Context) -> dict:
         del record
     avg = average_seeds(list(seeds.values()))
     ok, bar = passes_bar(avg)
-    protocol = {"starts": args.starts, "samples": args.samples, "steps": args.steps, "push_step": args.push_step,
-                "pushes": list(args.pushes), "seeds": list(args.seeds), "top_p": args.top_p,
-                "temperature": args.temperature, "nominal_physics": True, "start_clips": starts,
-                "floor_starts": [n for n, f in zip(starts, floor) if f], "heldout_steps": args.heldout_steps,
+    protocol = {**protocol_dict(args), "start_clips": starts, "floor_starts": [n for n, f in zip(starts, floor) if f],
                 "heldout_val_clips": val, "heldout_train_clips": train}  # fmt: skip
     name = os.path.basename(resolve_checkpoint(path, "--ckpt"))
     return {"checkpoint": name, "iteration": meta["iteration"], "wall_time": meta["wall_time"], "passes_bar": ok,
-            "bar": bar, **held, **avg, "protocol": protocol, "teacher": meta["teacher"], "seeds": seeds}  # fmt: skip
+            "bar": bar, **held, **avg, "protocol": protocol, "protocol_fp": protocol_fingerprint(protocol),
+            "teacher": meta["teacher"], "seeds": seeds}  # fmt: skip
 
 
 def write_result(path: str, res: dict) -> None:
-    """``<checkpoint>_quality.json`` (atomic) and a row appended to ``quality.csv`` in the checkpoint's directory."""
+    """``<checkpoint>_quality.json`` (atomic; ``_quality_<fp>.json`` under a non-default protocol, so that it never
+    replaces the official result) and a row, with the protocol's fingerprint, appended to ``quality.csv`` in the
+    checkpoint's directory. A quality.csv without the ``protocol`` column gets it, empty (non-default) on its rows."""
     path = resolve_checkpoint(path, "--ckpt")
-    with open(path + "_quality.tmp.json", "w") as f:
+    fp = res["protocol_fp"]
+    out = path + ("_quality" if fp == DEFAULT_PROTOCOL_FP else f"_quality_{fp}")
+    with open(out + ".tmp.json", "w") as f:
         json.dump(res, f, indent=1)
-    os.replace(path + "_quality.tmp.json", path + "_quality.json")
+    os.replace(out + ".tmp.json", out + ".json")
     csv_path = os.path.join(os.path.dirname(path), CSV_NAME)
     new = not os.path.exists(csv_path)
+    if not new:
+        with open(csv_path) as f:
+            lines = f.read().splitlines()
+        if lines and "protocol" not in lines[0].split(","):
+            with open(csv_path, "w") as f:
+                f.write("\n".join([lines[0] + ",protocol", *(x + "," for x in lines[1:])]) + "\n")
     fmt = lambda v: "" if v is None else f"{v:.8g}"  # noqa: E731
     bar = res["bar"]
     with open(csv_path, "a") as f:
         if new:
             f.write(",".join(CSV_COLS) + "\n")
         f.write(f"{res['iteration']},{res['wall_time'] / 3600:.8g},{fmt(bar['survival_rate'])},"
-                f"{fmt(bar['fall_stuck_rate'])},{int(res['passes_bar'])}\n")  # fmt: skip
+                f"{fmt(bar['fall_stuck_rate'])},{int(res['passes_bar'])},{fp}\n")  # fmt: skip
 
 
 # ---------------------------------------------------------------------------------------------------- a run
@@ -392,9 +437,11 @@ def _iteration(path: str) -> int:
     return int(os.path.basename(path)[5:11])
 
 
-def bar_scores(run_dir: str) -> dict[int, tuple[bool, float | None, float | None]]:
-    """{iteration: (passes, fall-stuck rate, survival rate)} from a run's quality.csv (the last row of an iteration;
-    an empty metric is None)."""
+def bar_scores(run_dir: str, fp: str | None = None) -> dict[int, tuple[bool, float | None, float | None]]:
+    """{iteration: (passes, fall-stuck rate, survival rate)} from a run's quality.csv: the last row of an iteration
+    evaluated with protocol ``fp`` (default: the default protocol, the only official one; a row without a protocol,
+    from an older quality.csv, is non-default); an empty metric is None."""
+    fp = fp or DEFAULT_PROTOCOL_FP
     path = os.path.join(run_dir, CSV_NAME)
     out = {}
     if not os.path.exists(path):
@@ -403,6 +450,8 @@ def bar_scores(run_dir: str) -> dict[int, tuple[bool, float | None, float | None
     with open(path) as f:
         for row in csv.DictReader(f):
             try:
+                if row.get("protocol") != fp:
+                    continue
                 it = int(row["iteration"])
                 out[it] = (row["passes_bar"] == "1", val(row[FALL_STUCK_KEY]), val(row[SURVIVAL_KEY]))
             except (KeyError, TypeError, ValueError):  # a line being appended
@@ -456,6 +505,7 @@ def _report(res: dict, seconds: float) -> None:
 
 def main(argv=None) -> None:
     args = parse_args(argv)
+    fp = protocol_fingerprint(protocol_dict(args))
     ctx = None
 
     def run(path):
@@ -473,7 +523,7 @@ def main(argv=None) -> None:
         raise SystemExit(f"evaluate_prior: --run_dir {args.run_dir} is not a directory")
     while True:
         finished = os.path.exists(os.path.join(args.run_dir, "done"))
-        done = set(bar_scores(args.run_dir))
+        done = set(bar_scores(args.run_dir, fp))  # rows of this protocol (the default one: the official rows)
         todo = []
         for p in checkpoint_paths(args.run_dir):
             c = p.removesuffix(".safetensors")
@@ -484,7 +534,7 @@ def main(argv=None) -> None:
                     todo.append(c)
         for c in todo:
             run(c)
-            if not args.keep_all_ckpts:
+            if not args.keep_all_ckpts and fp == DEFAULT_PROTOCOL_FP:  # a non-default evaluation never prunes
                 prune(args.run_dir)
         if not args.watch or (finished and not todo):
             break

@@ -26,7 +26,7 @@ UPDATES = 4  # minibatches per iteration: 32 worlds x 8 steps / 64
 TINY = ["--d_model", "64", "--ff", "128", "--layers", "1", "--heads", "2", "--num_envs", "32", "--rollout_steps", "8",
         "--minibatch", "64", "--iterations", "2", "--ckpt_every", "1", "--sim_threads", "2"]  # fmt: skip
 GZ = 2 * 29 + 3 + 2  # the gravity z channel of the 93-wide frame (q, qd, body angular velocity, gravity, a_prev)
-COLS = ("loss", "ce", "ppl", "acc", "acc0", "acc1", "acc2", "acc3", "grad_norm", "grad_clipped", "fail_rate",
+COLS = ("loss", "ce", "ppl", "acc", "acc0", "acc1", "acc2", "acc3", "grad_norm", "grad_clipped", "nonfinite", "fail_rate",
         "term_frac", "episodes", "ms_collect", "ms_train", "it_per_s")  # fmt: skip
 CODE_COLS = ("tok_ppl", "tok_ppl_min", "tok_entropy_ratio", "code_distinct", "extreme_frac", "levels_used")
 
@@ -74,6 +74,7 @@ def test_tiny_run_writes_checkpoints_and_a_finite_log(run, teacher):
     assert [int(r["iteration"]) for r in rows] == [1, 2]
     for r in rows:
         assert all(math.isfinite(float(r[k])) for k in COLS), r
+        assert float(r["nonfinite"]) == 0.0
         assert float(r["loss"]) > 0 and float(r["ce"]) > 0 and float(r["grad_norm"]) > 0, r
         assert float(r["ppl"]) == pytest.approx(math.exp(float(r["ce"])), rel=1e-4)
         assert all(0.0 <= float(r[k]) <= 1.0 for k in ("acc", "acc0", "acc1", "acc2", "acc3", "fail_rate")), r
@@ -153,7 +154,14 @@ def test_resume_plus_zero_iterations_saves_the_restored_state(run, tmp_path):
             assert v.dtype == b[group][k].dtype and np.array_equal(np.array(v), np.array(b[group][k])), k
     ma, mb = a["meta"], b["meta"]
     assert mb["obs_norm"] == ma["obs_norm"]  # float64 statistics, exact through the JSON
-    assert mb["iteration"] == 2 and mb["examples"] == ma["examples"] and mb["teacher"] == ma["teacher"]
+    assert mb["iteration"] == 2 and mb["examples"] == ma["examples"]
+    assert {k: v for k, v in mb["teacher"].items() if k != "pinned"} == {
+        k: v for k, v in ma["teacher"].items() if k != "pinned"
+    }
+    assert (
+        mb["teacher"]["pinned"] == str((tmp_path / "teacher" / TEACHER_CKPT).resolve())
+        and mb["corpus_fp"] == ma["corpus_fp"]
+    )
     assert mb["wall_time"] >= ma["wall_time"]
 
 
@@ -280,7 +288,7 @@ def test_each_minibatch_updates_the_normalizer_before_it_is_normalized():
     prior.obs_norm = own
     lrn = Learner(prior, lr=0.0)  # lr 0: the parameters stay, each loss depends on the normalizer alone
     table = lrn.train_pass(x, y, np.random.default_rng(5), 16)
-    assert table.shape == (4, 7)
+    assert table.shape == (4, 8)
     assert np.allclose(table[:, 0], want, rtol=1e-5, atol=1e-6), (table[:, 0], want)
     assert own.updates == 4 and own.mean.dtype == np.float64
     assert np.array_equal(own.mean, ref.mean) and np.array_equal(own.var, ref.var)
@@ -307,3 +315,140 @@ def test_presets_hold_super_gpc_settings():
     assert vars(parse_args(["--preset", "gpc_prior", "--teacher", "x"])) == dict(a, preset="gpc_prior")
     with pytest.raises(SystemExit):
         parse_args([])  # neither --teacher nor --resume
+
+
+def test_a_nonfinite_minibatch_skips_the_update_and_is_counted():
+    from supermimic_mlx.gpc.prior import CodePrior
+    from supermimic_mlx.gpc.stage2 import Learner, summarize
+    from supermimic_mlx.optim import flat
+
+    mx.random.seed(0)
+    prior = CodePrior(obs_dim=7, d_model=16, ff=32, layers=1, heads=2, dropout=0.0)
+    lrn = Learner(prior, lr=1e-3)
+    r = np.random.default_rng(0)
+    x = r.normal(size=(64, 7)).astype(np.float32)
+    y = r.integers(0, 2401, (64, 4)).astype(np.int32)
+    lrn.train_pass(x[:32], y[:32], np.random.default_rng(1), 32)  # one good update: moments and step are nonzero
+    snap = lambda: ({k: np.array(v) for k, v in flat(prior.parameters()).items()},  # noqa: E731
+                    {k: np.array(v) for k, v in flat(lrn.opt.state).items()})  # fmt: skip
+    p0, o0 = snap()
+    mean0, var0, upd0 = prior.obs_norm.mean.copy(), prior.obs_norm.var.copy(), prior.obs_norm.updates
+    bad = x.copy()
+    bad[3, 2] = np.nan
+    table = lrn.train_pass(bad, y, np.random.default_rng(2), 64)  # one minibatch holding a NaN observation
+    assert table.shape == (1, 8) and table[0, 3] == 1.0
+    p1, o1 = snap()
+    assert all(np.array_equal(p0[k], p1[k]) for k in p0) and all(np.array_equal(o0[k], o1[k]) for k in o0)
+    assert np.array_equal(prior.obs_norm.mean, mean0) and np.array_equal(prior.obs_norm.var, var0)
+    assert prior.obs_norm.updates == upd0  # the poisoned statistics are not taken either
+    good = lrn.train_pass(x, y, np.random.default_rng(3), 64)  # and training carries on, finite
+    assert good[0, 3] == 0.0 and np.isfinite(good[0, :3]).all()
+    p2, _ = snap()
+    assert any(not np.array_equal(p1[k], p2[k]) for k in p1)
+    s = summarize(np.concatenate((table, good)), 100.0)
+    assert s["nonfinite"] == 1.0 and math.isfinite(s["loss"]) and math.isfinite(s["grad_norm"])  # of the good rows
+
+
+def test_a_teacher_array_of_the_wrong_shape_is_a_clear_error(teacher):
+    from supermimic_mlx.gpc.stage2 import Teacher, load_teacher
+    from supermimic_mlx.kinematics import Kinematics
+    from supermimic_mlx.motion import MotionLib
+    from supermimic_mlx.robots import g1
+    from supermimic_mlx.sim import XiLayout
+
+    _, ck, _ = load_teacher(str(teacher))
+    key = next(k for k, v in ck["pi"].items() if v.ndim == 2 and not k.startswith(("obs_norm", "goal_norm")))
+    ck["pi"][key] = ck["pi"][key][:-1]
+    kin = Kinematics()
+    motion = MotionLib.from_dir(g1.MOTION_DIR, kin, g1.load_motion)
+    with pytest.raises(SystemExit, match="Expected shape"):
+        Teacher(ck, motion, kin, XiLayout())
+
+
+@pytest.fixture(scope="module")
+def own_run(teacher, tmp_path_factory):
+    """A tiny run on its own copy of the teacher checkpoint (so that the test may delete the original)."""
+    base = tmp_path_factory.mktemp("own")
+    orig, d = base / "teacher", base / "prior"
+    orig.mkdir()
+    for ext in (".safetensors", ".json"):
+        shutil.copy(teacher / f"{TEACHER_CKPT}{ext}", orig / f"{TEACHER_CKPT}{ext}")
+    _stage2("--teacher", str(orig), *TINY, "--log_dir", str(d))
+    return orig, d
+
+
+def test_the_teacher_is_pinned_in_the_run_directory_and_resume_survives_losing_the_original(own_run, tmp_path):
+    orig, d = own_run
+    pinned = d / "teacher"
+    for ext in (".safetensors", ".json"):
+        f = pinned / f"{TEACHER_CKPT}{ext}"
+        assert f.exists() and not f.is_symlink()
+        assert f.read_bytes() == (orig / f"{TEACHER_CKPT}{ext}").read_bytes()
+    t = json.loads((d / "ckpt_000002.json").read_text())["teacher"]
+    assert t["path"] == str((orig / TEACHER_CKPT).resolve()) and t["pinned"] == str((pinned / TEACHER_CKPT).resolve())
+    gone = orig.with_name("teacher_gone")
+    orig.rename(gone)
+    try:
+        _stage2("--resume", str(d), *TINY, "--log_dir", str(tmp_path))  # the original is missing: the pinned copy
+        a, b = _load(d / "ckpt_000002"), _load(tmp_path / "ckpt_000002")
+        assert all(np.array_equal(np.array(v), np.array(b["prior"][k])) for k, v in a["prior"].items())
+        mb = b["meta"]["teacher"]
+        assert mb["sha256"] == t["sha256"] and mb["path"] == t["path"]  # the original path is kept in the meta
+        assert (tmp_path / "teacher" / f"{TEACHER_CKPT}.safetensors").exists()  # pinned in the new log dir too
+        (pinned / f"{TEACHER_CKPT}.safetensors").write_bytes(b"corrupt")
+        bad = _stage2("--resume", str(d), *TINY, "--log_dir", str(tmp_path / "bad"), ok=False)
+        assert bad.returncode != 0  # the sha256 check applies to the pinned copy too
+    finally:
+        gone.rename(orig)
+        shutil.copy(orig / f"{TEACHER_CKPT}.safetensors", pinned / f"{TEACHER_CKPT}.safetensors")
+
+
+def test_resume_falls_back_to_the_original_teacher_when_no_pinned_copy_exists(own_run, tmp_path):
+    orig, d = own_run
+    old = tmp_path / "old"
+    shutil.copytree(d, old, ignore=shutil.ignore_patterns("teacher"))
+    meta = json.loads((old / "ckpt_000002.json").read_text())
+    meta["teacher"].pop("pinned")
+    (old / "ckpt_000002.json").write_text(json.dumps(meta))
+    _stage2("--resume", str(old), *TINY, "--log_dir", str(tmp_path / "out"))
+    assert (tmp_path / "out" / "ckpt_000002.safetensors").exists()
+
+
+def test_resume_refuses_another_corpus(own_run, tmp_path):
+    orig, d = own_run
+    meta = json.loads((d / "ckpt_000002.json").read_text())
+    fp = meta["corpus_fp"]
+    assert len(fp) == 12
+    other = tmp_path / "other"
+    shutil.copytree(d, other)
+    meta["corpus_fp"] = "0" * 12
+    (other / "ckpt_000002.json").write_text(json.dumps(meta))
+    done = _stage2("--resume", str(other), *TINY, "--log_dir", str(tmp_path / "out"), ok=False)
+    assert done.returncode != 0 and "0" * 12 in done.stderr and fp in done.stderr, done.stderr[-2000:]
+    assert not list(tmp_path.glob("out/ckpt_*"))
+
+
+def test_corpus_fingerprint_is_the_sorted_names_with_frame_counts():
+    from supermimic_mlx.gpc.stage2 import corpus_fingerprint
+
+    class Lib:
+        names = ["b", "a"]
+        clip_len_np = np.array([10, 20])
+
+    want = hashlib.sha256(json.dumps([["a", 20], ["b", 10]]).encode()).hexdigest()[:12]
+    assert corpus_fingerprint(Lib) == want
+    Lib.clip_len_np = np.array([10, 21])
+    assert corpus_fingerprint(Lib) != want
+
+
+def test_resume_into_the_same_log_dir_drops_rows_past_the_restored_iteration(own_run, tmp_path):
+    orig, d = own_run
+    run = tmp_path / "run"
+    shutil.copytree(d, run)
+    with open(run / "train_log.csv", "a") as f:  # rows of iterations the checkpoint does not contain (a crash)
+        f.write(open(run / "train_log.csv").read().splitlines()[-1].replace("2,", "3,", 1) + "\n")
+    assert [int(r["iteration"]) for r in csv.DictReader(open(run / "train_log.csv"))] == [1, 2, 3]
+    _stage2("--resume", str(run), "--log_dir", str(run), *TINY, "--iterations", "3")
+    assert [int(r["iteration"]) for r in csv.DictReader(open(run / "train_log.csv"))] == [1, 2, 3]
+    rows = list(csv.DictReader(open(run / "train_log.csv")))
+    assert int(rows[-1]["examples"]) == 3 * 256

@@ -140,10 +140,11 @@ translucent reference pen), which is a rendering of the clip's pen motion. Dex-S
 from its documentation only; none of its code is included. Dex-Supermimic's released checkpoints, used for local
 checks (`tools/convert_dex_checkpoint.py`), are not redistributed either.
 
-## super-gpc (src/supermimic_mlx/gpc/, motion.py, mdp.py, FSQ policy in networks.py)
+## super-gpc (src/supermimic_mlx/gpc/, motion.py, sim.py, mdp.py, FSQ policy in networks.py)
 
 `gpc/tokens.py`, the Stage 2 files `gpc/prior.py`, `gpc/stage2.py`, `gpc/quality.py` and `gpc/evaluate_prior.py`,
-`fsq` and the FSQ option of `Policy` in `networks.py`, `MotionLib.goal_aligned` in `motion.py`, and the
+`fsq` and the FSQ option of `Policy` in `networks.py`, `MotionLib.goal_aligned` and `MotionLib.split` in
+`motion.py`, the Stage 2 additions to `sim.py` (pushes, uniform bins on a clip subset, reward-free stepping), and the
 proprioception-only observation and `MDP.goal` in `mdp.py` port parts of
 [super-gpc](https://github.com/DollhouseRobotics/super-gpc) (Dollhouse Robotics, commit b5639f0, Apache-2.0): the
 finite-scalar-quantized tracker (`src/super_gpc/rl/networks.py`), the token packing and the code prior
