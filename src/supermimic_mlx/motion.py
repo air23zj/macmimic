@@ -7,6 +7,7 @@ the reset sampler).
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 
 import mlx.core as mx
@@ -96,6 +97,13 @@ class MotionLib:
         self.ref_contact = None
         self.goal_stride = 1  # goal frames f+1, f+1+s, ..., f+1+(K-1)s (supermimic_vibed v2: s = 5, ~0.9 s lookahead)
         mx.eval(self.body_p, self.body_R, self.body_v, self.body_w, self.root_v_local, self.root_w_local)
+
+    def split(self, val_percent: int = 10) -> tuple[np.ndarray, np.ndarray]:
+        """Train / validation clip ids (sorted int64): clip c is validation when the sha256 of its name, as an integer,
+        mod 100 is below ``val_percent`` (super-gpc's split; stable under adding clips)."""
+        val = np.array([int(hashlib.sha256(n.encode()).hexdigest(), 16) % 100 < val_percent for n in self.names])
+        ids = np.arange(len(self.names), dtype=np.int64)
+        return ids[~val], ids[val]
 
     @staticmethod
     def from_dir(path: str, kin: Kinematics, load_motion, glob_pat: str = "*.csv") -> "MotionLib":

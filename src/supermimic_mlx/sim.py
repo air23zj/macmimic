@@ -59,9 +59,20 @@ class TrackingSim:
     def __init__(self, num_envs: int, motion: MotionLib, mdp: MDP, layout: XiLayout, gamma: float = 0.99,
                  eval_mode: bool = False, max_episode_steps: int = 500, reset_noise: bool = True,
                  randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False, seed: int = 0,
-                 nthread: int | None = None, backend: str = "mujoco", self_collision: bool = False):  # fmt: skip
+                 nthread: int | None = None, backend: str = "mujoco", self_collision: bool = False,
+                 uniform_bins: bool = False, clip_subset: np.ndarray | None = None):  # fmt: skip
         """``backend``: "mujoco" (CPU MuJoCo, mujoco.batch) or "superdex" (SuperDex Physics, supermimic_mlx.sdx;
-        ``nthread`` worker processes). ``self_collision``: robot geoms collide with each other too (mujoco only)."""
+        ``nthread`` worker processes). ``self_collision``: robot geoms collide with each other too (mujoco only).
+        ``uniform_bins``: resets draw a bin uniformly (from the bins of ``clip_subset``'s clips when given) instead of
+        the mixture of sample_frames; ``clip_subset`` needs ``uniform_bins``."""
+        if clip_subset is not None and not uniform_bins:
+            raise ValueError("clip_subset needs uniform_bins=True")
+        if clip_subset is not None and len(clip_subset) == 0:
+            raise ValueError("clip_subset is empty")
+        self.uniform_bins = uniform_bins
+        self.uniform_bin_ids = None
+        if clip_subset is not None:
+            self.uniform_bin_ids = np.nonzero(np.isin(motion.bin_clip_np, np.asarray(clip_subset)))[0]
         if self_collision and backend == "superdex":
             raise ValueError("self_collision is not supported by the superdex backend")
         self.N, self.J = num_envs, len(g1.JOINT_NAMES)
@@ -142,18 +153,22 @@ class TrackingSim:
     # ------------------------------------------------------------------ reset
     def sample_frames(self, n: int):
         m = self.motion
-        z = -25.0 * self.bin_G / self.G_max
-        soft = np.exp(z - z.max())
-        soft /= soft.sum()
-        self.bin_w_avg = self.bin_w_avg * 0.999 + 0.001 * soft
-        probs = 0.5 / m.num_bins + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
-        if self.fail_reset > 0:
-            fail = np.bincount(self.bin_prev, weights=self.bin_fail, minlength=m.num_bins)
-            fail = fail / max(fail.sum(), 1e-6)
-            probs = (1 - self.fail_reset) * probs + self.fail_reset * (fail if fail.sum() > 0 else probs)
-        if self.focus_q is not None and self.focus_share > 0:
-            probs = (1 - self.focus_share) * probs + self.focus_share * self.focus_q
-        bins = self.rng.choice(m.num_bins, size=n, p=probs / probs.sum())
+        if self.uniform_bins:
+            pool = self.uniform_bin_ids if self.uniform_bin_ids is not None else m.num_bins
+            bins = self.rng.choice(pool, size=n)
+        else:
+            z = -25.0 * self.bin_G / self.G_max
+            soft = np.exp(z - z.max())
+            soft /= soft.sum()
+            self.bin_w_avg = self.bin_w_avg * 0.999 + 0.001 * soft
+            probs = 0.5 / m.num_bins + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
+            if self.fail_reset > 0:
+                fail = np.bincount(self.bin_prev, weights=self.bin_fail, minlength=m.num_bins)
+                fail = fail / max(fail.sum(), 1e-6)
+                probs = (1 - self.fail_reset) * probs + self.fail_reset * (fail if fail.sum() > 0 else probs)
+            if self.focus_q is not None and self.focus_share > 0:
+                probs = (1 - self.focus_share) * probs + self.focus_share * self.focus_q
+            bins = self.rng.choice(m.num_bins, size=n, p=probs / probs.sum())
         start = m.bin_start_np[bins]
         end = np.minimum(start + 50, m.clip_end_np[m.bin_clip_np[bins]])  # keep >= 1 step before the clip end
         f = start + (self.rng.random(n) * (end - start)).astype(np.int64)
@@ -216,17 +231,23 @@ class TrackingSim:
         cfg = self.mdp.cfg
         return (np.abs(self._ref_z[f1] - s1[:, 2]) > cfg.term_height) | (np.abs(self._ref_r22[f1] - r22) > cfg.term_tilt)
 
-    def step(self, a) -> dict:
-        out = self.step_core(a)
+    def push(self, ids: np.ndarray, dv_xy: np.ndarray) -> None:
+        """Add ``dv_xy`` (len(ids), 2) to the world-frame linear velocity x, y of the roots of worlds ``ids``."""
+        self.qvel[ids, 0:2] += np.asarray(dv_xy, dtype=np.float64)
+
+    def step(self, a, reward: bool = True) -> dict:
+        out = self.step_core(a, reward=reward)
         if self.eval_mode:
             self.failed_eval |= out["term"] & ~self.done_eval
             self.done_eval |= out["done"]
             return out
         return self.step_tail(out)
 
-    def step_core(self, a, s: np.ndarray | None = None) -> dict:
+    def step_core(self, a, s: np.ndarray | None = None, reward: bool = True) -> dict:
         """One control step: PD setpoint held for DECIMATION physics substeps, reward / termination of the reached
-        state against reference frame f + 1. ``s``: the current flat state if already computed."""
+        state against reference frame f + 1. ``s``: the current flat state if already computed. ``reward=False``
+        (generation): no reward (0) and no reference termination; the frame clamps at its clip's last frame and the
+        clip end does not end the episode."""
         a_np = np.asarray(a, dtype=np.float32)
         s = self.state_flat() if s is None else s
         f, xi, a_prev, ep_step = self.f.copy(), self.xi.copy(), self.a_prev.copy(), self.ep_step.copy()
@@ -240,8 +261,11 @@ class TrackingSim:
         self.batch.step(nstep=DECIMATION)
         self.t_physics += time.perf_counter() - t0
         s1 = self.state_flat()
-        f1 = f + 1
-        if self.term_only:
+        clip_end = self.motion.clip_end_np[self.motion.clip_id_np[f]]
+        f1 = f + 1 if reward else np.minimum(f + 1, clip_end)
+        if not reward:
+            r, term = np.zeros(len(s1)), np.zeros(len(s1), bool)
+        elif self.term_only:
             r, term = np.zeros(len(s1)), self.termination_np(s1, f1)
         elif self.cpu:
             with mx.stream(mx.cpu):
@@ -262,8 +286,7 @@ class TrackingSim:
             s1 = np.where(bad[:, None], s, s1)
             self.qpos[bad], self.qvel[bad] = qp0[bad], qv0[bad]
             a_np = np.where(bad_a[:, None], 0.0, a_np).astype(np.float32)
-        clip_end = self.motion.clip_end_np[self.motion.clip_id_np[f]]
-        timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        timeout = ((f1 >= clip_end) & reward) | (ep_step + 1 >= self.max_episode_steps)
         done = term | timeout
         out = {"s": s, "a": a_np, "a_prev": a_prev, "f": f.astype(np.int32), "s1": s1.astype(np.float32), "r": r,
                "term": term, "done": done, "ep_step": ep_step.astype(np.int32), "xi": xi, "cut": done}  # fmt: skip
