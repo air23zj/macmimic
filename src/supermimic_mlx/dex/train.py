@@ -158,7 +158,8 @@ def parse(argv=None):
       "with this lag-1 correlation (stationary std unchanged; 0 = white noise, the same draws as without the flag)")
     a("--action_noise_end", type=float, default=None, help="the collection noise falls linearly from --action_noise to this by "
       "--action_noise_decay_to, starting at --action_noise_decay_from (constant before it; default: constant)")
-    a("--action_noise_decay_from", type=int, default=0)
+    a("--action_noise_decay_from", type=int, default=0, help="the iteration the --action_noise_end decay starts at (see "
+      "--action_noise_end; default: 0)")
     a("--action_noise_decay_to", type=int, default=1)
     a("--late_from", type=int, default=0, help="from this iteration on (0: never), the policy update uses --late_pi_batch "
       "starts and --late_critic_epochs, the world model --late_wm_batches updates and the termination head --late_head_every "
@@ -608,7 +609,7 @@ def main(argv=None):
             ep = stats["ep_goals"]
             wm_loss = float(wm_loss)  # per step, like the hold-out loss (wm_update's loss is already divided by the window)
             if pen:
-                wmin = (env.step_counter - log_step) * args.num_envs * env.task.dt / 60
+                wmin = max((env.step_counter - log_step) * args.num_envs * env.task.dt / 60, 1e-9)  # 0 steps: utd > 1
                 outcome = [float(np.sum(ep)) / wmin, float(np.sum(stats["drops"])) / wmin,
                            float(np.mean(stats["ep_len"])) if ep else np.nan, float(env.level)]  # fmt: skip
             else:

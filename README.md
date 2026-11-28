@@ -75,14 +75,14 @@ three: [project page](https://air23zj.github.io/macmimic/#hand).
   seed; runs differ mostly in when the policy starts reaching goals, and at 30 minutes one of four seeds reached only
   ~80 % of the release's goal rate, so another seed may fall short at 25 minutes.
 - Hand 1 runs Hand 2's `macmimic25` unchanged (one run per duration, seed 0). At 25 minutes it reaches more goals than
-  the release but about twice its drops; its drops pass below the release's only after ~3,500 iterations. The
+  the release but nearly twice its drops; its drops pass below the release's only after ~3,500 iterations. The
   45-minute run (4,069 iterations; trained beside a CPU job, at 1.51 it/s where the solo 25-minute run ran at 1.52)
   drops less often on average (as often on one of the two evaluation seeds).
 - The pen: `pen_macmimic12k` anneals the policy's step and the collection noise over the last 4,000 of its 12,000
   iterations; without the anneal the drops stayed at 2-3x the release's. Each of three runs is scored at its last
   checkpoint, fixed in advance; all three drop less often and track the pen more closely than the release, with ~5 %
-  fewer clips per minute (the release spins slightly faster). The time shown, PEN_SOLO_WALL, is the 12,000 iterations
-  alone on the Mac.
+  fewer clips per minute (the release spins slightly faster). The time shown, PEN_SOLO_WALL, is the wall-clock time of
+  the 12,000 iterations, run alone on the Mac.
 - How Hand 2 got from 2.9 hours to 25 minutes and the pen from 2-3x the release's drops to 0.64x, with every variant
   that did not help: [docs/dex_hillclimb.md](docs/dex_hillclimb.md).
 - Everything is simulation; no policy here has run on a physical hand.

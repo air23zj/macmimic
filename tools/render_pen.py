@@ -2,7 +2,9 @@
 (the clip's pen pose at the current clip time) as a translucent ghost. The ghost sits on the real pen while the policy
 tracks well and drifts away when it does not. Modes are those of supermimic_mlx.dex.pen.sim: "play" (Dex-Supermimic's
 play config: no randomization or disturbances, true pen pose) and "trained" (the training task at the checkpoint's
-curriculum level, with the camera model, pushes and freezes).
+curriculum level, with the camera model and the randomization; pushes and freezes only above curriculum level 0, so
+none at the default --common_step). The ghost uses the model's nominal pen geometry, so in "trained" mode, where each
+world's pen length is randomized, its end boxes do not sit exactly on the real pen's.
 
     uv run python tools/render_pen.py --ckpt logs/dex/<run>/ckpt_008000 --mode play --seconds 20 --out pen.mp4
     uv run python tools/render_pen.py --upstream data/dex/upstream/model_hand2_pen_spin_8000_actor.npz --out pen.mp4
@@ -19,7 +21,6 @@ from supermimic_mlx.dex.networks import load_actor_checkpoint, load_upstream_act
 from supermimic_mlx.dex.pen.sim import PenEnv
 
 
-
 def _mat3(quat):
     m = np.zeros(9)
     mujoco.mju_quat2Mat(m, quat)
@@ -33,7 +34,7 @@ p.add_argument("--mode", default="play", choices=("play", "trained"))
 p.add_argument(
     "--common_step", type=int, default=20064,
     help="--mode trained: the run's per-world simulator step counter at the checkpoint (env.step_counter; in "
-         "train_log.csv the third column is step_counter * num_envs); any value >= 20,064 is curriculum level 0 (default)",
+         "train_log.csv the third column is step_counter * num_envs); any value up to 40,000 (the curriculum's start) is level 0 (default; the release: 20,064)",
 )
 p.add_argument("--seed", type=int, default=0, help="the evaluation seed (start frames, randomization, pushes)")
 p.add_argument("--world", type=int, default=0, help="which of --worlds to film")

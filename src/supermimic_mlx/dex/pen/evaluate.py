@@ -65,8 +65,8 @@ def main():
         type=int,
         default=20064,
         help="--mode trained: the run's per-world simulator step counter at the checkpoint (env.step_counter; in "
-        "train_log.csv the third column is step_counter * num_envs); any value >= 20,064 is curriculum level 0 "
-        "(the default; the release: 20,064)",
+        "train_log.csv the third column is step_counter * num_envs); any value up to 40,000 (the curriculum's start) is "
+        "level 0 (the default; the release: 20,064)",
     )
     a = p.parse_args()
     if a.upstream:

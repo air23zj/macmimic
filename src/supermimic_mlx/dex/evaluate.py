@@ -80,6 +80,8 @@ def main():
         run_args = os.path.join(os.path.dirname(a.ckpt.rstrip("/")), "args.json")
         task = json.load(open(run_args)).get("task") if os.path.exists(run_args) else None
     task = task or "hand2-reorient"
+    if task == "hand2-pen-spin":
+        p.error("a pen-spin run: use python -m supermimic_mlx.dex.pen.evaluate")
     if a.upstream:
         from .networks import load_upstream_actor
 

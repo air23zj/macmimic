@@ -164,9 +164,9 @@ checkpoint:
 - The headline is one run (seed 0), as Hand 2's; its last checkpoint (`ckpt_004069`) is the one in the video.
 - The 45-minute run trained beside a concurrent CPU job, so its wall time is not a clean solo timing (the hill-climb
   record reads it by iteration): 4,069 iterations at 1.51 it/s, where the solo 25-minute run ran at 1.52.
-- At 25 minutes Hand 1 does not yet match the release: more goals (+6-7 %), but about twice its drops. Hand 1's drops
+- At 25 minutes Hand 1 does not yet match the release: more goals (+6-7 %), but nearly twice its drops. Hand 1's drops
   fall with iterations and pass below the release's only after ~3,500 iterations; at 35 minutes (3,194) they are
-  still above it. The 45-minute checkpoint is the first with more goals on both evaluation seeds and fewer drops on
+  still above it. The 45-minute checkpoint is the first that also has fewer drops on
   average (lower on seed 0, equal on seed 1).
 - Two levers for the grip, one run each, not adopted: `--failure_clip 0.3` with the actor step falling 4x -> 1x over
   iterations 2,000-3,200 (35 minutes alone: 17.84 / 18.31 goals, 0.91 / 0.52 drops: the release's mean drops, still
@@ -200,7 +200,7 @@ pen pushes, fingertip bumps, joint freezes and reset noise, starts only at 40,00
 the release (20,064) nor these runs (30,064) reach it, so both train, and are evaluated here, without them.
 
 Port checks: the scene equals mjlab's compile field by field; all 8 reward terms, the terminations, the controller,
-the reference and the critic observation equal upstream's on a 16-world x 400-step dump (to 1.5e-5).
+the reference equal upstream's on a 16-world x 400-step dump (to 1.5e-5), and the critic observation too (to 1e-4).
 
 Evaluation: `python -m supermimic_mlx.dex.pen.evaluate --ckpt <ckpt> --mode trained play --seeds 0 1 2 3`, the
 protocol of Dex-Supermimic's pen evaluation in this simulator: 64 worlds x 2,000 control steps (40 s), the actor in
@@ -257,7 +257,8 @@ hand-in-cube world-model inputs or the staggered first episodes).
   runs above trained concurrently, three at once on the Mac: 5.8 h each.
 - The anneal is what brought the drops down. `pen_macmimic` for 8,000 iterations dropped the pen 2-3x as often as the
   release (two runs: 3.42 and 4.40 drops per world-minute, evaluation seeds 0 / 1, where the release scores 1.50), and
-  so did Dex-Supermimic's own recipe in this port (`pen_dexsupermimic`: 3.23 / 3.40); an independent audit found no
+  so did Dex-Supermimic's own recipe in this port (`pen_dexsupermimic` as first committed, before its precision layout
+  and hold-out starts: 3.23 / 3.40); an independent audit found no
   logic difference from upstream's training path. Two runs continued to 12,000 iterations at a constant step and noise
   reached ~2 (1.93 and 2.29); with the late anneal, the three runs above average 0.92.
 - The trainer's own checkpoint evaluations (its log and `eval.csv`) run the actor in bf16; they are not comparable with

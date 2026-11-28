@@ -120,12 +120,24 @@ This product includes software developed by:
   Copyright (c) 2015-2018, Matt Zucker
 ```
 
-The training code of the hand tasks (`learner.py`, `networks.py`, `buffer.py`, `sim.py`, `train.py`, `evaluate.py`,
-`kinematics.py`) is this repository's own (MIT), written from the method documented by
+The training code of the hand tasks (`dex/learner.py`, `networks.py`, `buffer.py`, `sim.py`, `train.py`, `evaluate.py`,
+`kinematics.py`, and `dex/pen/learner.py` and `dex/pen/evaluate.py`) is this repository's own (MIT), written from the method documented by
 [Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic); no code of Dex-Supermimic is included (its
 repository carries no license). The Wuji Hand models ([wuji-description](https://github.com/wuji-technology/wuji-description),
 MIT, Copyright (c) 2025 Wuji Technology) and Wuji's cube, pen and jig assets (Apache-2.0) are downloaded by
-`tools/download_dex_assets.sh` and are not redistributed here. Dex-Supermimic's released checkpoints, used for local
+`tools/download_dex_assets.sh` and are not redistributed here.
+
+### Pen spin (src/supermimic_mlx/dex/pen/)
+
+`clips.py`, `camera.py`, `task.py` and `events.py` port the pen-spin task of wuji-mjlab (commit 5fcc711, Apache-2.0,
+Copyright 2026 Wuji Technology Co., Ltd.; NOTICE above), and `sim.py` there is this repository's environment around that
+task, which carries the same Apache-2.0 header and states its modifications (`pen/learner.py` and `pen/evaluate.py` are
+this repository's own, MIT). Wuji's pen-spin clips (the retargeted pen trajectories, from the
+`pen_spin/data/rawdata/clips/` folder of the wuji-mjlab release v2026.10.22 asset zip) ship with no license text. They
+are downloaded and sha256-verified by `tools/download_dex_assets.sh`, and are neither committed nor redistributed here.
+`docs/assets/pen.mp4` and `docs/assets/pen_poster.jpg` show a policy trained on them following one of the clips (the
+translucent reference pen), which is a rendering of the clip's pen motion. Dex-Supermimic's pen method is followed
+from its documentation only; none of its code is included. Dex-Supermimic's released checkpoints, used for local
 checks (`tools/convert_dex_checkpoint.py`), are not redistributed either.
 
 ## Dependencies and data

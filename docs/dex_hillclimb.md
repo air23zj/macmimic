@@ -1101,7 +1101,7 @@ the Hand 2 recipe unchanged.
 - RESULT h1_m25_s0 (Hand 2's macmimic25 unchanged, seed 0, alone on the M4 Pro): stopped at it 2,276 after 25.0 min
   (1.52 it/s, faster than Hand 2's 1.46: 21 bodies instead of 28). Reference eval (64 x 2,000, seeds 0 / 1): 14.74 /
   14.93 goals, 1.38 / 1.10 drops per world-minute vs the release in this simulator 13.9 / 13.9 goals, 0.82 / 0.59
-  drops: more goals (+6-7 %), about twice the drops. Quick evals: drops ~1.2-1.5 from it 1,500 on while goals rise
+  drops: more goals (+6-7 %), nearly twice the drops. Quick evals: drops ~1.2-1.5 from it 1,500 on while goals rise
   (9.2 -> 12.7 -> 13.7 at 1,500 / 2,000 / 2,276).
 - Hypothesis: Hand 1 (actuators ~3x weaker than Hand 2's) needs more iterations to learn a secure grip; the release
   trained 8,000 iterations with 2,048 worlds. Test: the same recipe for 45 min (h1_m25_long_s0; timings skewed by a
@@ -1130,7 +1130,7 @@ the Hand 2 recipe unchanged.
 
 Ported in `supermimic_mlx.dex.pen` (plan: docs/superpowers/plans/2026-11-26-pen-spin.md). Port checks so far: the scene
 equals mjlab's compile field by field; all 8 reward terms, the terminations, the controller (with freezes), the
-reference and the critic observation equal upstream's on a 16-world x 400-step dump (<= 1.5e-5); the released pen
+reference equal upstream's on a 16-world x 400-step dump (<= 1.5e-5), and the critic observation (<= 1e-4); the released pen
 actor in this simulator (64 worlds x 2,000 steps, seeds 0 / 1, means; upstream's evaluator in brackets):
 
 | Mode | Clips completed / world-min | Drops / world-min | Completed | Position | Shaft | Reward / step |

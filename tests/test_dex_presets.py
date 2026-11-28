@@ -75,3 +75,93 @@ def test_defaults_without_task_or_preset_stay_the_reorient_recipe():
 def test_a_pen_preset_alone_still_works():
     a = parse(["--preset", "pen_macmimic"])
     assert a.task == "hand2-pen-spin" and a.preset == "pen_macmimic"
+
+
+def test_pen_presets():
+    """pen_dexsupermimic: Dex-Supermimic's pen recipe (its reorient hyperparameters on 2,048 worlds, Adam everywhere,
+    the 4x imagined velocity noise). pen_macmimic: macmimic30's levers that carry over (no cube symmetry, no hand-in-cube
+    world-model inputs, no staggered starts) on 1,024 worlds, the simulator's velocity noise. Both: recipe 03, the
+    termination head from iteration 800, the upstream evaluation's 2,000 steps."""
+    a = parse(["--preset", "pen_dexsupermimic"])
+    want = dict(task="hand2-pen-spin", num_envs=2048, wm_hidden="2048,2048,2048", wm_batches=10, wm_opt="adam",
+                wm_lr_mult=1.0, utd=0.4, horizon=32, pi_batch=1024, pi_opt="adam", pi_lr_mult=1.0, pi_ema=0.0,
+                action_noise=0.1, imag_vel_noise_4x=True, iterations=8000, overlap=False, head_true_memory="recorded")  # fmt: skip
+    for k, v in want.items():
+        assert getattr(a, k) == v, k
+    b = parse(["--preset", "pen_macmimic"])
+    want = dict(task="hand2-pen-spin", num_envs=1024, wm_hidden="768,768,768", wm_batches=6, wm_opt="muon",
+                wm_lr_mult=8.0, wm_only_iters=0, pi_batch=2048, action_noise=0.5, pi_lr_mult=4.0, pi_ema=0.99,
+                overlap=True, critic_rows=8192, precision="bf16", ln_bf16=True, fk_grad="analytic",
+                head_true_memory="next", imag_vel_noise_4x=False, wm_cube_sym=False, wm_hand_geom=False,
+                wm_hand_sdf=False, stagger_starts=False)  # fmt: skip
+    for k, v in want.items():
+        assert getattr(b, k) == v, k
+    for p in (a, b):
+        assert p.recipe == "03" and p.eval_steps == 2000
+        assert p.wm_only_iters + p.failure_warmup_iters == 800  # the trainer's switch iteration
+
+
+REORIENT_ONLY = [["--wm_cube_sym"], ["--imag_goal_frac", "0.25"], ["--wm_gravity"], ["--wm_hand_geom"], ["--wm_hand_sdf"],
+                 ["--wm_hand_vel"], ["--wm_geom_reuse_fk"], ["--wm_geom_sg"], ["--wm_kin_prior"], ["--stagger_starts"],
+                 ["--imag_obs_noise", "no_outliers"], ["--exact_com"], ["--release_layout"], ["--hard_task"]]  # fmt: skip
+
+
+def _error(capsys) -> str:
+    """argparse's error line (the usage line before it names every flag)."""
+    line = capsys.readouterr().err.strip().splitlines()[-1]
+    assert " error: " in line, line
+    return line
+
+
+@pytest.mark.parametrize("flag", REORIENT_ONLY, ids=lambda f: f[0])
+def test_reorient_options_rejected_for_the_pen(flag, capsys):
+    with pytest.raises(SystemExit):
+        parse(["--preset", "pen_macmimic", *flag])
+    assert " ".join(flag if flag[0] == "--imag_obs_noise" else flag[:1]) in _error(capsys)
+
+
+def test_task_presets_and_options_are_checked(capsys):
+    """A reorient preset's cube options on the pen, a pen preset or a pen option on a reorient task: errors."""
+    for argv, name in ((["--task", "hand2-pen-spin", "--preset", "macmimic25"], "pen presets"),
+                       (["--preset", "pen_macmimic", "--task", "hand2-reorient"], "--preset pen_macmimic"),
+                       (["--imag_vel_noise_4x"], "--imag_vel_noise_4x"), (["--task", "hand1-reorient", "--recipe", "03"], "--recipe")):  # fmt: skip
+        with pytest.raises(SystemExit):
+            parse(argv)
+        assert name in _error(capsys), argv
+    parse(["--task", "hand2-pen-spin", "--preset", "pen_macmimic", "--imag_obs_noise", "off"])  # nothing cube-specific
+
+
+# parse(["--preset", "macmimic25"]) before the pen task (81686f2), plus the options added since (the pen's and the general ones) at their defaults
+DEFAULTS_81686F2 = {
+    "preset": "dexsupermimic", "task": "hand2-reorient", "log_dir": "logs/dex/run", "seed": 0, "num_envs": 1024,
+    "iterations": 8000, "max_hours": None, "init_from": None, "init_parts": "wm,fail", "stop_after": None,
+    "buffer_steps": 1000, "warmup_steps": 64, "utd": 0.4, "wm_hidden": "2048,2048,2048", "wm_batches": 10,
+    "wm_batch": 2048, "wm_window": 8, "wm_failure_frac": 0.25, "wm_failure_horizon": 16, "wm_only_iters": 500,
+    "failure_warmup_iters": 300, "wm_lr_mult": 1.0, "pi_lr_mult": 1.0, "critic_lr_mult": 1.0, "pi_lr_end_mult": None,
+    "pi_lr_decay_from": 0, "pi_lr_decay_to": 1, "imag_obs_noise": "full", "pi_batch": 1024, "fk_grad": "autodiff",
+    "imag_goal_frac": 0.0, "imag_goal_max": 1.0, "pi_steps": 1, "failure_clip": 0.1, "act_grad_clip": 0.0,
+    "horizon": 32, "pi_lam": 1.0, "critic_epochs": 5, "critic_minibatches": 4, "critic_rows": 0, "lr": 0.0002,
+    "lr_decay_iters": 250000, "lr_final_ratio": 0.03, "action_noise": 0.1, "action_noise_spread": 0.0,
+    "action_noise_rho": 0.0, "action_noise_end": None, "action_noise_decay_to": 1, "late_from": 0,
+    "late_pi_batch": None, "late_wm_batches": None, "late_critic_epochs": None, "late_head_every": None, "pi_ema": 0.0,
+    "pi_opt": "adam", "pi_muon_scale": 0.2, "pi_beta1": 0.9, "pi_beta2": 0.95, "wm_opt": "adam", "start_recent": 0,
+    "wm_hand_geom": False, "wm_geom_reuse_fk": False, "wm_hand_sdf": False, "wm_hand_vel": False,
+    "wm_kin_prior": False, "wm_geom_sg": False, "head_every": 1, "stagger_starts": False, "wm_gravity": False,
+    "wm_cube_sym": False, "wm_wd": 0.0, "precision": "auto", "ln_bf16": False, "hard_task": False, "exact_com": False,
+    "release_layout": False, "head_true_memory": "recorded", "holdout_every": 50, "log_every": 50, "ckpt_every": 500,
+    "eval_envs": 64, "eval_steps": 1500, "keep_all_ckpts": False, "profile": False, "overlap": False,
+    "sim_threads": None,
+}  # fmt: skip
+MACMIMIC25_81686F2 = {
+    "preset": "macmimic25", "wm_hidden": "768,768,768", "wm_batches": 6, "wm_only_iters": 0, "wm_lr_mult": 8.0,
+    "pi_lr_mult": 4.0, "pi_batch": 2048, "fk_grad": "analytic", "critic_rows": 8192, "action_noise": 0.5,
+    "pi_ema": 0.99, "wm_opt": "muon", "wm_hand_geom": True, "wm_hand_sdf": True, "stagger_starts": True,
+    "wm_cube_sym": True, "precision": "bf16", "ln_bf16": True, "head_true_memory": "next", "overlap": True,
+}  # fmt: skip
+ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
+            "action_noise_decay_from": 0}
+
+
+def test_reorient_presets_unchanged():
+    assert vars(parse(["--preset", "macmimic25"])) == DEFAULTS_81686F2 | MACMIMIC25_81686F2 | ADDED_SINCE_81686F2
+    assert vars(parse([])) == DEFAULTS_81686F2 | ADDED_SINCE_81686F2

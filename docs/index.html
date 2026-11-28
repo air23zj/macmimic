@@ -3,18 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MacMimic: a humanoid in 22 minutes and a robot hand in 25, trained on a MacBook</title>
-<meta name="description" content="MacMimic trains robot policies with world-model reinforcement learning on Apple silicon: MuJoCo on the CPU, MLX on the GPU. Whole-body control: a simulated Unitree G1 humanoid tracks 40 motions in 22 minutes, 2x faster than a BlinkMimic port on the same Mac. Dexterous manipulation: a Wuji robot hand turns a cube to any orientation in 25 minutes, ahead of Dex-Supermimic's released policy. Open source, MIT.">
+<title>MacMimic: a humanoid, a cube and a pen, trained on a MacBook</title>
+<meta name="description" content="MacMimic trains robot policies with world-model reinforcement learning on Apple silicon: MuJoCo on the CPU, MLX on the GPU. Whole-body control: a simulated Unitree G1 humanoid tracks 40 motions in 22 minutes, 2x faster than a BlinkMimic port on the same Mac. Dexterous manipulation: a Wuji robot hand turns a cube to any orientation in 25 minutes (45 for the other hand) and learns to spin a pen, ahead of Dex-Supermimic's released policies. Open source, MIT.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="MacMimic: a humanoid learns 40 motions in 22 minutes, a robot hand learns to turn a cube in 25, on a MacBook">
-<meta property="og:description" content="Whole-body control and dexterous manipulation, trained end to end on Apple silicon with MLX and MuJoCo. No CUDA, no cloud. Open source.">
+<meta property="og:title" content="MacMimic: a humanoid learns 40 motions in 22 minutes, a robot hand turns a cube in 25 and spins a pen, on a MacBook">
+<meta property="og:description" content="Whole-body control, and three hand tasks (two cubes, a pen), trained end to end on Apple silicon with MLX and MuJoCo. No CUDA, no cloud. Open source.">
 <meta property="og:url" content="https://air23zj.github.io/macmimic/">
 <meta property="og:image" content="https://air23zj.github.io/macmimic/assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="MacMimic: a humanoid learns 40 motions in 22 minutes, a robot hand learns to turn a cube in 25, on a MacBook">
-<meta name="twitter:description" content="Whole-body control and dexterous manipulation, trained end to end on Apple silicon with MLX and MuJoCo. Open source.">
+<meta name="twitter:title" content="MacMimic: a humanoid learns 40 motions in 22 minutes, a robot hand turns a cube in 25 and spins a pen, on a MacBook">
+<meta name="twitter:description" content="Whole-body control, and three hand tasks (two cubes, a pen), trained end to end on Apple silicon with MLX and MuJoCo. Open source.">
 <meta name="twitter:image" content="https://air23zj.github.io/macmimic/assets/og.png">
 <meta name="theme-color" content="#e6e7e9">
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
@@ -650,7 +650,7 @@
               <text class="val" x="577" y="47">18.6</text>
               <text class="val" x="676" y="47" text-anchor="middle">0.6</text>
             </g>
-            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,276 iterations)&lt;br&gt;goals 14.74 / 14.93, drops 1.38 / 1.10 per minute: more goals than the released policy, about twice its drops">
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,276 iterations)&lt;br&gt;goals 14.74 / 14.93, drops 1.38 / 1.10 per minute: more goals than the released policy, nearly twice its drops">
               <rect class="hit" x="0" y="80" width="720" height="44" fill="transparent" rx="6"/>
               <text class="name" x="0" y="100">MacMimic, 25 min</text>
               <text class="sub" x="0" y="117">one run</text>
@@ -693,7 +693,7 @@
               <text class="val" x="248" y="43">18.6</text>
               <text class="val" x="322" y="43" text-anchor="middle">0.6</text>
             </g>
-            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,276 iterations)&lt;br&gt;goals 14.74 / 14.93, drops 1.38 / 1.10 per minute: more goals than the released policy, about twice its drops">
+            <g class="row" tabindex="0" data-tip="&lt;b&gt;MacMimic&lt;/b&gt;, &lt;code&gt;--preset macmimic25&lt;/code&gt;, one run&lt;br&gt;25.0 min on the MacBook (2,276 iterations)&lt;br&gt;goals 14.74 / 14.93, drops 1.38 / 1.10 per minute: more goals than the released policy, nearly twice its drops">
               <rect class="hit" x="-4" y="62" width="344" height="58" fill="transparent" rx="6"/>
               <text class="name" x="0" y="79">MacMimic, 25 min <tspan class="sub">one run</tspan></text>
               <path d="M0 90 H188 Q192 90 192 94 V106 Q192 110 188 110 H0 Z" fill="#3987e5" fill-opacity="0.6"/>
@@ -716,7 +716,7 @@
       </figure>
       <p class="after">After 45 minutes, 34% more goals per minute than the released policy and fewer drops on average
         (0.52 and 0.59 per minute on the two evaluation seeds, against 0.82 and 0.59). After 25 minutes it already
-        reaches more goals, but drops the cube about twice as often.</p>
+        reaches more goals, but drops the cube nearly twice as often.</p>
 
       <h3 id="pen">Hand 2 spins a pen: PEN_SOLO_WALL</h3>
       <p>Hand 2 spins a 25 cm pen along 9 of Wuji's recordings of human pen spinning, retargeted to the hand, and is
@@ -856,7 +856,7 @@
           clean solo timing (it ran 1.51 iterations per second; the solo 25-minute run, 1.52).</li>
         <li>The pen's numbers are means of three runs, each scored at its last checkpoint (12,000 iterations), chosen
           before any result came in; all three drop the pen less often and track it more closely than the released
-          policy. Its time, PEN_SOLO_WALL, is the 12,000 iterations alone on the Mac. Neither pen policy trained or was
+          policy. Its time, PEN_SOLO_WALL, is the wall-clock time of the 12,000 iterations, run alone on the Mac. Neither pen policy trained or was
           scored with the pushes and joint freezes that the task's curriculum adds later.</li>
         <li>Everything here is simulation. No policy has been run on a physical hand.</li>
       </ul>

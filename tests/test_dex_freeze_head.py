@@ -8,8 +8,16 @@ import pytest
 from mlx.utils import tree_flatten
 
 from supermimic_mlx.checkpoint import load_tree
+from supermimic_mlx.dex import assets
+from supermimic_mlx.dex.pen.clips import PEN_DIR
 from tests.test_dex_norms import _window, learner, setup  # noqa: F401
 from tests.test_dex_pen_train import TINY, _run
+
+pytestmark = pytest.mark.skipif(  # the hand scene (the norms fixtures) and the pen clips (the runs)
+    not (assets.WUJI_HAND2_DESCRIPTION_DIR / "mjcf" / "right.xml").exists()
+    or not (PEN_DIR / "clips" / "03_continuous_multi_axis" / "index.json").exists(),
+    reason="the Wuji hand assets or the pen-spin clips are missing: run tools/download_dex_assets.sh first",
+)
 
 NORM_IN = ("x", "x1", "u", "m", "aux", "action", "c", "contact")
 
