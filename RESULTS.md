@@ -223,7 +223,7 @@ is noisy.
 | Policy | Training on the M4 Pro | Clips / world-min | Drops / world-min | Position | Shaft | Play completed |
 |---|---|---|---|---|---|---|
 | Dex-Supermimic's released pen policy | (NVIDIA GPU) | 4.26 | 1.44 | 1.16 cm | 8.2 deg | 85 % |
-| **`--preset pen_macmimic12k`, mean of 3 runs** | **PEN_SOLO_WALL** (12,000 iterations) | **4.04** | **0.92** | **0.87 cm** | **6.1 deg** | **95 %** |
+| **`--preset pen_macmimic12k`, mean of 3 runs** | **2.1 h** (12,000 iterations) | **4.04** | **0.92** | **0.87 cm** | **6.1 deg** | **95 %** |
 
 Against the release: 0.64x its drops (about a third fewer) and closer tracking of the reference pen, ~5 % fewer clips
 per minute (the release spins slightly faster), and play at or above the release's in every run. Per run, at the
@@ -253,8 +253,11 @@ updates and 2,048 imagined starts per iteration, collection noise 0.5, a 4x acto
 learner overlapped with the simulator, bf16 and the kinematics kernel, on 1,024 worlds (not the cube's symmetry, its
 hand-in-cube world-model inputs or the staggered first episodes).
 
-- Training time: PEN_SOLO_WALL for the 12,000 iterations alone on the Mac (a separate timing run of seed 0). The three
-  runs above trained concurrently, three at once on the Mac: 5.8 h each.
+- Training time: 2.1 h (124.9 min at 1.59 iterations per second, the checkpoints' own evaluations not counted, as for
+  the cube's 25 minutes) for the 12,000 iterations alone on the Mac. The timed run is seed 0 re-run alone on the M4 Pro;
+  training is deterministic, and its train log and `ckpt_012000` are byte-identical to `pen_m12k_s0`'s, so the time
+  belongs to the evaluated seed-0 run and to the video's policy. The Mac was otherwise not idle (other processes, not
+  training). The three evaluated runs trained concurrently, three at once on the Mac: 5.8 h each.
 - The anneal is what brought the drops down. `pen_macmimic` for 8,000 iterations dropped the pen 2-3x as often as the
   release (two runs: 3.42 and 4.40 drops per world-minute, evaluation seeds 0 / 1, where the release scores 1.50), and
   so did Dex-Supermimic's own recipe in this port (`pen_dexsupermimic` as first committed, before its precision layout
@@ -263,7 +266,21 @@ hand-in-cube world-model inputs or the staggered first episodes).
   reached ~2 (1.93 and 2.29); with the late anneal, the three runs above average 0.92.
 - The trainer's own checkpoint evaluations (its log and `eval.csv`) run the actor in bf16; they are not comparable with
   these fp32 reference evaluations and are not reported.
-- Neither policy trained with the curriculum's pushes, bumps or joint freezes, and this comparison does not test them.
+- Neither policy trained with the curriculum's pushes, bumps or joint freezes, and the bar above does not test them;
+  the `final` mode below does.
+
+`final` mode, reported and not part of the bar: curriculum level 1 (wrenches on the pen, bumps, joint freezes, reset
+noise), which neither policy met in training; 64 worlds x 2,000 steps, evaluation seeds 0-3
+(`python -m supermimic_mlx.dex.pen.evaluate --ckpt <ckpt> --mode final --seeds 0 1 2 3`). Under disturbances neither saw,
+our policies drop the pen about half as often as the release.
+
+| Policy | Clips / world-min | Drops / world-min | Completed | Position | Shaft |
+|---|---|---|---|---|---|
+| Dex-Supermimic's released pen policy | 3.29 | 6.85 | 32 % | 1.35 cm | 10.6 deg |
+| `pen_macmimic12k` seed 0 | 4.01 | 3.06 | 57 % | 1.00 cm | 7.6 deg |
+| `pen_macmimic12k` seed 1 | 4.21 | 2.38 | 64 % | 0.97 cm | 7.4 deg |
+| `pen_macmimic12k` seed 2 | 3.57 | 4.42 | 45 % | 1.01 cm | 8.4 deg |
+| **`pen_macmimic12k`, mean of 3 runs** | **3.93** | **3.29** | **55 %** | **0.99 cm** | **7.8 deg** |
 - The pen-spin clips are Wuji's: `tools/download_dex_assets.sh` downloads them from wuji-mjlab's release assets and
   checks each against its sha256. This repository does not include or redistribute them.
 - Everything is simulation; no policy here has run on a physical hand.

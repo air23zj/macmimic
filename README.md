@@ -11,7 +11,7 @@ and tuned for a Mac.
 
 New: dexterous manipulation. On the same Mac, simulated Wuji robot hands learn Dex-Supermimic's three in-hand tasks:
 Hand 2 turns a cube to any orientation in 25 minutes and Hand 1 in 45, both with more goals per minute than
-Dex-Supermimic's released policies and fewer drops on average, and Hand 2 learns to spin a pen in PEN_SOLO_WALL,
+Dex-Supermimic's released policies and fewer drops on average, and Hand 2 learns to spin a pen in 2.1 h,
 dropping it about a third less often than the release ([below](#dexterous-manipulation-three-wuji-hand-tasks)).
 
 [Project page](https://air23zj.github.io/macmimic/) · [Results](RESULTS.md) ·
@@ -44,7 +44,7 @@ held for three checkpoints in a row.
 
 **The same Mac trains simulated Wuji robot hands on Dex-Supermimic's three in-hand tasks, and each policy drops its
 cube or pen less often, on average, than Dex-Supermimic's released policy for that task: Hand 2 turns a cube to any
-target orientation in 25 minutes, Hand 1 in 45, and Hand 2 learns to spin a pen in PEN_SOLO_WALL.** The tasks and
+target orientation in 25 minutes, Hand 1 in 45, and Hand 2 learns to spin a pen in 2.1 h.** The tasks and
 method are [Dex-Supermimic](https://github.com/CumulusAlpha/Dex-Supermimic)'s (SuperMimic's world-model learning
 applied to in-hand manipulation); `supermimic_mlx/dex/` is this repository's own MLX implementation of them on CPU
 MuJoCo, with the task definitions of Wuji's [wuji-mjlab](https://github.com/wuji-technology/wuji-mjlab). Videos of all
@@ -62,7 +62,7 @@ three: [project page](https://air23zj.github.io/macmimic/#hand).
 | Pen spin (Hand 2) | Training | Clips / world-min | Drops / world-min | Position / shaft error | Play completed |
 |---|---|---|---|---|---|
 | Dex-Supermimic's released policy | 8,000 iterations, NVIDIA GPU | 4.26 | 1.44 | 1.16 cm / 8.2 deg | 85 % |
-| `pen_macmimic12k` (this repository), mean of 3 runs | **PEN_SOLO_WALL**, M4 Pro | 4.04 | **0.92** | **0.87 cm / 6.1 deg** | **95 %** |
+| `pen_macmimic12k` (this repository), mean of 3 runs | **2.1 h**, M4 Pro | 4.04 | **0.92** | **0.87 cm / 6.1 deg** | **95 %** |
 
 - In each task both policies are scored by the same evaluator in this simulator, and the released policies score
   about the same in Dex-Supermimic's own evaluator. The cube: Dex-Supermimic's protocol, 64 worlds x 40 s at the final
@@ -81,8 +81,8 @@ three: [project page](https://air23zj.github.io/macmimic/#hand).
 - The pen: `pen_macmimic12k` anneals the policy's step and the collection noise over the last 4,000 of its 12,000
   iterations; without the anneal the drops stayed at 2-3x the release's. Each of three runs is scored at its last
   checkpoint, fixed in advance; all three drop less often and track the pen more closely than the release, with ~5 %
-  fewer clips per minute (the release spins slightly faster). The time shown, PEN_SOLO_WALL, is the wall-clock time of
-  the 12,000 iterations, run alone on the Mac.
+  fewer clips per minute (the release spins slightly faster). The time shown, 2.1 h, is the wall-clock time of
+  the 12,000 iterations, run alone on the Mac; that run is seed 0 repeated and reproduces the evaluated seed-0 run exactly.
 - How Hand 2 got from 2.9 hours to 25 minutes and the pen from 2-3x the release's drops to 0.64x, with every variant
   that did not help: [docs/dex_hillclimb.md](docs/dex_hillclimb.md).
 - Everything is simulation; no policy here has run on a physical hand.

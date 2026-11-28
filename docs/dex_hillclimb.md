@@ -1384,7 +1384,7 @@ and 1.50 drops per world-minute (upstream's evaluator 3.86 / 1.73), play 85 % co
   >= 83 %) on the first try, and match the continuation test (pen_mdec_s0 +4,000: 3.94 / 0.86 / 100 %). Against the
   release in the same protocol (4.26 clips, 1.44 drops, play 85 %): ~0.55x the drops, 3 % / 8 % fewer clips (the
   release spins slightly faster), all 9 play clips on every seed. Wall time with 3 runs sharing the Mac: 5.83 h
-  (349.6 min, 0.50 it/s); solo timing still to measure.
+  (349.6 min, 0.50 it/s); solo timing below (2.1 h).
 - RESULT the third seed, pen_m12k_s2 (same protocol): 10,000 4.02 clips, 2.12 drops, play 51 %; 11,000 3.94 / 2.21,
   play 100 %; **12,000 4.07 clips, 1.13 drops, position 0.90 cm, shaft 6.5 deg, play 85 %** [82 / 88 / 83 / 86].
   Meets every bar too: 3 of 3 from-scratch runs pass at the pre-registered checkpoint. Mean of the three final
@@ -1393,3 +1393,22 @@ and 1.50 drops per world-minute (upstream's evaluator 3.86 / 1.73), play 85 % co
   through the anneal) the three read 1.44-2.12 drops and play 51-85 %; by 12,000, 0.79-1.13 and 85-100 %.
 - Video: tools/render_pen.py --ckpt logs/dex/pen_m12k_s0/ckpt_012000 --mode play --seconds 20 --crf 26 (world 0,
   1.92 MB, mean position error 0.71 cm, no episode ended); frames checked.
+- RESULT solo wall time: pen_m12k_solo_s0 = pen_m12k_s0 re-run alone on the M4 Pro (seed 0, `--task hand2-pen-spin
+  --preset pen_macmimic12k`, 2026-11-27 22:53 -> 01:05; other users' jobs, not ours, were also on the Mac): **124.9 min
+  (2.1 h) of training for 12,000 iterations, 1.59 it/s** (the checkpoints' own evaluations not counted, as for the cube;
+  132 min elapsed with them). The run is deterministic: its train_log rows equal pen_m12k_s0's to the last digit and
+  its ckpt_012000.safetensors is byte-identical, so the timed run IS the evaluated seed-0 run (4.13 clips, 0.79 drops,
+  play 100 %) and the video's policy. Three runs sharing the Mac took 5.83 h each (0.57 it/s on average): each run 2.8x slower,
+  but the three finished sooner together than one after another would (3 x 2.1 = 6.2 h).
+- RESULT `final` mode (curriculum level 1: wrenches, bumps, freezes, reset noise, which neither policy met in
+  training; reported, not gated; 64 worlds x 2,000 steps, seeds 0-3, logs/dex/ref_eval/*_final.jsonl):
+  | policy | clips | drops | completed | position | shaft |
+  |---|---|---|---|---|---|
+  | released | 3.29 | 6.85 | 32 % | 1.35 cm | 10.6 deg |
+  | ours s0, 12,000 | 4.01 | 3.06 | 57 % | 1.00 cm | 7.6 deg |
+  | ours s1, 12,000 | 4.21 | 2.38 | 64 % | 0.97 cm | 7.4 deg |
+  | ours s2, 12,000 | 3.57 | 4.42 | 45 % | 1.01 cm | 8.4 deg |
+  | ours, mean of 3 | 3.93 | 3.29 | 55 % | 0.99 cm | 7.8 deg |
+  The release's numbers match the spec's upstream evaluator values (3.38 / 3.49 clips, 7.17 / 7.73 drops, 32 / 31 %,
+  seeds 0 / 1). Under disturbances neither saw, ours drops the pen half as often (0.48x) and completes 1.7x the share
+  of clips: the anneal's steadier grip carries over to the harder setting.

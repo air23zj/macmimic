@@ -508,7 +508,7 @@
           </div>
           <figcaption>
             <a class="tile-name" href="#pen">Hand 2 spins a pen</a>
-            <p>After 12,000 iterations (PEN_SOLO_WALL), shown without the training's randomization. The translucent
+            <p>After 12,000 iterations (2.1 hours), shown without the training's randomization. The translucent
               green pen replays the recorded human spin the hand follows.</p>
           </figcaption>
         </figure>
@@ -718,7 +718,7 @@
         (0.52 and 0.59 per minute on the two evaluation seeds, against 0.82 and 0.59). After 25 minutes it already
         reaches more goals, but drops the cube nearly twice as often.</p>
 
-      <h3 id="pen">Hand 2 spins a pen: PEN_SOLO_WALL</h3>
+      <h3 id="pen">Hand 2 spins a pen: 2.1 hours</h3>
       <p>Hand 2 spins a 25 cm pen along 9 of Wuji's recordings of human pen spinning, retargeted to the hand, and is
         scored on how closely its pen follows the recorded one at every step. A clip is completed if the pen stays within
         5 cm and 60&deg; of it to the end; otherwise the pen counts as dropped. In training the physical parameters are
@@ -856,8 +856,9 @@
           clean solo timing (it ran 1.51 iterations per second; the solo 25-minute run, 1.52).</li>
         <li>The pen's numbers are means of three runs, each scored at its last checkpoint (12,000 iterations), chosen
           before any result came in; all three drop the pen less often and track it more closely than the released
-          policy. Its time, PEN_SOLO_WALL, is the wall-clock time of the 12,000 iterations, run alone on the Mac. Neither pen policy trained or was
-          scored with the pushes and joint freezes that the task's curriculum adds later.</li>
+          policy. Its time, 2.1 h, is the wall-clock time of the 12,000 iterations, run alone on the Mac. Neither pen policy trained with the
+          pushes and joint freezes that the task's curriculum adds later; scored under them, ours drop the pen about half as often as
+          the release (RESULTS.md).</li>
         <li>Everything here is simulation. No policy has been run on a physical hand.</li>
       </ul>
     </section>
@@ -900,7 +901,7 @@ uv run python -m supermimic_mlx.dex.train \
   --task hand2-pen-spin --preset pen_macmimic12k \
   --log_dir logs/dex/pen_s0</code></pre>
           <p>Trains Hand 2 for exactly 25 minutes (<code>--max_hours 0.4167</code>), Hand 1 for 45, and the pen for 12,000
-            iterations (PEN_SOLO_WALL on an M4 Pro), with Wuji's hand models, cube, pen and pen-spin clips.
+            iterations (2.1 h on an M4 Pro), with Wuji's hand models, cube, pen and pen-spin clips.
             <code>supermimic_mlx.dex.evaluate</code> and <code>supermimic_mlx.dex.pen.evaluate</code> score checkpoints as
             in the charts above; <code>tools/render_dex.py</code> and <code>tools/render_pen.py</code> render videos.</p>
         </div>
