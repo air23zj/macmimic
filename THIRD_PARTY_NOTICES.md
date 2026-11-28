@@ -142,17 +142,20 @@ checks (`tools/convert_dex_checkpoint.py`), are not redistributed either.
 
 ## super-gpc (src/supermimic_mlx/gpc/, motion.py, mdp.py, FSQ policy in networks.py)
 
-`gpc/tokens.py`, `fsq` and the FSQ option of `Policy` in `networks.py`, `MotionLib.goal_aligned` in `motion.py`, and
-the proprioception-only observation and `MDP.goal` in `mdp.py` port parts of
+`gpc/tokens.py`, the Stage 2 files `gpc/prior.py`, `gpc/stage2.py`, `gpc/quality.py` and `gpc/evaluate_prior.py`,
+`fsq` and the FSQ option of `Policy` in `networks.py`, `MotionLib.goal_aligned` in `motion.py`, and the
+proprioception-only observation and `MDP.goal` in `mdp.py` port parts of
 [super-gpc](https://github.com/DollhouseRobotics/super-gpc) (Dollhouse Robotics, commit b5639f0, Apache-2.0): the
-finite-scalar-quantized tracker (`src/super_gpc/rl/networks.py`), the token packing (`src/super_gpc/rl/prior.py`), the
-code statistics (`src/super_gpc/tasks/tracking/rl/stage2.py`), the robot-relative reference window
-(`encoder_features` in `src/super_gpc/tasks/tracking/mdp/observations.py`) and the proprioceptive observation
-(`actor_observation`, same file). The ported files say in their docstrings which source they follow and what changed
-(torch to MLX and NumPy). The repository's LICENSE is the unfilled Apache-2.0
-text and names no copyright holder (its README says "Apache License 2.0" and describes the code as Dollhouse Robotics'
-training code), and it ships no NOTICE file, so there is no notice to reproduce under section
-4(d).
+finite-scalar-quantized tracker (`src/super_gpc/rl/networks.py`), the token packing and the code prior
+(`src/super_gpc/rl/prior.py`), the code statistics, the Stage 2 trainer and its held-out evaluation
+(`src/super_gpc/tasks/tracking/rl/stage2.py`, `stage2_cfg.py`), the closed-loop quality protocol and its metrics
+(`src/super_gpc/tasks/tracking/rl/stage2_quality.py`, `src/super_gpc/scripts/evaluate_stage2_quality.py`), the
+evaluation clip choice (`evaluation_clips` in `src/super_gpc/tasks/tracking/rl/stage1.py`), the robot-relative
+reference window (`encoder_features` in `src/super_gpc/tasks/tracking/mdp/observations.py`) and the proprioceptive
+observation (`actor_observation`, same file). The ported files say in their docstrings which source they follow and
+what changed (torch to MLX, NumPy and MacMimic's CPU MuJoCo simulator). The repository's LICENSE is the unfilled
+Apache-2.0 text and names no copyright holder (its README says "Apache License 2.0" and describes the code as Dollhouse
+Robotics' training code), and it ships no NOTICE file, so there is no notice to reproduce under section 4(d).
 
 ## Dependencies and data
 

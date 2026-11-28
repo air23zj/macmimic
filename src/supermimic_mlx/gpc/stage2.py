@@ -11,23 +11,23 @@ minibatch, then the label-smoothed cross-entropy of the 4 positions is minimized
 Collection and training run one after the other.
 
 Ported from super-gpc (https://github.com/DollhouseRobotics/super-gpc, commit b5639f0, Apache-2.0): ``load_teacher``,
-``Collector`` and ``Stage2Trainer`` (``collect``, ``optimize``, ``train_iteration``, the checkpoint and resume state)
-from ``src/super_gpc/tasks/tracking/rl/stage2.py``, the settings of ``Stage2Cfg`` from
-``src/super_gpc/tasks/tracking/rl/stage2_cfg.py``. Changes: torch to MLX and MacMimic's CPU MuJoCo simulator; the
-teacher is a MacMimic Stage 1 checkpoint's EMA policy (``"pi"``) run in fp32, refused unless trained with
-``--pi_fsq 16x7 --pi_proprio_only``; its observation history, goal window and action clip (+-20) follow MacMimic's
-Stage 1 collection (train.py), with frames 93 wide (29 joints) instead of 87; ``TrackingSim`` in training mode gives
-MacMimic's domain randomization (foot friction and torso CoM per world, joint offsets per episode; none of
-super-gpc's added mass, motor strength, PD gain or armature terms), the reset perturbation, the 0.25 m / 0.8 failures
-(numpy termination, no reward), the 10 s timeout and auto-reset, with uniform 1 s bins over the training clips
-(MacMimic's ``ceil(len / 50)`` bins per clip); the numbers of ``Stage2Cfg`` are command-line flags and the presets
+the frozen teacher (``Teacher``, shared with gpc/evaluate_prior.py), ``Collector`` and ``Stage2Trainer`` (``collect``,
+``optimize``, ``train_iteration``, the checkpoint and resume state) from ``src/super_gpc/tasks/tracking/rl/stage2.py``,
+the settings of ``Stage2Cfg`` from ``src/super_gpc/tasks/tracking/rl/stage2_cfg.py``. Changes: torch to MLX and
+MacMimic's CPU MuJoCo simulator; the teacher is a MacMimic Stage 1 checkpoint's EMA policy (``"pi"``) run in fp32,
+refused unless trained with ``--pi_fsq 16x7 --pi_proprio_only``; its observation history, goal window and action clip
+(+-20) follow MacMimic's Stage 1 collection (train.py), with frames 93 wide (29 joints) instead of 87; ``TrackingSim``
+in training mode gives MacMimic's domain randomization (foot friction and torso CoM per world, joint offsets per
+episode; none of super-gpc's added mass, motor strength, PD gain or armature terms), the reset perturbation, the 0.25 m
+/ 0.8 failures (numpy termination, no reward), the 10 s timeout and auto-reset, with uniform 1 s bins over the training
+clips (MacMimic's ``ceil(len / 50)`` bins per clip); the numbers of ``Stage2Cfg`` are command-line flags and the presets
 ``supergpc_prior`` / ``gpc_prior``; AdamW is MLX's with bias correction; bf16 for the feed-forward, head and
 observation-encoder matmuls (``prior.set_bf16_linears``) replaces torch autocast; no TF32, CUDA graphs, data-parallel
 ranks, in-training evaluation (gpc/evaluate_prior.py evaluates the checkpoints) or Miniverse logging; the diagnostics
-are a subset written to a CSV; one checkpoint (``ckpt_NNNNNN``, MacMimic's safetensors + JSON pair) holds the prior,
-its normalizer (float64 statistics in the JSON), the optimizer, the iteration, the cumulative wall time, the arguments
-and the teacher's path, file sha256 and array digest, instead of super-gpc's policy and resume files with a copy of
-the teacher's weights. ``--resume`` restores all of that, the arguments included (the flags given on its command line
+are a subset written to a CSV; one checkpoint (``ckpt_NNNNNN``, MacMimic's safetensors + JSON pair) holds the prior, its
+normalizer (float64 statistics in the JSON), the optimizer, the iteration, the cumulative wall time, the arguments and
+the teacher's path, file sha256 and array digest, instead of super-gpc's policy and resume files with a copy of the
+teacher's weights. ``--resume`` restores all of that, the arguments included (the flags given on its command line
 override the saved values, except the architecture, preset, seed, held-out share and teacher, which must not change);
 the live episodes restart (as super-gpc's) and the random streams (simulator, observation and action noise, minibatch
 order, dropout) restart from a seed derived from (seed, iteration) (``stream_seed``) instead of restoring torch's
@@ -199,6 +199,48 @@ def load_teacher(path: str) -> tuple[str, dict, dict]:
     return path, ck, info
 
 
+class Teacher:
+    """A frozen Stage 1 GPC tracker (a ``load_teacher`` checkpoint): the MDP of its run's options, its policy (the
+    saved EMA arrays, normalizers included, never updated; fp32 when ``networks.COMPUTE_DTYPE`` is None, the caller's
+    setting), its goal frames ``K`` and history length ``H``. Building it sets ``motion.goal_stride`` to the run's.
+    Shared by the collection (``Collector``) and the prior evaluator (gpc/evaluate_prior.py)."""
+
+    def __init__(self, teacher: dict, motion: MotionLib, kin: Kinematics, layout: XiLayout):
+        a_ = teacher["meta"]["args"]
+        proprio_only, robot_relative, self.self_collision = run_options(a_)
+        self.mdp = MDP(kin, motion, layout.dim, proprio_only=proprio_only, goal_robot_relative=robot_relative)
+        motion.goal_stride = a_.get("goal_stride", 1)
+        self.K, self.H = a_["goal_frames"], a_["hist"]
+        self.gamma = a_.get("gamma", 0.99)
+        self.pi = policy_from_args(a_, self.mdp.obs_dim, motion.goal_dim(self.K), len(g1.JOINT_NAMES))
+        if set(flat(self.pi.parameters())) != set(teacher["pi"]):
+            raise SystemExit("stage2: the teacher's arrays do not match the policy its arguments build")
+        self.pi.update(unflat(teacher["pi"]))
+        mx.eval(self.pi.parameters())
+
+    def frame(self, s, a_prev, xi, f, fresh, hist, key):
+        """(state, the newest noisy frame, the history with it): the 10-frame history is reset to 10 copies of the
+        frame where ``fresh`` (an episode start), the frame is shifted in otherwise."""
+        S = unflatten_state(s)
+        o = self.mdp.add_noise(self.mdp.obs(S, a_prev, xi, f), key=key)
+        hist = mx.where(fresh[:, None, None], mx.broadcast_to(o[:, None], hist.shape),
+                        mx.concatenate((hist[:, 1:], o[:, None]), 1))  # fmt: skip
+        return S, o, hist
+
+    def decode(self, hist, codes):
+        """The decoder's action on integer FSQ codes (..., 16), clipped to +-20."""
+        return mx.clip(self.pi(hist, None, z=codes / self.pi.fsq_half_levels), -ACTION_CLIP, ACTION_CLIP)
+
+    def act(self, s, a_prev, xi, f, fresh, hist, k1, k2, action_noise: float):
+        """The tracker's own step: (action of the decoder on its encoder's codes + ``action_noise`` N(0, 1), clipped
+        to +-20; history; newest noisy frame; the codes' 4 tokens)."""
+        S, o, hist = self.frame(s, a_prev, xi, f, fresh, hist, k1)
+        codes = self.pi.codes(self.mdp.goal(S, f, self.K))
+        a = self.pi(hist, None, z=codes / self.pi.fsq_half_levels)
+        a = mx.clip(a + action_noise * mx.random.normal(a.shape, key=k2), -ACTION_CLIP, ACTION_CLIP)
+        return a, hist, o, codes_to_tokens(codes)
+
+
 class Collector:
     """The frozen teacher in ``TrackingSim``'s training mode, resetting uniformly over the 1 s bins of the training
     clips. Per step: the noisy observation (the 10-frame history reset to 10 copies at an episode start), the goal
@@ -209,34 +251,20 @@ class Collector:
     def __init__(self, teacher: dict, motion: MotionLib, kin: Kinematics, layout: XiLayout, train_ids: np.ndarray,
                  num_envs: int, seed: int, sim_threads: int | None = None, action_noise: float = 1e-4,
                  episode_steps: int = 500):  # fmt: skip
-        a_ = teacher["meta"]["args"]
-        proprio_only, robot_relative, self_collision = run_options(a_)
-        self.mdp = MDP(kin, motion, layout.dim, proprio_only=proprio_only, goal_robot_relative=robot_relative)
-        motion.goal_stride = a_.get("goal_stride", 1)
-        self.K, self.H = a_["goal_frames"], a_["hist"]
-        self.pi = policy_from_args(a_, self.mdp.obs_dim, motion.goal_dim(self.K), len(g1.JOINT_NAMES))
-        if set(flat(self.pi.parameters())) != set(teacher["pi"]):
-            raise SystemExit("stage2: the teacher's arrays do not match the policy its arguments build")
-        self.pi.update(unflat(teacher["pi"]))
-        mx.eval(self.pi.parameters())
+        self.teacher = Teacher(teacher, motion, kin, layout)
+        self.mdp, self.pi, self.K, self.H = self.teacher.mdp, self.teacher.pi, self.teacher.K, self.teacher.H
         self.action_noise = action_noise
-        self.env = TrackingSim(num_envs, motion, self.mdp, layout, gamma=a_.get("gamma", 0.99),
+        self.env = TrackingSim(num_envs, motion, self.mdp, layout, gamma=self.teacher.gamma,
                                max_episode_steps=episode_steps, seed=seed, nthread=sim_threads,
-                               self_collision=self_collision, uniform_bins=True, clip_subset=train_ids)  # fmt: skip
+                               self_collision=self.teacher.self_collision, uniform_bins=True,
+                               clip_subset=train_ids)  # fmt: skip
         self.env.term_only = True  # termination in numpy: collection needs no reward
         self.hist = mx.zeros((num_envs, self.H, self.mdp.obs_dim))
         self.key = mx.random.key(seed + 1)
         self._act_c = mx.compile(self._act)
 
     def _act(self, s, a_prev, xi, f, fresh, hist, k1, k2):
-        S = unflatten_state(s)
-        o = self.mdp.add_noise(self.mdp.obs(S, a_prev, xi, f), key=k1)
-        hist = mx.where(fresh[:, None, None], mx.broadcast_to(o[:, None], hist.shape),
-                        mx.concatenate((hist[:, 1:], o[:, None]), 1))  # fmt: skip
-        codes = self.pi.codes(self.mdp.goal(S, f, self.K))
-        a = self.pi(hist, None, z=codes / self.pi.fsq_half_levels)
-        a = mx.clip(a + self.action_noise * mx.random.normal(a.shape, key=k2), -ACTION_CLIP, ACTION_CLIP)
-        return a, hist, o, codes_to_tokens(codes)
+        return self.teacher.act(s, a_prev, xi, f, fresh, hist, k1, k2, self.action_noise)
 
     def _keys(self):
         ks = mx.random.split(self.key, 3)
