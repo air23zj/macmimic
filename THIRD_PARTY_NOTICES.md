@@ -142,14 +142,15 @@ checks (`tools/convert_dex_checkpoint.py`), are not redistributed either.
 
 ## super-gpc (src/supermimic_mlx/gpc/, FSQ policy in networks.py)
 
-`gpc/tokens.py` and `fsq` and the FSQ option of `Policy` in `networks.py` port parts of
+`gpc/tokens.py`, `fsq` and the FSQ option of `Policy` in `networks.py`, and `MotionLib.goal_aligned` in `motion.py` (with the proprioception-only observation and `MDP.goal` in `mdp.py`) port parts of
 [super-gpc](https://github.com/DollhouseRobotics/super-gpc) (Dollhouse Robotics, commit b5639f0, Apache-2.0): the
 finite-scalar-quantized tracker (`src/super_gpc/rl/networks.py`), the token packing (`src/super_gpc/rl/prior.py`) and
-the code statistics (`src/super_gpc/tasks/tracking/rl/stage2.py`). The ported files say in their docstrings which
+the code statistics (`src/super_gpc/tasks/tracking/rl/stage2.py`) and the robot-relative reference window
+(`encoder_features` in `src/super_gpc/tasks/tracking/mdp/observations.py`). The ported files say in their docstrings which
 source they follow and what changed (torch to MLX and NumPy). The repository's LICENSE is the unfilled Apache-2.0
 text and names no copyright holder (its README says "Apache License 2.0" and describes the code as Dollhouse Robotics'
 training code), and it ships no NOTICE file, so there is no notice to reproduce under section
-4(d). Task 3 adds the alignment code to this section.
+4(d).
 
 ## Dependencies and data
 

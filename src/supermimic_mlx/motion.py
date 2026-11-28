@@ -13,9 +13,11 @@ import mlx.core as mx
 import numpy as np
 
 from .kinematics import Kinematics
+from .robots import g1
 from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat, T
 from .scene import CONTROL_DT
 
+TORSO = g1.TRACKED_BODIES.index("torso_link")  # the encoder window's anchor body (super-gpc: torso_link)
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
 GOAL_Q_OFFSET = 15  # index of q(f+1) in the goal vector (first future frame: dp 3, rot 6, v 3, w 3, then q)
 
@@ -127,6 +129,27 @@ class MotionLib:
         dp = mv3(Ht, self.root_p[fut] - mx.expand_dims(self.root_p[f], 1))
         rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
         feats = mx.concatenate((dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1)
+        return feats.reshape(f.shape[0], -1)
+
+    def goal_aligned(self, f: mx.array, K: int, p_t: mx.array, R_t: mx.array) -> mx.array:
+        """Goal window expressed relative to the robot's torso (BeyondMimic alignment): frames f + goal_stride * k,
+        k = 0..K-1 (offset 0 included), clamped to the clip's last frame. ``p_t`` (B, 3), ``R_t`` (B, 3, 3) are the
+        robot's torso pose. Same width and per-frame layout as ``goal``.
+
+        Ports ``encoder_features`` (super-gpc, src/super_gpc/tasks/tracking/mdp/observations.py:146-175, commit
+        b5639f0, Apache-2.0). Changed: the per-frame layout is MacMimic's (position, 6D rotation, linear and angular
+        velocity, q, 0.1 * qd; ``mat_to_6d`` takes the first two columns), and MLX tables replace torch tensors."""
+        end = self.clip_end[self.clip_id[f]]
+        fa = mx.minimum(f[:, None] + self.goal_stride * mx.arange(K, dtype=f.dtype), end[:, None])
+        rp, rR = self.body_p[f, TORSO], self.body_R[f, TORSO]
+        R_yaw = yaw_mat(R_t)
+        M = mm3(T(R_yaw), yaw_mat(mm3(R_t, T(rR))))
+        anchor = mx.concatenate((p_t[..., :2], rp[..., 2:3]), -1)
+        Mk = mx.expand_dims(M, 1)
+        pos = mv3(Mk, self.body_p[fa, TORSO] - mx.expand_dims(rp, 1)) + mx.expand_dims(mv3(T(R_yaw), anchor - p_t), 1)
+        rot = mat_to_6d(mm3(Mk, self.body_R[fa, TORSO]))
+        lin, ang = mv3(Mk, self.body_v[fa, TORSO]), mv3(Mk, self.body_w[fa, TORSO])
+        feats = mx.concatenate((pos, rot, lin, ang, self.q[fa], self.qd[fa] * 0.1), -1)
         return feats.reshape(f.shape[0], -1)
 
     def ref_state_np(self, f: np.ndarray):

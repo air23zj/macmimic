@@ -12,7 +12,7 @@ import mlx.core as mx
 import numpy as np
 
 from .kinematics import Kinematics
-from .motion import MotionLib
+from .motion import TORSO, MotionLib
 from .robots import g1
 from .rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_to_mat, rot_angle_sq, yaw_mat, T, sum_last
 from .scene import CONTROL_DT
@@ -68,29 +68,48 @@ def invariant_features(S) -> mx.array:
 
 
 class MDP:
-    def __init__(self, kin: Kinematics, motion: MotionLib, xi_dim: int, cfg: RewardCfg = RewardCfg()):
+    def __init__(self, kin: Kinematics, motion: MotionLib, xi_dim: int, cfg: RewardCfg = RewardCfg(),
+                 proprio_only: bool = False, goal_robot_relative: bool = False):  # fmt: skip
+        """``proprio_only`` drops the reference-relative root orientation from the observation (93 channels);
+        ``goal_robot_relative`` expresses the encoder's reference window relative to the robot's torso."""
         self.kin, self.motion, self.cfg = kin, motion, cfg
+        self.proprio_only, self.goal_robot_relative = proprio_only, goal_robot_relative
         self.default_q = mx.array(g1.default_joint_pos())
         J = self.default_q.shape[0]
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
-        self.num_j, self.obs_dim, self.xi_dim = J, obs_dim(J), xi_dim
+        self.num_j, self.obs_dim, self.xi_dim = J, obs_dim(J) - (6 if proprio_only else 0), xi_dim
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + xi_dim
         n = g1.NOISE
         self.obs_noise = mx.array(np.concatenate((np.full(J, n["joint_pos"]), np.full(J, n["joint_vel"]), np.full(3, n["ang_vel"]),
-                                                  np.full(3, n["gravity"]), np.zeros(J), np.full(6, n["ref_ori"]))).astype(np.float32))  # fmt: skip
+                                                  np.full(3, n["gravity"]), np.zeros(J), np.full(6, n["ref_ori"]))).astype(np.float32)[: self.obs_dim])  # fmt: skip
         self.feet: list[int] = [list(g1.TRACKED_BODIES).index(b) for b in g1.FEET]
         mx.eval(self.default_q, self.soft_lo, self.soft_hi, self.obs_noise)  # materialized: usable from any thread's stream
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> mx.array:
-        """Noise-free proprioceptive observation (+ reference-relative root orientation)."""
+        """Noise-free proprioceptive observation (+ reference-relative root orientation unless ``proprio_only``)."""
         p, R, v, w, q, qd = S
         Rt = T(R)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
+        feats = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev)
+        if self.proprio_only:
+            return mx.concatenate(feats, -1)
         rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
-        return mx.concatenate((q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel), -1)
+        return mx.concatenate((*feats, rel), -1)
+
+    def torso_pose(self, S):
+        """Robot torso position (B, 3) and rotation (B, 3, 3) from the state, by forward kinematics."""
+        bp, bR = self.kin.forward(*S)[:2]
+        return bp[..., TORSO, :], bR[..., TORSO, :, :]
+
+    def goal(self, S, f, K) -> mx.array:
+        """The encoder's reference window: ``motion.goal(f, K)``, or with ``goal_robot_relative`` the window aligned
+        to the robot's torso (``motion.goal_aligned``)."""
+        if not self.goal_robot_relative:
+            return self.motion.goal(f, K)
+        return self.motion.goal_aligned(f, K, *self.torso_pose(S))
 
     def add_noise(self, o: mx.array, key=None) -> mx.array:
         return o + (2 * mx.random.uniform(shape=o.shape, key=key) - 1) * self.obs_noise
