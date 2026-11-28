@@ -22,7 +22,8 @@ from mlx.utils import tree_map
 
 from .tokens import NUM_TOKENS, VOCAB
 
-# bf16 matmuls of the feed-forward, head and observation encoder, taken only by logits(train=True)
+# bf16 matmuls of the feed-forward, head and observation encoder, taken only by logits(train=True). Read at trace time
+# under mx.compile: set it once per process, before compiling.
 _BF16_LINEARS = False
 
 
@@ -46,6 +47,14 @@ class ObsNorm:
         self.mean = np.zeros(dim, np.float64)
         self.var = np.ones(dim, np.float64)
         self.updates = 0
+        # float32 copies read by __call__ (derived from the float64 statistics); a compiled function lists
+        # ``arrays`` in inputs= so it sees updates instead of baking the statistics in as trace-time constants
+        self.arrays: dict = {}
+        self._refresh()
+
+    def _refresh(self) -> None:
+        self.arrays["mean"] = mx.array(self.mean.astype(np.float32))
+        self.arrays["std"] = mx.array(np.sqrt(self.var.astype(np.float32) + np.float32(self.eps)))
 
     def update(self, x: np.ndarray) -> None:
         x = np.asarray(x, np.float64).reshape(-1, self.mean.shape[0])
@@ -53,11 +62,10 @@ class ObsNorm:
         self.mean = d * self.mean + (1 - d) * x.mean(0)
         self.var = d * self.var + (1 - d) * x.var(0)  # population variance
         self.updates += 1
+        self._refresh()
 
     def __call__(self, x: mx.array) -> mx.array:
-        mean = mx.array(self.mean.astype(np.float32))
-        std = mx.array(np.sqrt(self.var.astype(np.float32) + np.float32(self.eps)))
-        return mx.clip((x - mean) / std, -self.clamp, self.clamp)
+        return mx.clip((x - self.arrays["mean"]) / self.arrays["std"], -self.clamp, self.clamp)
 
     def state(self) -> dict:
         return {"mean": self.mean.copy(), "var": self.var.copy(), "updates": int(self.updates)}
@@ -66,6 +74,7 @@ class ObsNorm:
         self.mean = np.asarray(state["mean"], np.float64).copy()
         self.var = np.asarray(state["var"], np.float64).copy()
         self.updates = int(state["updates"])
+        self._refresh()
 
 
 class _Layer(nn.Module):

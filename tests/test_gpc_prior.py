@@ -201,3 +201,18 @@ def test_label_smoothed_loss_matches_formula():
     assert abs(float(loss) - (lse - 0.99 * t - 0.01 * s.mean(-1)).mean()) < 1e-4
     assert abs(float(ce) - (lse - t).mean()) < 1e-4
     assert np.allclose(np.array(acc), (s.argmax(-1) == np.array(tok)).mean(0))
+
+
+def test_compiled_logits_follow_obs_norm_updates():
+    m = _tiny(dropout=0.0)
+    obs, tok = _data()
+    fn = mx.compile(lambda o, t: m.logits(o, t, train=False), inputs=[m.state, m.obs_norm.arrays])
+    first = np.array(fn(obs, tok))
+    r = np.random.default_rng(5)
+    for _ in range(300):
+        m.obs_norm.update(r.normal(3.0, 2.0, size=(64, 7)))
+    eager = np.array(m.logits(obs, tok, train=False))
+    assert np.abs(eager - first).max() > 1e-3
+    assert np.allclose(np.array(fn(obs, tok)), eager, atol=1e-5)
+    m.obs_norm.load({"mean": np.zeros(7), "var": np.ones(7), "updates": 0})
+    assert np.allclose(np.array(fn(obs, tok)), first, atol=1e-5)
