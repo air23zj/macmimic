@@ -84,6 +84,12 @@ PRESETS["pen_macmimic"] = dict(task=PEN_TASK, num_envs=1024, wm_hidden="768,768,
                                wm_opt="muon", wm_only_iters=0, ln_bf16=True, pi_batch=2048, head_true_memory="next",
                                action_noise=0.5, pi_lr_mult=4.0, overlap=True, critic_rows=8192, pi_ema=0.99,
                                precision="bf16", fk_grad="analytic", failure_warmup_iters=800, eval_steps=2000)  # fmt: skip
+# the pen spin's late anneal (the hill-climb's finding): pen_macmimic for 12,000 iterations, the actor's step multiplier
+# falling 4 -> 1 and the collection noise 0.5 -> 0.1 (both linear) over the last 4,000, which brings the trained-mode drops
+# from ~3 to under 1 per world-minute
+PRESETS["pen_macmimic12k"] = dict(PRESETS["pen_macmimic"], iterations=12000, pi_lr_end_mult=1.0, pi_lr_decay_from=8000,
+                                  pi_lr_decay_to=12000, action_noise_end=0.1, action_noise_decay_from=8000,
+                                  action_noise_decay_to=12000)  # fmt: skip
 
 
 def parse(argv=None):
@@ -151,7 +157,8 @@ def parse(argv=None):
     a("--action_noise_rho", type=float, default=0.0, help="the collection noise as an AR(1) process per world and joint "
       "with this lag-1 correlation (stationary std unchanged; 0 = white noise, the same draws as without the flag)")
     a("--action_noise_end", type=float, default=None, help="the collection noise falls linearly from --action_noise to this by "
-      "--action_noise_decay_to (default: constant)")
+      "--action_noise_decay_to, starting at --action_noise_decay_from (constant before it; default: constant)")
+    a("--action_noise_decay_from", type=int, default=0)
     a("--action_noise_decay_to", type=int, default=1)
     a("--late_from", type=int, default=0, help="from this iteration on (0: never), the policy update uses --late_pi_batch "
       "starts and --late_critic_epochs, the world model --late_wm_batches updates and the termination head --late_head_every "
@@ -298,7 +305,7 @@ def action_noise_at(it: int, args) -> float:
     """The collection's action noise at iteration ``it``."""
     if args.action_noise_end is None:
         return args.action_noise
-    f = min(max(it / max(args.action_noise_decay_to, 1), 0.0), 1.0)
+    f = min(max((it - args.action_noise_decay_from) / max(args.action_noise_decay_to - args.action_noise_decay_from, 1), 0.0), 1.0)
     return (1.0 - f) * args.action_noise + f * args.action_noise_end
 
 

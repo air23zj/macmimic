@@ -165,7 +165,8 @@ MACMIMIC25_81686F2 = {
     "pi_ema": 0.99, "wm_opt": "muon", "wm_hand_geom": True, "wm_hand_sdf": True, "stagger_starts": True,
     "wm_cube_sym": True, "precision": "bf16", "ln_bf16": True, "head_true_memory": "next", "overlap": True,
 }  # fmt: skip
-PEN_ONLY = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False}
+PEN_ONLY = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
+            "action_noise_decay_from": 0}
 
 
 def test_reorient_presets_unchanged():

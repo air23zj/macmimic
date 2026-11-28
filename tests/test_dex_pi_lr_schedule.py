@@ -49,3 +49,33 @@ def test_the_collection_noise_schedule():
     np.testing.assert_allclose(action_noise_at(500, a), 0.3)
     assert action_noise_at(1000, a) == 0.1 and action_noise_at(5000, a) == 0.1
     assert action_noise_at(700, parse(["--action_noise", "0.5"])) == 0.5  # off by default
+
+
+def test_action_noise_decay_from_starts_the_fall_late():
+    from supermimic_mlx.dex.train import action_noise_at
+
+    a = parse(["--action_noise", "0.5", "--action_noise_end", "0.1", "--action_noise_decay_from", "8000",
+               "--action_noise_decay_to", "12000"])
+    assert action_noise_at(0, a) == 0.5 and action_noise_at(8000, a) == 0.5
+    np.testing.assert_allclose(action_noise_at(10000, a), 0.3)
+    assert action_noise_at(12000, a) == 0.1 and action_noise_at(13000, a) == 0.1
+    b = parse(["--action_noise", "0.5", "--action_noise_end", "0.1", "--action_noise_decay_to", "4000"])  # from 0: as before
+    assert action_noise_at(0, b) == 0.5
+    np.testing.assert_allclose(action_noise_at(2000, b), 0.3)
+    assert action_noise_at(4000, b) == 0.1
+
+
+def test_pen_macmimic12k_is_pen_macmimic_plus_the_late_anneal():
+    from supermimic_mlx.dex.train import PRESETS
+
+    a = parse(["--preset", "pen_macmimic12k"])
+    base = parse(["--preset", "pen_macmimic"])
+    extra = dict(iterations=12000, pi_lr_end_mult=1.0, pi_lr_decay_from=8000, pi_lr_decay_to=12000, action_noise_end=0.1,
+                 action_noise_decay_from=8000, action_noise_decay_to=12000)
+    assert a.task == "hand2-pen-spin"
+    assert PRESETS["pen_macmimic12k"] == dict(PRESETS["pen_macmimic"], **extra)
+    for k, v in vars(base).items():
+        assert getattr(a, k) == extra.get(k, v) or k == "preset", k
+    for k, v in extra.items():
+        assert getattr(a, k) == v
+    np.testing.assert_allclose([pi_lr_scale(i, a) for i in (8000, 10000, 12000)], [1.0, 0.625, 0.25])
