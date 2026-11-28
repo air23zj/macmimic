@@ -15,7 +15,10 @@ Record schema (produced by the quality rollouts, Task 5)
 --------------------------------------------------------
 ``record``: dict keyed by condition name, ``"free"``, ``"push_2.4mps"``, ``"push_9.8mps"`` (``condition_name``), each a
 dict of arrays over T steps and W = S x N worlds ordered start-major (world w = start s * N + sample n); any may be
-float16 (converted to float64 inside)::
+``pelvis_z``, ``upright`` and ``body_heading`` may be float16 (converted to float64 inside); ``body_world`` and
+``pelvis_xy`` must be float32 or float64 (world positions: float16 resolution, 0.002 to 0.004 m several metres from the
+origin, would swamp the third differences of the jerk and the second differences of the acceleration), and
+``summarize`` raises ValueError for float16 there::
 
     pelvis_z      (T, W)           pelvis height
     upright       (T, W)           R[2, 2], the body z axis dotted with world z
@@ -247,6 +250,9 @@ def summarize(
     N = samples_per_start
     out: dict[str, object] = {}
     for cond, rec in record.items():
+        for key in ("body_world", "pelvis_xy"):
+            if np.asarray(rec[key]).dtype == np.float16:
+                raise ValueError(f"{cond}/{key} is float16; world positions must be float32 or float64")
         for group, mask in groups.items():
             mask = np.asarray(mask, bool)
             if not mask.any():

@@ -25,7 +25,7 @@ def test_stuck_and_recovered():
     z, up, xy = _stand(T_FULL, 3)
     z[100:, 0] = 0.2  # falls at 100, stays put (within 0.1 m)
     xy[100:, 0, 0] = np.linspace(0, 0.1, T_FULL - 100)
-    z[100:, 1] = 0.2  # falls and crawls 0.5 m (never 50 frames within 0.2 m)
+    z[100:, 1] = 0.2  # falls and crawls 5 m (never 50 frames within 0.2 m)
     xy[100:, 1, 0] = np.linspace(0, 0.5, T_FULL - 100) * 10  # fast crawl
     # world 2 never falls
     fallen = Q.fallen(z, up)
@@ -143,12 +143,12 @@ def _record(S=4, N=3, T=T_FULL, fall_world=None, floor_starts=()):
     rec = {
         "pelvis_z": z.astype(np.float16),
         "upright": up.astype(np.float16),
-        "pelvis_xy": xy.astype(np.float16),
-        "body_world": np.zeros((T, W, 3, 3), np.float16),
+        "pelvis_xy": xy.astype(np.float32),
+        "body_world": np.zeros((T, W, 3, 3), np.float32),
         "body_heading": np.zeros((T, W, 3, 3), np.float16),
     }
     rng = np.random.default_rng(1)
-    rec["body_world"] += rng.normal(size=(T, W, 3, 3)).astype(np.float16) * 0.01
+    rec["body_world"] += rng.normal(size=(T, W, 3, 3)).astype(np.float32) * 0.01
     if fall_world is not None:
         rec["pelvis_z"][100:, fall_world] = 0.2
     return rec
@@ -239,3 +239,24 @@ def test_passes_bar(survival, stuck, ok):
 def test_passes_bar_missing_key_fails_without_error():
     passed, vals = Q.passes_bar({"push_2.4mps/all/full/fall_stuck_rate": 0.0})
     assert passed is False and vals["survival_rate"] is None
+
+
+def test_normalized_jerk_cubic_path_hand_value():
+    # x = c t^3: the third difference is 6 c dt^3 (jerk 6c) at 17 samples per 20-frame window, the path is c (19 dt)^3,
+    # dur = 19 dt, so nj = sqrt(0.5 * 17 * 36 / 19) whatever c and dt are.
+    dt, c = 0.02, 1.7
+    t = np.arange(20) * dt
+    pos = np.zeros((20, 1, 1, 3))
+    pos[:, 0, 0, 0] = c * t**3
+    out = Q.normalized_jerk(pos, dt=dt)
+    assert out["valid_windows"] == 1
+    assert out["mean"] == pytest.approx(math.sqrt(0.5 * 17 * 36 / 19))
+
+
+def test_summarize_refuses_float16_positions():
+    S, N = 2, 2
+    for key in ("body_world", "pelvis_xy"):
+        rec = _record(S, N, T=60)
+        rec[key] = rec[key].astype(np.float16)
+        with pytest.raises(ValueError, match=key):
+            Q.summarize({"free": rec}, _groups(S), N)
