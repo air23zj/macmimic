@@ -190,21 +190,40 @@ def state_error(S_hat, S):
     return WorldModel.increments(S, S_hat)
 
 
+def fsq(pre: mx.array, half_levels: int = 3) -> tuple[mx.array, mx.array]:
+    """Finite scalar quantization (Mentzer et al. 2023): round(h tanh(pre)) with a straight-through gradient.
+
+    Returns (decoder latent = codes / h, integer-valued float codes). ``mx.round`` rounds half to even, like
+    ``torch.round``. Ported from ``fsq`` in super-gpc's ``src/super_gpc/rl/networks.py`` (commit b5639f0, Apache-2.0;
+    see THIRD_PARTY_NOTICES.md): without the third return value (the bounded pre-round values), half levels a parameter.
+    """
+    bounded = half_levels * mx.tanh(pre)
+    codes = mx.round(bounded)
+    return (bounded + mx.stop_gradient(codes - bounded)) / half_levels, codes
+
+
 class Policy(nn.Module):
     """a = dec(enc(g), o_{t-9:t}); deterministic, latent z in R^32 bounded by tanh.
+
+    ``fsq_half_levels`` (--pi_fsq, super-gpc's tracker): the latent is instead the FSQ code (``z_dim`` scalars of
+    2 * half_levels + 1 levels, e.g. 16 x 7), ``codes(goal)`` the integer codes; the encoder always runs in fp32.
 
     ``ref_skip`` = (offset, q0, alpha) (BlinkMimic --pi_ref_skip): a = (q_ref(f+1) - q0) / alpha + dec(...)."""
 
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
-                 enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None):  # fmt: skip
+                 enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
+                 fsq_half_levels: int | None = None):  # fmt: skip
         super().__init__()
         self.hist = hist
+        self.fsq_half_levels = fsq_half_levels
         self.ref_off = None
         if ref_skip is not None:
             self.ref_off = ref_skip[0]
             self.ref_q0 = mx.array(ref_skip[1], dtype=mx.float32)
             self.ref_alpha = mx.array(ref_skip[2], dtype=mx.float32)
         self.enc = MLP(goal_dim, list(enc_hidden), z_dim)
+        if fsq_half_levels is not None:
+            self.enc.cdt = None  # the codes are rounded: no bf16 jitter in the encoder
         self.dec = MLP(z_dim + obs_dim * hist, list(dec_hidden), act_dim)
         last = self.dec.layers[-1]
         last.weight = last.weight * 0.01
@@ -219,12 +238,20 @@ class Policy(nn.Module):
 
     def fix_compute_dtype(self, dt) -> "Policy":
         """Fixed matmul precision for this policy (e.g. fp32 for an actor copy run on the CPU)."""
-        self.enc.cdt = self.dec.cdt = dt
+        if self.fsq_half_levels is None:
+            self.enc.cdt = dt
+        self.dec.cdt = dt
         return self
 
     def encode(self, goal: mx.array) -> mx.array:
         """Motion latent z from the goal features (reference only, independent of the robot state)."""
+        if self.fsq_half_levels is not None:
+            return fsq(self.enc(self.goal_norm(goal)), self.fsq_half_levels)[0]
         return mx.tanh(self.enc(self.goal_norm(goal)))
+
+    def codes(self, goal: mx.array) -> mx.array:
+        """Integer-valued float FSQ codes (..., z_dim) of the goal features (``fsq_half_levels`` set)."""
+        return fsq(self.enc(self.goal_norm(goal)), self.fsq_half_levels)[1]
 
     def __call__(self, obs_hist: mx.array, goal: mx.array, z: mx.array | None = None) -> mx.array:
         """``z``: encode(goal), if computed beforehand (XMimic's hoisting of the goal encodings out of the rollout)."""
@@ -261,5 +288,14 @@ def policy_from_args(a_: dict, obs_dim: int, goal_dim: int, J: int) -> Policy:
 
     widths = lambda k: tuple(int(x) for x in a_[k].split(","))  # noqa: E731
     ref_skip = (GOAL_Q_OFFSET, g1.default_joint_pos().tolist(), g1.action_scales().tolist()) if a_.get("pi_ref_skip") else None
+    kw = {}
+    if a_.get("pi_fsq", ""):  # "DxL": D code scalars of L (odd) levels
+        try:
+            d, l_ = (int(x) for x in a_["pi_fsq"].split("x"))
+        except ValueError:
+            raise ValueError(f"--pi_fsq {a_['pi_fsq']!r}: expected DxL, e.g. 16x7") from None
+        if d < 1 or l_ < 3 or l_ % 2 == 0:
+            raise ValueError(f"--pi_fsq {a_['pi_fsq']!r}: D >= 1 and an odd number of levels L >= 3 are required")
+        kw = dict(z_dim=d, fsq_half_levels=(l_ - 1) // 2)
     return Policy(obs_dim, goal_dim, J, hist=a_["hist"], enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"),
-                  ref_skip=ref_skip)  # fmt: skip
+                  ref_skip=ref_skip, **kw)  # fmt: skip

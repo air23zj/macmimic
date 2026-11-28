@@ -1,0 +1,60 @@
+"""Packing of the 16 x 7 FSQ motion code into 4 tokens of 2401 values, and code statistics, in MLX / NumPy.
+
+Ported from super-gpc (https://github.com/DollhouseRobotics/super-gpc, commit b5639f0, Apache-2.0):
+``codes_to_tokens`` and ``tokens_to_codes`` from ``src/super_gpc/rl/prior.py`` (lines 28-56), ``code_stats`` from
+``src/super_gpc/tasks/tracking/rl/stage2.py`` (lines 110-140). Changes: torch to MLX (packing) and NumPy (statistics);
+the token unpacking uses integer division and remainder instead of float floors (its ONNX export trick); the statistics
+are reduced to the four numbers MacMimic logs (token perplexity and entropy ratio, distinct codes, extreme share)
+instead of super-gpc's per-token and per-level breakdown.
+"""
+
+from __future__ import annotations
+
+import math
+
+import mlx.core as mx
+import numpy as np
+
+HALF_LEVELS = 3
+LEVELS = 2 * HALF_LEVELS + 1  # 7
+GROUP = 4  # FSQ scalars per token
+NUM_TOKENS = 4  # 16 scalars
+VOCAB = LEVELS**GROUP  # 2401
+
+
+def codes_to_tokens(codes: mx.array) -> mx.array:
+    """(..., 16) integer-valued FSQ codes in -3..3 -> (..., 4) int32 tokens in 0..2400.
+
+    Scalar ``4 g + i`` contributes ``(code + 3) * 7**i`` to token ``g`` (little endian within a group)."""
+    idx = (mx.round(codes).astype(mx.int32) + HALF_LEVELS).reshape(*codes.shape[:-1], NUM_TOKENS, GROUP)
+    basis = mx.array([LEVELS**i for i in range(GROUP)], dtype=mx.int32)
+    return (idx * basis).sum(-1)
+
+
+def tokens_to_codes(tokens: mx.array) -> mx.array:
+    """Inverse of ``codes_to_tokens``: (..., 4) tokens -> (..., 16) float32 codes."""
+    basis = mx.array([LEVELS**i for i in range(GROUP)], dtype=mx.int32)
+    digits = (tokens.astype(mx.int32)[..., None] // basis) % LEVELS
+    return (digits - HALF_LEVELS).astype(mx.float32).reshape(*tokens.shape[:-1], NUM_TOKENS * GROUP)
+
+
+def code_stats(codes: np.ndarray) -> dict[str, float]:
+    """Usage statistics of a batch of (N, 16) FSQ codes.
+
+    ``tok_ppl``: mean over the 4 tokens of exp(entropy) of the token histogram (1 = collapsed, 2401 = uniform);
+    ``tok_entropy_ratio``: mean of entropy / log(VOCAB); ``code_distinct``: distinct 16-code rows / rows;
+    ``extreme_frac``: share of codes at +-3."""
+    codes = np.asarray(codes)
+    idx = (np.round(codes).astype(np.int64) + HALF_LEVELS).reshape(len(codes), NUM_TOKENS, GROUP)
+    tokens = (idx * LEVELS ** np.arange(GROUP)).sum(-1)
+    ent = []
+    for k in range(NUM_TOKENS):
+        p = np.bincount(tokens[:, k], minlength=VOCAB).astype(np.float64)
+        p = p[p > 0] / len(tokens)
+        ent.append(float(-(p * np.log(p)).sum()))
+    return {
+        "tok_ppl": float(np.mean(np.exp(ent))),
+        "tok_entropy_ratio": float(np.mean(ent) / math.log(VOCAB)),
+        "code_distinct": len(np.unique(tokens, axis=0)) / len(tokens),
+        "extreme_frac": float((np.abs(codes) == HALF_LEVELS).mean()),
+    }
