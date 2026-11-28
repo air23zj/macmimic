@@ -73,20 +73,23 @@ def test_excluded_categories(cat):
     assert counts["category"] == 2
 
 
-def test_name_words_tokenwise():
-    bad = [
-        "climb_stairs_001__A1",
-        "sit_chair_01__A2",
-        "lift_box_01__A3",
-        "ladder_up__A4",
-        "at_table__A5",
-        "wall_push__A6",
+def test_name_stems_are_substrings_with_allow_list():
+    bad = ["climb_stairs_001__A1", "walk_upstairs__A2", "downstairs_01__A3", "staircase_02__A4", "tabletop_wipe__A5",
+           "boxes2_carry__A6", "SitChair__A7", "ladder_up__A8", "wall_push__A9"]  # fmt: skip
+    good = [
+        "boxing_jab_001__A10",
+        "boxer_stance__A11",
+        "stable_stand__A12",
+        "comfortable_sit__A13",
+        "walk_forward__A14",
     ]
-    good = ["boxing_jab_001__A7", "walk_forward__A8"]
-    rows = [r for n in bad + good for r in pair(n)]
-    kept, counts = run_filters(rows)
+    kept, counts = run_filters([r for n in bad + good for r in pair(n)])
     assert kept == names([r for n in good for r in pair(n)])
     assert counts["name_words"] == len(bad) * 2
+    assert counts["stem:stair"] == 8 and counts["stem:box"] == 2 and counts["stem:chair"] == 2
+    assert counts["allowed:name"] == 8
+    # an allow-listed word does not hide a real stem elsewhere in the name
+    assert run_filters(pair("boxing_on_stairs__A1"))[0] == set()
 
 
 def test_floor_detection():
@@ -205,3 +208,14 @@ def test_main_end_to_end_stdout_has_no_names(tmp_path, capsys):
     report = (out / "report.txt").read_text()
     assert "Locomotion" in report  # category counts are local-only
     assert "untrimmed" in report
+
+
+def test_csv_preferred_over_parquet_when_both_present(tmp_path):
+    md = tmp_path / "metadata"
+    md.mkdir()
+    (md / "seed_metadata_v004.parquet").write_bytes(b"not a parquet file")
+    with open(md / "seed_metadata_v004.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(row("x")))
+        w.writeheader()
+        w.writerow(row("from_csv"))
+    assert names(ss.load_metadata(tmp_path)) == {"from_csv"}

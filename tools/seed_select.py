@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Select nested BONES-SEED clip lists (2 h and 7 h of motion by default) from the corpus metadata table.
 
-Reads data/bones_seed/metadata/seed_metadata_v00N.{parquet,csv} (highest N; parquet if readable, else CSV), applies the
+Reads data/bones_seed/metadata/seed_metadata_v00N.{parquet,csv} (highest N; the CSV when present, else parquet via pandas), applies the
 filters below, then fills nested subsets: floor / get-up / crawl mirror groups and the five get-down AMP takes are in
 every subset, the remaining mirror groups follow in a seeded shuffle. Writes one clip per line (the clip's CSV path
 relative to data/bones_seed/) to {out}/{hours}h.txt and a local report to {out}/report.txt. Only aggregates go to
@@ -33,9 +33,9 @@ AMP_TAKES = (
 )
 SHAKING = ("convulsing", "seizure", "spasm", "twitch", "shaking")
 BAD_CATEGORIES = {"environments", "object interaction", "object manipulation"}
-BAD_NAME_WORDS = {
-    "stairs", "stair", "chair", "chairs", "box", "boxes", "ladder", "ladders", "table", "tables", "wall", "walls",
-}  # fmt: skip
+NAME_STEMS = ("stair", "chair", "box", "ladder", "table", "wall")  # substrings of the lowercased name
+# Words that contain a stem but are flat-floor motions (removed from the name before the stem check).
+NAME_ALLOW = ("boxing", "boxer", "stable", "comfortable", "vegetable", "notable", "portable", "inevitable")
 FLOOR_BODY = re.compile(r"floor|crawl", re.I)
 FLOOR_DESC = re.compile(r"\b(get(s|ting)? up|lie|lies|lying|roll(s|ed|ing)?|fall(s|ing)?)\b", re.I)
 ZERO_PROPS = {"", "0", "0.0", "nan", "none", "false"}
@@ -65,7 +65,18 @@ def is_floor(r):
     )
 
 
-def first_failed_rule(r, removed):
+def name_stem_hit(name):
+    """(stem the name matches or None, whether an allow-listed word kept a name that contains a stem)."""
+    low = name.lower()
+    stripped = low
+    for w in NAME_ALLOW:
+        stripped = stripped.replace(w, "")
+    hit = next((st for st in NAME_STEMS if st in stripped), None)
+    allowed = hit is None and any(st in low for st in NAME_STEMS)
+    return hit, allowed
+
+
+def first_failed_rule(r, removed, counts=None):
     name = r["move_name"]
     text = (name + " " + descriptions(r)).lower()
     if name in removed:
@@ -76,7 +87,12 @@ def first_failed_rule(r, removed):
         return "props"
     if str(r.get("category") or "").strip().lower() in BAD_CATEGORIES:
         return "category"
-    if BAD_NAME_WORDS & set(re.split(r"[^a-z0-9]+", name.lower())):
+    hit, allowed = name_stem_hit(name)
+    if counts is not None:
+        counts["allowed:name"] += allowed
+        if hit:
+            counts["stem:" + hit] += 1
+    if hit:
         return "name_words"
     return None
 
@@ -86,7 +102,7 @@ def filter_rows(rows, removed):
     counts = Counter({k: 0 for k in RULES})
     failed = {}
     for r in rows:
-        rule = first_failed_rule(r, removed)
+        rule = first_failed_rule(r, removed, counts)
         if rule:
             failed[r["move_name"]] = rule
             counts[rule] += 1
@@ -185,16 +201,17 @@ def load_metadata(data):
         if m:
             versions.setdefault(int(m.group(1)), {})[m.group(2)] = p
     if not versions:
-        raise SystemExit(f"no metadata found under {md} (expected seed_metadata_v00N.parquet or .csv); fetch it first")
+        raise SystemExit(
+            f"no metadata found under {md} (expected seed_metadata_v00N.csv, or .parquet with pandas installed); fetch it first"
+        )
     best = versions[max(versions)]
-    if "parquet" in best:
+    if "csv" not in best:  # parquet only when no CSV is present (the dataset ships both)
         try:
             import pandas as pd
 
             return pd.read_parquet(best["parquet"]).astype(object).to_dict("records")
-        except Exception as e:  # no pandas / pyarrow, or unreadable: fall back to CSV
-            if "csv" not in best:
-                raise SystemExit(f"cannot read {best['parquet']} ({e}); install pandas and pyarrow or provide the CSV")
+        except Exception as e:
+            raise SystemExit(f"only {best['parquet']} found and it cannot be read ({e}); install pandas and pyarrow")
     with open(best["csv"], newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 
@@ -225,6 +242,8 @@ def main(argv=None):
         f"clips after filters: {sel.n_kept}",
     ]
     lines += [f"filter {k}: {sel.counts[k]}" for k in RULES]
+    lines += [f"name stem {st}: excluded {sel.counts['stem:' + st]}" for st in NAME_STEMS]
+    lines.append(f"names kept by the allow-list ({', '.join(NAME_ALLOW)}): {sel.counts['allowed:name']}")
     lines.append(f"floor / get-up / crawl + AMP hours: {sel.floor_hours:.3f}")
     for h in sorted(sel.lists):
         share = sel.floor_hours / sel.hours[h] if sel.hours[h] else 0.0
