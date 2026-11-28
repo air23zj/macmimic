@@ -1,10 +1,10 @@
-"""Bit-identity guard for the trainer: a shrunk `--preset macmimic` run (32 worlds, 64-unit networks, 6 iterations, with
-the preset's --overlap and the other systems flags, which reproduce bit for bit: two runs gave identical digests; the
-schedule flags make one probe sweep (iterations 4 to 7, on the worker thread, with its focus-replay draw) and the policy
-batch switch (iteration 4) happen inside the run) must
-end in the same checkpoint and log as the one recorded in tests/data/train_golden.json. New trainer options must leave
-this run unchanged when off. To re-record after an intended change, run the stored arguments and put the output of
-tools/train_digest.py in the file, with the new commit."""
+"""Bit-identity guard for the trainer: a shrunk `--preset macmimic` run (32 worlds, 64-unit networks, 14 iterations,
+with the preset's --overlap and the other systems flags, which reproduce bit for bit: two runs gave identical digests;
+the schedule flags make one probe sweep (iterations 4 to 7, on the worker thread, with its focus-replay draw) and the
+policy batch switch (iteration 4) happen inside the run) must end in the same checkpoint and log as the one recorded
+in tests/data/train_golden.json. New trainer options must leave this run unchanged when off. To re-record after an
+intended change, run the stored arguments and put the output of tools/train_digest.py in the file, with the new
+commit."""
 
 import json
 import subprocess

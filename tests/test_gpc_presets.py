@@ -6,7 +6,7 @@ import pytest
 from supermimic_mlx.train_args import PRESETS, parse_args
 
 GPC_FLAGS = dict(pi_ref_skip=False, pi_fsq="16x7", pi_proprio_only=True, goal_robot_relative=True, self_collision=True,
-                 goal_stride=5)  # fmt: skip
+                 goal_stride=5, precision="bf16")  # fmt: skip
 
 
 def _diff(a, b) -> dict:
@@ -21,7 +21,7 @@ def test_gpc_tracker_is_macmimic_plus_the_gpc_flags():
 def test_supergpc_tracker_is_blinkmimic_plus_super_gpc_settings():
     a, b = parse_args(["--preset", "supergpc_tracker"]), parse_args(["--preset", "blinkmimic"])
     own = dict(GPC_FLAGS, pi_batch=4096, wm_batches=10, wm_hidden="2048,2048,2048", eprobe_tile=300,
-               eprobe_lead_min=200, eprobe_lead_max=450)  # fmt: skip
+               eprobe_lead_min=200, eprobe_lead_max=450, wm_mirror=0.0, iterations=6000)  # fmt: skip
     for k, v in own.items():
         assert getattr(a, k) == v, k
     # the probe tiles and lead-ins are stated explicitly but equal the parser's defaults, which blinkmimic keeps

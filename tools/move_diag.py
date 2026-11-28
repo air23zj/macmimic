@@ -4,6 +4,7 @@ import sys
 import numpy as np, mlx.core as mx
 from supermimic_mlx import networks
 from supermimic_mlx.checkpoint import load_tree
+from supermimic_mlx.evaluate import require_plain_run
 from supermimic_mlx.kinematics import Kinematics
 from supermimic_mlx.mdp import MDP, unflatten_state
 from supermimic_mlx.motion import MotionLib
@@ -12,6 +13,8 @@ from supermimic_mlx.optim import unflat
 from supermimic_mlx.robots import g1
 from supermimic_mlx.sim import TrackingSim, XiLayout
 
+for path in sys.argv[1:]:
+    require_plain_run(load_tree(path)["meta"]["args"], "move_diag")  # before anything is built
 kin = Kinematics(); m = MotionLib.from_dir(g1.MOTION_DIR, kin, g1.load_motion); layout = XiLayout(); mdp = MDP(kin, m, layout.dim)
 c = m.names.index("dance1_subject1"); c0 = int(m.clip_start_np[c])
 STARTS = np.array([5100, 5200, 5250, 5280, 5300, 5310, 5320, 5330, 5340, 5350, 5360, 5370, 5380, 5700, 5740, 5760, 5780, 5790, 5800, 5810])

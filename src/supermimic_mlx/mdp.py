@@ -2,6 +2,10 @@
 
 State tuple ``S = (p, R, v, w, q, qd)``: root position, rotation matrix, world linear/angular velocity of the root
 link frame, joint positions and velocities.
+
+The proprioception-only observation (``MDP(proprio_only=True)``) follows ``actor_observation`` of super-gpc
+(src/super_gpc/tasks/tracking/mdp/observations.py, commit b5639f0, Apache-2.0; see THIRD_PARTY_NOTICES.md), with
+MacMimic's layout.
 """
 
 from __future__ import annotations

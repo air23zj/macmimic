@@ -51,16 +51,20 @@ PRESETS["finetune_superdex"] = dict(PRESETS["blinkmimic"], sim_backend="superdex
 # FSQ motion code, a proprioception-only decoder, the reference window relative to the robot's torso over 0-900 ms
 # (stride 5 from offset 0), self-collision between the legs, and no reference skip (the prior has no reference to add:
 # every action passes through the code). The world model, critic, contact reward, policy average and probes stay
-# MacMimic's.
+# MacMimic's. precision="bf16": super-gpc trains the decoder and dynamics under bf16 autocast; the automatic choice
+# (hw.py) flips between fp32 and bf16 on a noisy start-up benchmark (a reference run measured 5.81 vs 6.18 TFLOPS and
+# trained in fp32, a smoke run the other way).
 PRESETS["gpc_tracker"] = dict(PRESETS["macmimic"], pi_ref_skip=False, pi_fsq="16x7", pi_proprio_only=True,
-                              goal_robot_relative=True, self_collision=True, goal_stride=5)
+                              goal_robot_relative=True, self_collision=True, goal_stride=5, precision="bf16")
 # SuperGPC tracker (same section): the GPC tracker on the BlinkMimic recipe with super-gpc's Stage 1 settings where they
 # differ from MacMimic's (policy batch 4,096, 10 updates of a 2048-wide world model, its probe tiles and lead-ins): the
-# reference for the GPC tracker's time to target and its code usage (token perplexity).
+# reference for the GPC tracker's time to target and its code usage (token perplexity). precision="bf16" as above;
+# wm_mirror=0.0 (super-gpc has no mirror augmentation; BlinkMimic's 0.5 is dropped); iterations=6000 (a GPC tracker is
+# harder than BlinkMimic's 3500-iteration budget; a resumed run is not bit-identical).
 PRESETS["supergpc_tracker"] = dict(PRESETS["blinkmimic"], pi_ref_skip=False, pi_fsq="16x7", pi_proprio_only=True,
                                    goal_robot_relative=True, self_collision=True, goal_stride=5, pi_batch=4096,
                                    wm_batches=10, wm_hidden="2048,2048,2048", eprobe_tile=300, eprobe_lead_min=200,
-                                   eprobe_lead_max=450)
+                                   eprobe_lead_max=450, precision="bf16", wm_mirror=0.0, iterations=6000)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -206,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     a("--goal_stride", type=int, default=1, help="spacing of the K goal frames (supermimic_vibed v2: 5, ~0.9 s lookahead)")
     # the GPC tracker (super-gpc's Stage 1; presets gpc_tracker, supergpc_tracker)
     a("--pi_fsq", type=str, default="",
-      help="motion code of the policy: DxL finite scalar quantization, D scalars of L levels (super-gpc: 16x7, decoded "
+      help="motion code of the policy: 16x7 finite scalar quantization, 16 scalars of 7 levels (super-gpc; decoded "
            "as code / 3); '' = the 32-D tanh latent. The encoder runs in fp32 under any --precision")
     a("--pi_proprio_only", action=argparse.BooleanOptionalAction, default=False,
       help="the decoder's observations are proprioception only (93 per frame), without the reference-relative root "

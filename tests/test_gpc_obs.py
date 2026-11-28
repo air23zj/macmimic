@@ -140,7 +140,7 @@ def test_aligned_goal_matches_a_numpy_reference(world):
     p, R = random_torso(8)
     got = motion.goal_aligned(mx.array(f), K, mx.array(p), mx.array(R))
     np.testing.assert_allclose(np.array(got), aligned_np(motion, f, K, p.astype(np.float64), R.astype(np.float64)),
-                               atol=1e-4)  # fmt: skip
+                               atol=1e-5)  # fmt: skip
 
 
 @need_motion
@@ -153,7 +153,7 @@ def test_aligned_goal_clamps_at_the_clip_end(world):
     assert max(idx[0]) == end and idx[0][-1] == end
     got = motion.goal_aligned(mx.array(f), K, mx.array(p), mx.array(R))
     want = aligned_np(motion, f, K, p.astype(np.float64), R.astype(np.float64), idx=idx)
-    np.testing.assert_allclose(np.array(got), want, atol=1e-4)
+    np.testing.assert_allclose(np.array(got), want, atol=1e-5)
 
 
 @need_motion
@@ -170,3 +170,23 @@ def test_aligned_goal_gradient_reaches_the_robot_state(world):
 
     g = np.array(mx.grad(loss)(p))
     assert np.isfinite(g).all() and np.abs(g).sum() > 0
+
+
+@need_motion
+def test_torso_pose_is_the_reference_torso_on_reference_states(world):
+    kin, motion = world
+    mdp = MDP(kin, motion, 40)
+    f = frames(motion, 8)
+    p_t, R_t = mdp.torso_pose(state_at(motion, f, noise=0.0))
+    np.testing.assert_allclose(np.array(p_t), np.array(motion.body_p[f, TORSO]), atol=1e-5)
+    np.testing.assert_allclose(np.array(R_t), np.array(motion.body_R[f, TORSO]), atol=1e-5)
+
+
+@need_motion
+def test_goal_is_goal_aligned_of_the_torso_pose_when_robot_relative(world):
+    kin, motion = world
+    mdp = MDP(kin, motion, 40, goal_robot_relative=True)
+    f = frames(motion, 8)
+    S = state_at(motion, f)
+    want = motion.goal_aligned(f, K, *mdp.torso_pose(S))
+    np.testing.assert_array_equal(np.array(mdp.goal(S, f, K)), np.array(want))

@@ -25,6 +25,7 @@ import numpy as np
 
 from supermimic_mlx import networks
 from supermimic_mlx.checkpoint import load_tree
+from supermimic_mlx.evaluate import run_options
 from supermimic_mlx.kinematics import Kinematics
 from supermimic_mlx.mdp import MAX_STEP_REWARD, MDP, unflatten_state
 from supermimic_mlx.motion import MotionLib
@@ -46,16 +47,22 @@ args = parser.parse_args()
 kin = Kinematics()
 motion = MotionLib.from_dir(g1.MOTION_DIR, kin, g1.load_motion)
 layout = XiLayout()
-mdp = MDP(kin, motion, layout.dim)
 C, J = len(motion.names), len(g1.JOINT_NAMES)
-FEET = mdp.feet
 
 
 def run(cks):
     M = len(cks)
     N = C * M
-    env = TrackingSim(N, motion, mdp, layout, eval_mode=True, nthread=args.threads, backend=args.sim_backend)
     a0 = cks[0]["meta"]["args"]
+    opts = run_options(a0)  # a GPC checkpoint's observation, goal and simulator, as supermimic_mlx.evaluate builds them
+    if any(run_options(ck["meta"]["args"]) != opts for ck in cks):
+        raise SystemExit("eval_metrics: the checkpoints differ in GPC tracker options (--pi_proprio_only, "
+                         "--goal_robot_relative, --self_collision); evaluate them in separate calls")
+    proprio_only, goal_robot_relative, self_collision = opts
+    mdp = MDP(kin, motion, layout.dim, proprio_only=proprio_only, goal_robot_relative=goal_robot_relative)
+    FEET = mdp.feet
+    env = TrackingSim(N, motion, mdp, layout, eval_mode=True, nthread=args.threads, backend=args.sim_backend,
+                      self_collision=self_collision)  # fmt: skip
     networks.set_compute_dtype(mx.bfloat16 if a0.get("precision") == "bf16" else None)
     K, Hh = a0["goal_frames"], a0["hist"]
     motion.goal_stride = a0.get("goal_stride", 1)
@@ -66,9 +73,10 @@ def run(cks):
         pis.append(pi)
 
     def act(s, a_prev, xi, f, hist):
-        o = mdp.obs(unflatten_state(s), a_prev, xi, f)
+        S = unflatten_state(s)
+        o = mdp.obs(S, a_prev, xi, f)
         hist = mx.concatenate((hist[:, 1:], o[:, None]), 1)
-        g = motion.goal(f, K)
+        g = mdp.goal(S, f, K)
         return mx.concatenate([pi(hist[m * C : (m + 1) * C], g[m * C : (m + 1) * C]) for m, pi in enumerate(pis)]), hist
 
     def metrics(s1, f1):

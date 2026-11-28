@@ -66,8 +66,10 @@ def test_policy_from_args_parses_pi_fsq():
     on = policy_from_args(base | {"pi_fsq": "16x7"}, 93, 40, 29)
     assert on.fsq_half_levels == 3 and on.dec.layers[0].weight.shape[1] == 16 + 93 * 10
     assert on.codes(mx.zeros((1, 40))).shape == (1, 16)
-    for bad in ("16x6", "abc"):
-        with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="FSQ"):
+        off.codes(mx.zeros((1, 40)))
+    for bad in ("16x6", "abc", "16x5", "8x7", "16x9"):  # only the 16 x 7 packing of gpc/tokens.py is supported
+        with pytest.raises(ValueError, match="16x7"):
             policy_from_args(base | {"pi_fsq": bad}, 93, 40, 29)
 
 
@@ -81,3 +83,22 @@ def test_code_stats_on_uniform_and_collapsed_codes():
     s = code_stats(u)
     assert s["tok_ppl"] > 0.9 * 2401 and s["tok_entropy_ratio"] > 0.9
     assert s["code_distinct"] > 0.99 and s["extreme_frac"] == pytest.approx(2 / 7, abs=0.01)
+
+
+def test_code_stats_levels_and_per_token_perplexity():
+    rng = np.random.default_rng(1)
+    u = rng.integers(-3, 4, size=(50_000, 16)).astype(np.float32)
+    s = code_stats(u)
+    assert s["levels_used"] == 7.0 and s["level_entropy_ratio"] > 0.99
+    assert len(s["tok_ppl_each"]) == 4 and s["tok_ppl_min"] == min(s["tok_ppl_each"])
+    assert s["tok_ppl"] == pytest.approx(np.mean(s["tok_ppl_each"]))
+    c = u.copy()
+    c[:, 5] = 2.0  # one scalar collapsed: 1 of the 7 levels used by it
+    s = code_stats(c)
+    assert s["levels_used"] == pytest.approx((15 * 7 + 1) / 16)
+    assert s["level_entropy_ratio"] == pytest.approx(15 / 16, abs=0.01)
+    t = u.copy()
+    t[:, 8:12] = 0.0  # token 2 collapsed, the others uniform
+    s = code_stats(t)
+    assert s["tok_ppl_min"] == pytest.approx(1.0) and s["tok_ppl_each"][2] == pytest.approx(1.0)
+    assert s["tok_ppl"] > 0.7 * 2401 and s["levels_used"] == pytest.approx((12 * 7 + 4) / 16)

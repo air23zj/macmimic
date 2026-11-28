@@ -195,7 +195,8 @@ def fsq(pre: mx.array, half_levels: int = 3) -> tuple[mx.array, mx.array]:
 
     Returns (decoder latent = codes / h, integer-valued float codes). ``mx.round`` rounds half to even, like
     ``torch.round``. Ported from ``fsq`` in super-gpc's ``src/super_gpc/rl/networks.py`` (commit b5639f0, Apache-2.0;
-    see THIRD_PARTY_NOTICES.md): without the third return value (the bounded pre-round values), half levels a parameter.
+    see THIRD_PARTY_NOTICES.md). Changes: the number of half levels is a parameter, and the third return value (the
+    bounded pre-round values) is dropped.
     """
     bounded = half_levels * mx.tanh(pre)
     codes = mx.round(bounded)
@@ -244,13 +245,16 @@ class Policy(nn.Module):
         return self
 
     def encode(self, goal: mx.array) -> mx.array:
-        """Motion latent z from the goal features (reference only, independent of the robot state)."""
+        """Motion latent z from the goal features (an encoder of the goal alone; with a robot-relative goal the goal
+        itself depends on the robot's torso pose)."""
         if self.fsq_half_levels is not None:
             return fsq(self.enc(self.goal_norm(goal)), self.fsq_half_levels)[0]
         return mx.tanh(self.enc(self.goal_norm(goal)))
 
     def codes(self, goal: mx.array) -> mx.array:
         """Integer-valued float FSQ codes (..., z_dim) of the goal features (``fsq_half_levels`` set)."""
+        if self.fsq_half_levels is None:
+            raise ValueError("Policy.codes needs an FSQ policy (--pi_fsq)")
         return fsq(self.enc(self.goal_norm(goal)), self.fsq_half_levels)[1]
 
     def __call__(self, obs_hist: mx.array, goal: mx.array, z: mx.array | None = None) -> mx.array:
@@ -289,13 +293,9 @@ def policy_from_args(a_: dict, obs_dim: int, goal_dim: int, J: int) -> Policy:
     widths = lambda k: tuple(int(x) for x in a_[k].split(","))  # noqa: E731
     ref_skip = (GOAL_Q_OFFSET, g1.default_joint_pos().tolist(), g1.action_scales().tolist()) if a_.get("pi_ref_skip") else None
     kw = {}
-    if a_.get("pi_fsq", ""):  # "DxL": D code scalars of L (odd) levels
-        try:
-            d, l_ = (int(x) for x in a_["pi_fsq"].split("x"))
-        except ValueError:
-            raise ValueError(f"--pi_fsq {a_['pi_fsq']!r}: expected DxL, e.g. 16x7") from None
-        if d < 1 or l_ < 3 or l_ % 2 == 0:
-            raise ValueError(f"--pi_fsq {a_['pi_fsq']!r}: D >= 1 and an odd number of levels L >= 3 are required")
-        kw = dict(z_dim=d, fsq_half_levels=(l_ - 1) // 2)
+    if a_.get("pi_fsq", ""):  # "16x7": 16 code scalars of 7 levels
+        if a_["pi_fsq"] != "16x7":  # the token packing and the code statistics (gpc/tokens.py) are 16 x 7
+            raise ValueError(f"--pi_fsq {a_['pi_fsq']!r}: only '16x7' is supported (or '' for the tanh latent)")
+        kw = dict(z_dim=16, fsq_half_levels=3)
     return Policy(obs_dim, goal_dim, J, hist=a_["hist"], enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"),
                   ref_skip=ref_skip, **kw)  # fmt: skip

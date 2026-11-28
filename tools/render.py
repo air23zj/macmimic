@@ -40,9 +40,10 @@ p.add_argument("--height", type=int, default=480)
 a = p.parse_args()
 
 ev = Evaluator(nthread=1, clips=[a.clip])
-m, env, mdp = ev.motion, ev.env, ev.mdp
 ck = load_tree(a.ckpt)
 ar = ck["meta"]["args"]
+ev._configure(ar)  # the MDP and simulator for the checkpoint's options (a GPC checkpoint's observation and goal)
+m, env, mdp = ev.motion, ev.env, ev.mdp
 K, Hh = ar["goal_frames"], ar["hist"]
 m.goal_stride = ar.get("goal_stride", 1)
 pi = policy_from_args(ar, mdp.obs_dim, m.goal_dim(K), len(g1.JOINT_NAMES))
@@ -61,7 +62,7 @@ for t in range(int(a.seconds / 0.02) + (f_rec - f0)):
     s = env.state_flat()
     o = mdp.obs(unflatten_state(mx.array(s)), mx.array(env.a_prev), mx.array(env.xi), mx.array(env.f.astype(np.int32)))
     hist = mx.concatenate((hist[:, 1:], o[:, None]), 1)
-    act = np.array(pi(hist, m.goal(mx.array(env.f.astype(np.int32)), K)))
+    act = np.array(pi(hist, mdp.goal(unflatten_state(mx.array(s)), mx.array(env.f.astype(np.int32)), K)))
     rec = env.f[0] >= f_rec
     if rec:
         qs.append(env.qpos[0].copy()), fs.append(int(env.f[0]))

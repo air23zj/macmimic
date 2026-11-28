@@ -37,11 +37,37 @@ def run_options(a_: dict) -> tuple[bool, bool, bool]:
     return tuple(bool(a_.get(k, False)) for k in ("pi_proprio_only", "goal_robot_relative", "self_collision"))
 
 
+def gpc_options_on(a_: dict) -> list[str]:
+    """The GPC tracker options a run's arguments turn on (--pi_fsq and run_options' three), by flag name."""
+    names = ("pi_proprio_only", "goal_robot_relative", "self_collision")
+    return (["pi_fsq"] if a_.get("pi_fsq", "") else []) + [k for k, on in zip(names, run_options(a_)) if on]
+
+
+def require_plain_run(a_: dict, tool: str):
+    """For tools that build the default MDP and simulator: exit with a clear message on a GPC checkpoint (its
+    observation, goal and simulator differ) instead of reporting numbers on the wrong ones."""
+    on = gpc_options_on(a_)
+    if on:
+        flags = ", ".join("--" + k for k in on)
+        raise SystemExit(f"{tool}: this checkpoint was trained with GPC tracker options ({flags}), which this tool "
+                         "does not support (it builds the default MDP and simulator); use python -m "
+                         "supermimic_mlx.evaluate or tools/eval_metrics.py or tools/render.py")
+
+
 class _EvalEnv:
-    """The MDP and the evaluation simulator, built for a checkpoint's options (the defaults until one needs others)."""
+    """The MDP and the evaluation simulator, built (lazily, once) for the first checkpoint's options and rebuilt only
+    if a later checkpoint's differ."""
+
+    opts = None
+    env = None
 
     def _build(self, opts: tuple[bool, bool, bool]):
         proprio_only, goal_robot_relative, self_collision = opts
+        if self.env is not None:  # release the replaced simulator's workers (a MuJoCo Batch needs no closing)
+            close = getattr(self.env.batch, "close", None)
+            if close is not None:
+                close()
+            self.env = None
         self.mdp = MDP(self.kin, self.motion, self.layout.dim, proprio_only=proprio_only,
                        goal_robot_relative=goal_robot_relative)  # fmt: skip
         self.env = TrackingSim(self.N, self.motion, self.mdp, self.layout, eval_mode=True, nthread=self.nthread,
@@ -62,7 +88,6 @@ class Evaluator(_EvalEnv):
         self.clips = np.arange(len(m.names)) if clips is None else np.array([m.names.index(c) for c in clips])
         self.N = len(self.clips)
         self.nthread, self.backend = nthread, backend
-        self._build(run_options({}))
 
     def evaluate(self, ck: dict, record: str | None = None) -> dict:
         a_ = ck["meta"]["args"]
@@ -140,7 +165,6 @@ class BatchEvaluator(_EvalEnv):
         self.layout = XiLayout()
         self.C = len(self.motion.names)
         self.N, self.nthread, self.backend = self.C * G, nthread, backend
-        self._build(run_options({}))
         self.pis, self.act_c, self.sig = None, None, None
 
     def _setup(self, a_: dict):
@@ -171,7 +195,7 @@ class BatchEvaluator(_EvalEnv):
     def evaluate(self, cks: list[dict]) -> list[dict]:
         assert 0 < len(cks) <= self.G
         a_ = cks[0]["meta"]["args"]
-        self._setup(a_)  # may rebuild the simulator (a checkpoint's options)
+        self._setup(a_)  # builds the simulator (and rebuilds it if a later group's options differ)
         m, env, C, G = self.motion, self.env, self.C, self.G
         for i in range(G):  # unused slots replay the last checkpoint (results dropped)
             self.pis[i].update(unflat(cks[min(i, len(cks) - 1)]["pi"]))
@@ -309,8 +333,11 @@ def eval_run_batched(a):
 
 
 def _codes_s(res: dict) -> str:
-    """--pi_fsq checkpoints: the code statistics for the progress line (the result files carry all four)."""
-    return f", tok_ppl {res['tok_ppl']:.1f}, code_distinct {res['code_distinct']:.3f}" if "tok_ppl" in res else ""
+    """--pi_fsq checkpoints: the code statistics for the progress line (the result files carry all of them)."""
+    if "tok_ppl" not in res:
+        return ""
+    return (f", tok_ppl {res['tok_ppl']:.1f} (min {res['tok_ppl_min']:.1f}), code_distinct {res['code_distinct']:.3f}, "
+            f"levels_used {res['levels_used']:.2f}")
 
 
 def _prunes(a) -> bool:

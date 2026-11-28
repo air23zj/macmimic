@@ -4,6 +4,7 @@ import sys, time
 import numpy as np, mlx.core as mx
 from supermimic_mlx import networks
 from supermimic_mlx.checkpoint import load_tree
+from supermimic_mlx.evaluate import require_plain_run
 from supermimic_mlx.kinematics import Kinematics
 from supermimic_mlx.mdp import MDP, unflatten_state
 from supermimic_mlx.motion import MotionLib
@@ -15,6 +16,7 @@ from supermimic_mlx.sim import TrackingSim, XiLayout
 ck = load_tree(sys.argv[1]); SKIP = int(sys.argv[2]) if len(sys.argv) > 2 else 30; NT = int(sys.argv[3]) if len(sys.argv) > 3 else 6
 TILE, LEAD = 600, 150
 a_ = ck["meta"]["args"]; K, Hh = a_["goal_frames"], a_["hist"]
+require_plain_run(a_, "probe_failmap")
 kin = Kinematics(); m = MotionLib.from_dir(g1.MOTION_DIR, kin, g1.load_motion); layout = XiLayout(); mdp = MDP(kin, m, layout.dim)
 networks.set_compute_dtype(mx.bfloat16 if a_.get("precision") == "bf16" else None)
 m.goal_stride = a_.get("goal_stride", 1)

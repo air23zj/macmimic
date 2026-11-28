@@ -137,8 +137,9 @@ class MotionLib:
         robot's torso pose. Same width and per-frame layout as ``goal``.
 
         Ports ``encoder_features`` (super-gpc, src/super_gpc/tasks/tracking/mdp/observations.py:146-175, commit
-        b5639f0, Apache-2.0). Changed: the per-frame layout is MacMimic's (position, 6D rotation, linear and angular
-        velocity, q, 0.1 * qd; ``mat_to_6d`` takes the first two columns), and MLX tables replace torch tensors."""
+        b5639f0, Apache-2.0). Changed: the 6D rotation is flattened as ``mat_to_6d`` does (the two columns read row
+        by row: r00, r01, r10, ...), super-gpc's flattens column by column (first column, then second); the joint
+        velocities are scaled by 0.1 as in ``goal``; MLX tables replace torch tensors."""
         end = self.clip_end[self.clip_id[f]]
         fa = mx.minimum(f[:, None] + self.goal_stride * mx.arange(K, dtype=f.dtype), end[:, None])
         rp, rR = self.body_p[f, TORSO], self.body_R[f, TORSO]

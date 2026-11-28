@@ -18,7 +18,7 @@ import os
 import sys
 import time
 
-from supermimic_mlx.train_args import PRESETS, build_parser, parse_args  # noqa: F401  (PRESETS: re-exported)
+from supermimic_mlx.train_args import build_parser, parse_args
 
 args = parse_args()
 NET_KEYS = ("wm_hidden", "enc_hidden", "dec_hidden", "wm_structured", "pi_ref_skip", "hist", "goal_frames", "horizon",
@@ -629,7 +629,8 @@ def apply_deferred(deferred: list):
     deferred.clear()
 
 
-CODE_COLS = ("tok_ppl", "tok_entropy_ratio", "code_distinct", "extreme_frac") if args.pi_fsq else ()  # train_log.csv
+CODE_COLS = (("tok_ppl", "tok_ppl_min", "tok_entropy_ratio", "code_distinct", "extreme_frac", "levels_used")
+             if args.pi_fsq else ())  # train_log.csv
 
 
 def code_usage() -> dict:
@@ -1082,7 +1083,8 @@ for it in range(start_it, args.iterations):
               f"surv {row[9]:.3f} | sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | "
               f"{ips:.2f} it/s (collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f} ms) | gpu peak {mx.get_peak_memory() / 2**30:.1f} GB, active {mx.get_active_memory() / 2**30:.1f} GB"
               + (f" | tok_ppl {cs['tok_ppl']:.1f} tok_entropy_ratio {cs['tok_entropy_ratio']:.3f} "
-                 f"code_distinct {cs['code_distinct']:.3f} extreme_frac {cs['extreme_frac']:.3f}" if cs else ""),
+                 f"code_distinct {cs['code_distinct']:.3f} extreme_frac {cs['extreme_frac']:.3f} "
+                 f"tok_ppl_min {cs['tok_ppl_min']:.1f} levels_used {cs['levels_used']:.2f}" if cs else ""),
               flush=True)  # fmt: skip
         if args.profile and PROF:
             print("  profile (ms / iteration): " + ", ".join(f"{k} {v / args.log_every:.1f}" for k, v in sorted(PROF.items())), flush=True)

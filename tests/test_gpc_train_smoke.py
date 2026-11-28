@@ -11,12 +11,18 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+
+from train_digest import digest  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = json.loads((ROOT / "tests" / "data" / "train_golden.json").read_text())
 assert GOLDEN["args"][:2] == ["--preset", "macmimic"]
 SIZE = GOLDEN["args"][2:]  # the golden run's shrunk sizes and schedule (one probe sweep, the policy-batch switch)
 NEW_KEYS = ("pi_fsq", "pi_proprio_only", "goal_robot_relative", "self_collision")
 CODE_KEYS = ("tok_ppl", "tok_entropy_ratio", "code_distinct", "extreme_frac")
+LOG_KEYS = CODE_KEYS + ("tok_ppl_min", "levels_used")  # the training log and CSV
+EVAL_KEYS = LOG_KEYS + ("tok_ppl_each", "level_entropy_ratio")  # the evaluation's JSON
 CLIPS = "walk1_subject1,run1_subject2"
 
 pytestmark = pytest.mark.skipif(not (ROOT / "data" / "lafan1_g1").is_dir(),
@@ -31,7 +37,8 @@ def _run(*cmd) -> str:
 
 def _evaluate(ckpt: Path) -> dict:
     out = _run("supermimic_mlx.evaluate", "--ckpt", str(ckpt), "--clips", CLIPS, "--threads", "2")
-    return json.loads(out[out.index("{") :])
+    out = "\n" + out
+    return json.loads(out[out.rindex("\n{\n") + 1 :])  # the indented object printed last (not an earlier `{`)
 
 
 @pytest.fixture(scope="module")
@@ -64,22 +71,41 @@ def test_gpc_tracker_trains_a_few_iterations_and_logs_code_stats(gpc_run):
     rows = list(csv.DictReader(open(d / "train_log.csv")))
     assert len(rows) == 14
     for r in rows:
-        assert all(math.isfinite(float(r[k])) for k in CODE_KEYS), r
+        assert all(math.isfinite(float(r[k])) for k in LOG_KEYS), r
+        assert 1.0 <= float(r["tok_ppl_min"]) <= float(r["tok_ppl"]) and 1.0 <= float(r["levels_used"]) <= 7.0, r
         assert 1.0 <= float(r["tok_ppl"]) <= 2401.0, r
         assert 0.0 < float(r["code_distinct"]) <= 1.0 and 0.0 <= float(r["extreme_frac"]) <= 1.0, r
     assert int(rows[-1]["nonfinite"]) == 0
     lines = [x for x in stdout.splitlines() if x.startswith("it ")]
-    assert len(lines) == 14 and all(f"{k} " in x for x in lines for k in CODE_KEYS)
+    assert len(lines) == 14 and all(f"{k} " in x for x in lines for k in LOG_KEYS)
     assert "--eprobe it 7" in stdout  # the probe sweep ran (robot-relative goals on the probe worlds)
+
+
+def test_gpc_run_is_deterministic(gpc_run, tmp_path):
+    """The same tiny GPC run twice ends in the same checkpoint and log (the hill-climb's A/Bs rely on bit-identity)."""
+    _run("supermimic_mlx.train", "--preset", "gpc_tracker", *SIZE, "--log_dir", str(tmp_path))
+    assert digest(str(tmp_path)) == digest(str(gpc_run[0]))
+
+
+def test_batched_and_single_evaluators_give_the_same_results_and_code_stats(gpc_run):
+    from supermimic_mlx.checkpoint import load_tree
+    from supermimic_mlx.evaluate import BatchEvaluator, Evaluator
+
+    ck = load_tree(str(gpc_run[0] / "ckpt_000014"))
+    one = Evaluator(nthread=2).evaluate(ck)
+    many = BatchEvaluator(1, nthread=2).evaluate([ck])[0]
+    assert many["norm_return"] == pytest.approx(one["norm_return"], rel=1e-4) and many["failed"] == one["failed"]
+    for k in EVAL_KEYS:
+        assert many[k] == pytest.approx(one[k], rel=1e-4), k
 
 
 def test_evaluate_reads_a_gpc_checkpoint_and_an_old_one(gpc_run, old_run):
     res = _evaluate(gpc_run[0] / "ckpt_000014")
-    assert all(k in res for k in CODE_KEYS), res
-    assert 1.0 <= res["tok_ppl"] <= 2401.0
+    assert all(k in res for k in EVAL_KEYS), res
+    assert 1.0 <= res["tok_ppl"] <= 2401.0 and len(res["tok_ppl_each"]) == 4 and 1.0 <= res["levels_used"] <= 7.0
     assert "pi_fsq" not in json.loads((old_run / "ckpt_000014.json").read_text())["args"]
     old = _evaluate(old_run / "ckpt_000014")
-    assert "norm_return" in old and not any(k in old for k in CODE_KEYS), old
+    assert "norm_return" in old and not any(k in old for k in EVAL_KEYS), old
 
 
 def test_init_from_an_old_run_takes_over_its_networks_with_the_new_options_off(old_run, tmp_path):
