@@ -21,6 +21,7 @@ import numpy as np
 
 from . import networks
 from .checkpoint import checkpoint_paths, load_tree, prune_checkpoints
+from .gpc.tokens import code_stats
 from .kinematics import Kinematics
 from .mdp import MAX_STEP_REWARD, MDP, unflatten_state
 from .motion import MotionLib
@@ -30,30 +31,56 @@ from .robots import g1
 from .sim import TrackingSim, XiLayout
 
 
-class Evaluator:
+def run_options(a_: dict) -> tuple[bool, bool, bool]:
+    """(--pi_proprio_only, --goal_robot_relative, --self_collision) of a run's arguments; off for a run from before
+    them."""
+    return tuple(bool(a_.get(k, False)) for k in ("pi_proprio_only", "goal_robot_relative", "self_collision"))
+
+
+class _EvalEnv:
+    """The MDP and the evaluation simulator, built for a checkpoint's options (the defaults until one needs others)."""
+
+    def _build(self, opts: tuple[bool, bool, bool]):
+        proprio_only, goal_robot_relative, self_collision = opts
+        self.mdp = MDP(self.kin, self.motion, self.layout.dim, proprio_only=proprio_only,
+                       goal_robot_relative=goal_robot_relative)  # fmt: skip
+        self.env = TrackingSim(self.N, self.motion, self.mdp, self.layout, eval_mode=True, nthread=self.nthread,
+                               backend=self.backend, self_collision=self_collision)  # fmt: skip
+        self.opts = opts
+
+    def _configure(self, a_: dict):
+        if run_options(a_) != self.opts:
+            self._build(run_options(a_))
+
+
+class Evaluator(_EvalEnv):
     def __init__(self, nthread: int | None = None, clips: list[str] | None = None, backend: str = "mujoco"):
         self.kin = Kinematics()
         self.motion = MotionLib.from_dir(g1.MOTION_DIR, self.kin, g1.load_motion)
         self.layout = XiLayout()
-        self.mdp = MDP(self.kin, self.motion, self.layout.dim)
         m = self.motion
         self.clips = np.arange(len(m.names)) if clips is None else np.array([m.names.index(c) for c in clips])
         self.N = len(self.clips)
-        self.env = TrackingSim(self.N, m, self.mdp, self.layout, eval_mode=True, nthread=nthread, backend=backend)
+        self.nthread, self.backend = nthread, backend
+        self._build(run_options({}))
 
     def evaluate(self, ck: dict, record: str | None = None) -> dict:
-        m, env, N = self.motion, self.env, self.N
         a_ = ck["meta"]["args"]
+        self._configure(a_)
+        m, env, N = self.motion, self.env, self.N
         K, Hh = a_["goal_frames"], a_["hist"]
         networks.set_compute_dtype(mx.bfloat16 if a_.get("precision") == "bf16" else None)  # as trained (upstream: AMP)
         self.motion.goal_stride = a_.get("goal_stride", 1)
         pi = policy_from_args(a_, self.mdp.obs_dim, m.goal_dim(K), len(g1.JOINT_NAMES))
         pi.update(unflat(ck["pi"]))
+        fsq = bool(a_.get("pi_fsq", ""))  # --pi_fsq: the motion codes of every evaluated step, for code_stats
 
         def act(s, a_prev, xi, f, hist):
-            o = self.mdp.obs(unflatten_state(s), a_prev, xi, f)
+            S = unflatten_state(s)
+            o = self.mdp.obs(S, a_prev, xi, f)
             hist = mx.concatenate((hist[:, 1:], o[:, None]), 1)
-            return pi(hist, m.goal(f, K)), hist
+            g = self.mdp.goal(S, f, K)
+            return (pi(hist, g), hist) + ((pi.codes(g),) if fsq else ())
 
         act_c = mx.compile(act)
         env.done_eval[:] = False
@@ -65,12 +92,16 @@ class Evaluator:
         o0 = self.mdp.obs(unflatten_state(mx.array(s)), mx.array(env.a_prev), mx.array(env.xi), mx.array(env.f.astype(np.int32)))
         hist = mx.broadcast_to(o0[:, None], (N, Hh, o0.shape[-1]))
         traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
+        codes = []
         while not env.done_eval.all():
             # the first history is H copies of o_0; the first call shifts in o_0 again (upstream's first step)
             s = env.state_flat()
-            a, hist = act_c(mx.array(s), mx.array(env.a_prev), mx.array(env.xi), mx.array(env.f.astype(np.int32)), hist)
+            a, hist, *c = act_c(mx.array(s), mx.array(env.a_prev), mx.array(env.xi), mx.array(env.f.astype(np.int32)),
+                                hist)  # fmt: skip
             a = np.array(a)
             alive = ~env.done_eval.copy()
+            if fsq:
+                codes.append(np.array(c[0])[alive])
             if record:
                 traj["root_p"].append(s[:, :3]), traj["root_quat"].append(s[:, 3:7]), traj["q"].append(s[:, 13 : 13 + 29])
                 traj["f"].append(env.f.copy()), traj["alive"].append(alive)
@@ -88,6 +119,8 @@ class Evaluator:
             "failed": [names[i] for i in np.nonzero(env.failed_eval)[0]],
             "per_clip": {names[i]: round(float(norm[i]), 4) for i in range(N)},
         }
+        if fsq:
+            res.update(code_stats(np.concatenate(codes)))
         if record:
             np.savez_compressed(record, names=np.array(names), **{k: np.stack(v) for k, v in traj.items()},
                                 ref_root_p=m.np["root_p"], ref_root_R=m.np["root_R"], ref_q=m.np["q"],
@@ -95,7 +128,7 @@ class Evaluator:
         return res
 
 
-class BatchEvaluator:
+class BatchEvaluator(_EvalEnv):
     """G checkpoints evaluated at once: one simulator of 40 G worlds (CPU MuJoCo is deterministic per world, so each
     slice gives the result of evaluating its checkpoint alone), one compiled step running every policy on its slice.
     The policies' parameters are compile inputs: a new group of checkpoints does not recompile."""
@@ -105,34 +138,41 @@ class BatchEvaluator:
         self.kin = Kinematics()
         self.motion = MotionLib.from_dir(g1.MOTION_DIR, self.kin, g1.load_motion)
         self.layout = XiLayout()
-        self.mdp = MDP(self.kin, self.motion, self.layout.dim)
         self.C = len(self.motion.names)
-        self.env = TrackingSim(self.C * G, self.motion, self.mdp, self.layout, eval_mode=True, nthread=nthread, backend=backend)
+        self.N, self.nthread, self.backend = self.C * G, nthread, backend
+        self._build(run_options({}))
         self.pis, self.act_c, self.sig = None, None, None
 
     def _setup(self, a_: dict):
-        sig = tuple(a_.get(k) for k in ("goal_frames", "hist", "enc_hidden", "dec_hidden", "pi_ref_skip", "precision", "goal_stride"))
+        keys = ("goal_frames", "hist", "enc_hidden", "dec_hidden", "pi_ref_skip", "precision", "goal_stride", "pi_fsq")
+        sig = tuple(a_.get(k) for k in keys) + run_options(a_)
         if sig == self.sig:
             return
         self.sig = sig
+        self._configure(a_)
         networks.set_compute_dtype(mx.bfloat16 if a_.get("precision") == "bf16" else None)
         self.motion.goal_stride = a_.get("goal_stride", 1)
         m, C, K = self.motion, self.C, a_["goal_frames"]
         self.pis = [policy_from_args(a_, self.mdp.obs_dim, m.goal_dim(K), len(g1.JOINT_NAMES)) for _ in range(self.G)]
+        self.fsq = bool(a_.get("pi_fsq", ""))  # --pi_fsq: the motion codes of every evaluated step, for code_stats
 
         def act(s, a_prev, xi, f, hist):
-            o = self.mdp.obs(unflatten_state(s), a_prev, xi, f)
+            S = unflatten_state(s)
+            o = self.mdp.obs(S, a_prev, xi, f)
             hist = mx.concatenate((hist[:, 1:], o[:, None]), 1)
-            g = m.goal(f, K)
-            return mx.concatenate([pi(hist[i * C : (i + 1) * C], g[i * C : (i + 1) * C]) for i, pi in enumerate(self.pis)]), hist
+            g = self.mdp.goal(S, f, K)
+            a = mx.concatenate([pi(hist[i * C : (i + 1) * C], g[i * C : (i + 1) * C]) for i, pi in enumerate(self.pis)])
+            if self.fsq:
+                return a, hist, mx.concatenate([pi.codes(g[i * C : (i + 1) * C]) for i, pi in enumerate(self.pis)])
+            return a, hist
 
         self.act_c = mx.compile(act, inputs=[pi.state for pi in self.pis])
 
     def evaluate(self, cks: list[dict]) -> list[dict]:
         assert 0 < len(cks) <= self.G
-        m, env, C, G = self.motion, self.env, self.C, self.G
         a_ = cks[0]["meta"]["args"]
-        self._setup(a_)
+        self._setup(a_)  # may rebuild the simulator (a checkpoint's options)
+        m, env, C, G = self.motion, self.env, self.C, self.G
         for i in range(G):  # unused slots replay the last checkpoint (results dropped)
             self.pis[i].update(unflat(cks[min(i, len(cks) - 1)]["pi"]))
         N = C * G
@@ -145,10 +185,17 @@ class BatchEvaluator:
         s = env.state_flat()
         o0 = self.mdp.obs(unflatten_state(mx.array(s)), mx.array(env.a_prev), mx.array(env.xi), mx.array(env.f.astype(np.int32)))
         hist = mx.broadcast_to(o0[:, None], (N, a_["hist"], o0.shape[-1]))
+        codes = [[] for _ in range(len(cks))]
         while not env.done_eval.all():
             s = env.state_flat()
-            a, hist = self.act_c(mx.array(s), mx.array(env.a_prev), mx.array(env.xi), mx.array(env.f.astype(np.int32)), hist)
+            f = mx.array(env.f.astype(np.int32))
+            a, hist, *c = self.act_c(mx.array(s), mx.array(env.a_prev), mx.array(env.xi), f, hist)
             alive = ~env.done_eval.copy()
+            if self.fsq:
+                c = np.array(c[0])
+                for i in range(len(cks)):
+                    sl = slice(i * C, (i + 1) * C)
+                    codes[i].append(c[sl][alive[sl]])
             out = env.step(np.array(a))
             ret += np.where(alive, out["r"], 0.0)
             env.f = np.minimum(env.f, clip_end - 1)
@@ -165,6 +212,8 @@ class BatchEvaluator:
                 "failed": [m.names[c] for c in np.nonzero(failed)[0]],
                 "per_clip": {m.names[c]: round(float(norm[c]), 4) for c in range(C)},
             })  # fmt: skip
+            if self.fsq:
+                res[-1].update(code_stats(np.concatenate(codes[i])))
         return res
 
 
@@ -218,7 +267,7 @@ def main():
             open(out_csv, "a").write(line)
             json.dump(res, open(c + "_" + a.out.removesuffix(".csv") + ".json", "w"), indent=1)
             print(f"[eval] it {it} ({meta['wall_time'] / 60:.1f} min): norm return {res['norm_return']:.4f}, "
-                  f"failed {res['n_failed']}/{ev.N} ({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
+                  f"failed {res['n_failed']}/{ev.N}{_codes_s(res)} ({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
             done.add(it)
             if _prunes(a):
                 prune_checkpoints(a.run_dir)
@@ -249,13 +298,19 @@ def eval_run_batched(a):
             rows.append((it, f"{it},{meta['wall_time'] / 3600:.4f},{meta['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},"
                              f"{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{'|'.join(res['failed'])}\n"))  # fmt: skip
             json.dump(res, open(c + "_" + a.out.removesuffix(".csv") + ".json", "w"), indent=1)
-            print(f"[eval] it {it} ({meta['wall_time'] / 60:.1f} min): norm return {res['norm_return']:.4f}, failed {res['n_failed']}/40", flush=True)
+            print(f"[eval] it {it} ({meta['wall_time'] / 60:.1f} min): norm return {res['norm_return']:.4f}, "
+                  f"failed {res['n_failed']}/40{_codes_s(res)}", flush=True)  # fmt: skip
         print(f"[eval] group of {len(group)} checkpoints in {time.time() - t0:.0f} s", flush=True)
     with open(out_csv, "a") as f:
         for _, line in sorted(rows):
             f.write(line)
     if _prunes(a):
         prune_checkpoints(a.run_dir)
+
+
+def _codes_s(res: dict) -> str:
+    """--pi_fsq checkpoints: the code statistics for the progress line (the result files carry all four)."""
+    return f", tok_ppl {res['tok_ppl']:.1f}, code_distinct {res['code_distinct']:.3f}" if "tok_ppl" in res else ""
 
 
 def _prunes(a) -> bool:

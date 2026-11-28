@@ -11,7 +11,6 @@ streams) have no MLX counterpart and are absent; mx.compile plays their role.
 
 from __future__ import annotations
 
-import argparse
 import dataclasses
 import json
 import math
@@ -19,243 +18,15 @@ import os
 import sys
 import time
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-PRESETS = {
-    # SuperMimic (paper hyperparameters, as upstream train.py's defaults)
-    "supermimic": {},
-    # BlinkMimic (upstream PRESET[main], without the CUDA systems flags)
-    "blinkmimic": dict(pi_ema=0.995, lr=4e-4, wm_batches=5, wm_hidden="1024,1024,1024", fail_reset=0.3, contact_reward=0.25,
-                       wm_structured=True, wm_mirror=0.5, pi_opt="muon", wm_opt="muon", pi_ref_skip=True, wm_only_iters=0,
-                       bin_fix=True, ref_contact_fix=True, ckpt_minutes=0, eprobe_share=0.15, pi_batch=2048, pi_lr_mult=4.0,
-                       lr_decay_ret=0.75, lr_decay_len=300, iterations=3500, ckpt_every=100, eprobe_async=20,
-                       eprobe_start=1000, eprobe_every=125, eprobe_decay=0.7, lr_decay_by=1400),
-    # InstantTrack (upstream PRESET[instanttrack])
-    "xmimic": {},  # filled below: blinkmimic + overlap
-    "instanttrack": dict(pi_ema=0.995, lr=4e-4, wm_batches=5, wm_hidden="1024,1024,1024", fail_reset=0.3, contact_reward=0.25),
-}
-
-
-PRESETS["xmimic"] = dict(PRESETS["blinkmimic"], overlap=True)
-# MacMimic, first version (2026-11-17; 29 min to the strict target, 1.52x the BlinkMimic port): XMimic re-budgeted for an
-# Apple-silicon GPU, where the learner is compute-bound (the policy update costs linear in the batch) and a small GPU call
-# from the actor thread queues behind the learner. Policy batch 1024 (-38% per iteration; the return ends ~0.01 lower,
-# recovered by the earlier step-size decay), probes from it 400 with a focus share of 0.3, their termination in numpy and
-# their sweep on a worker thread, a faster policy average (fewer late failed clips than 0.995 in 3 of 4 runs).
-PRESETS["macmimic_v1"] = dict(PRESETS["xmimic"], pi_batch=1024, pi_ema=0.99, lr_decay_by=1100, iterations=2000,
-                              eprobe_start=400, eprobe_every=60, eprobe_tile=600, eprobe_share=0.3, eprobe_lead_min=100,
-                              eprobe_lead_max=200, eprobe_np_term=True, eprobe_thread=True)
-# MacMimic (2026-11-18, docs/macmimic_hillclimb.md): the first version with the world model at 8x the step size, which
-# learns enough from 3 updates per iteration instead of 5 (-19% per iteration); bf16 LayerNorm; the step-size decay from
-# it 800; from it 400, when the probe sweeps make the CPU the bottleneck and the GPU has slack, a policy batch of 1280,
-# whose return margin pays for 10% of the policy's imagination starts drawn from the probe failures' windows (clears the
-# hard clip dance1_subject1 earlier). Strict target (return >= 0.82, 0 failed clips, 3 checkpoints) at it 1400 / 1400 /
-# 1500, 21.3 / 21.0 / 22.5 min on seeds 0-2: 2.04x the BlinkMimic port.
-PRESETS["macmimic"] = dict(PRESETS["macmimic_v1"], wm_lr_mult=8.0, wm_batches=3, ln_bf16=True, lr_decay_by=800, pi_batch=1280,
-                           pi_batch_warm=1024, pi_batch_switch=400, focus_replay=0.1)
-# fine-tuning a pretrained (MuJoCo) run in SuperDex Physics: use with --init_from <run_dir>. Few worlds (SuperDex is
-# ~15x slower per world), the world model adapts first (--wm_only_iters), the policy at the base learning rate; the
-# source run's network flags are taken over by --init_from
-PRESETS["finetune_superdex"] = dict(PRESETS["blinkmimic"], sim_backend="superdex", num_envs=256, wm_only_iters=50, pi_lr_mult=1.0,
-                                    lr=1e-4, lr_decay_ret=0.0, lr_decay_by=0, eprobe_share=0.0, iterations=1000, ckpt_every=50,
-                                    warmup_steps=200)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser()
-    a = p.add_argument
-    a("--preset", type=str, default="supermimic", choices=sorted(PRESETS))
-    a("--num_envs", type=int, default=4096)
-    a("--iterations", type=int, default=320_000)
-    a("--buffer_steps", type=int, default=1000)
-    a("--utd", type=float, default=0.4, help="updates per vectorized simulator step")
-    a("--utd_late", type=float, default=0.0, help="the --utd from iteration --utd_late_from on (0 = unchanged)")
-    a("--utd_late_from", type=int, default=0)
-    a("--horizon", type=int, default=32)
-    a("--goal_frames", type=int, default=10)
-    a("--hist", type=int, default=10)
-    a("--wm_window", type=int, default=8)
-    a("--wm_batches", type=int, default=10)
-    a("--wm_batch", type=int, default=2048)
-    a("--pi_batch", type=int, default=4096)
-    a("--lr", type=float, default=2e-4)
-    a("--gamma", type=float, default=0.99)
-    a("--lam", type=float, default=0.95)
-    a("--action_noise", type=float, default=0.1)
-    a("--critic_epochs", type=int, default=5)
-    a("--critic_minibatches", type=int, default=4)
-    a("--wm_hidden", type=str, default="2048,2048,2048")
-    a("--enc_hidden", type=str, default="2048,1024,512,256")
-    a("--dec_hidden", type=str, default="2048,1024,512,256")
-    a("--fail_reset", type=float, default=0.0, help="share of resets one bin before recent termination points")
-    a("--pi_beta1", type=float, default=0.9)
-    a("--pi_mom", type=float, default=0.0,
-      help="Muon momentum of the policy from iteration --pi_mom_from (0: the optimizer's 0.95 throughout). The update "
-           "direction averages ~1 / (1 - momentum) batches: a longer average is a larger effective batch at no compute")
-    a("--pi_mom_from", type=int, default=0, help="first iteration of --pi_mom")
-    a("--pi_clip_value", type=float, default=0.1, help="element-wise policy gradient clip after the norm clip (<= 0: off)")
-    a("--pi_ema", type=float, default=0.0, help="Polyak average of the policy (decay per update); checkpoints store it")
-    a("--pi_ema_early", type=float, default=0.0,
-      help="EMA decay before --pi_ema_switch (0: --pi_ema throughout); e.g. 0.99: the average follows the fast-improving "
-           "policy more closely in the fit phase, then --pi_ema smooths the tail")
-    a("--pi_ema_switch", type=int, default=0, help="iteration from which --pi_ema applies (with --pi_ema_early)")
-    a("--pi_ema_shadow", type=str, default="",
-      help="measurement only: comma-separated extra EMA decays (0 = the live policy) checkpointed to <log_dir>/shadow_<d>/ "
-           "next to every checkpoint; training and the probes use --pi_ema only")
-    a("--warmup_steps", type=int, default=64)
-    a("--contact_reward", type=float, default=0.0, help="weight of the contact-matching reward in imagination")
-    a("--wm_structured", action=argparse.BooleanOptionalAction, default=False)
-    a("--wm_mirror", type=float, default=0.0, help="share of each world-model batch replaced by its mirror image")
-    a("--pi_opt", type=str, default="adam", choices=["adam", "muon"])
-    a("--wm_opt", type=str, default="adam", choices=["adam", "muon"])
-    a("--wm_only_iters", type=int, default=500)
-    a("--bin_fix", action=argparse.BooleanOptionalAction, default=False)
-    a("--pi_lr_mult", type=float, default=1.0)
-    a("--lr_decay_ret", type=float, default=0.0)
-    a("--lr_decay_len", type=int, default=300)
-    a("--term_prob", type=float, default=1.0,
-      help="probabilistic termination while training (Stubborn, arXiv 2606.12814): a training world past the termination "
-           "thresholds ends with this probability per step, and the imagined termination probability is scaled the same "
-           "way, so rollouts continue through a hard move instead of stopping at its entry. Probes and the evaluation "
-           "keep the hard criterion (1 = hard everywhere)")
-    a("--term_prob_until", type=int, default=0, help="--term_prob applies before this iteration, the hard criterion from it on (0: the whole run)")
-    a("--wm_lr_mult", type=float, default=1.0, help="world-model step size as a multiple of --lr")
-    a("--wm_ns_steps", type=int, default=5, help="Newton-Schulz iterations of the world model's Muon updates")
-    a("--pi_ns_steps", type=int, default=5, help="Newton-Schulz iterations of the policy's Muon updates")
-    a("--v_lr_mult", type=float, default=1.0, help="critic step size as a multiple of --lr")
-    a("--term_margin", type=float, default=1.0,
-      help="training termination thresholds (simulator, probes, imagination) x this from --term_margin_from; evaluation unchanged")
-    a("--term_margin_from", type=int, default=0)
-    a("--late_anneal_from", type=int, default=0, help="from this iteration, ramp the policy step size by --late_anneal_mult (0 = off)")
-    a("--late_anneal_mult", type=float, default=0.25)
-    a("--late_anneal_len", type=int, default=100)
-    a("--late_anneal_wm", action=argparse.BooleanOptionalAction, default=False, help="--late_anneal also for the world model")
-    a("--late_anneal_pi", action=argparse.BooleanOptionalAction, default=True, help="--late_anneal for the policy")
-    a("--pi_lr_final", type=float, default=1.0)  # the policy LR multiplier the decay ends at (1 = the base LR)
-    a("--lr_decay_by", type=int, default=0)
-    a("--ref_contact_fix", action=argparse.BooleanOptionalAction, default=False)
-    a("--pi_ref_skip", action=argparse.BooleanOptionalAction, default=False)
-    a("--eprobe_share", type=float, default=0.0, help="evaluation-guided reset allocation (0 = off)")
-    a("--eprobe_tile", type=int, default=300)
-    a("--eprobe_lead_min", type=int, default=200)
-    a("--eprobe_lead_max", type=int, default=450)
-    a("--eprobe_every", type=int, default=250)
-    a("--eprobe_start", type=int, default=1250)
-    a("--eprobe_win", type=int, default=10)
-    a("--eprobe_decay", type=float, default=0.5)
-    a("--eprobe_async", type=int, default=0, help="sweep steps per iteration (0: the whole sweep at once)")
-    a("--eprobe_until", type=int, default=0, help="no new probe sweep from this iteration on; the reset focus keeps its last state (0 = no limit)")
-    a("--eprobe_resume", type=int, default=0,
-      help="restart a failed probe world this many frames after its failure and keep sweeping its tile (0 = off: a "
-           "failure hides every later frame of the tile, and of the next tile when it lies in that tile's lead-in)")
-    a("--learner_qos", action=argparse.BooleanOptionalAction, default=False,
-      help="--overlap, macOS: run the learner thread (the GPU's feeder) at user-interactive QoS so the simulator's "
-           "threads cannot delay it")
-    a("--learner_async", action=argparse.BooleanOptionalAction, default=False,
-      help="--overlap: start evaluating the world-model updates (mx.async_eval) before the policy update's graph is "
-           "built, so the GPU does not idle during the build")
-    a("--presample", action=argparse.BooleanOptionalAction, default=True,
-      help="--overlap: sample the next iteration's batches while the learner is still running (same buffer, same "
-           "draws), so the GPU does not idle during the host-side gather")
-    a("--pi_steps", type=int, default=1,
-      help="policy (+ critic) updates per iteration, each on its own --pi_batch starts: more optimizer steps for the "
-           "same imagination compute when paired with a smaller batch")
-    a("--deficit_replay", type=float, default=0.0,
-      help="share of the policy update's imagination starts drawn in proportion to exp(-deficit_temp * G_bin / G_max), "
-           "G_bin the simulator's running return of the segment: the low-return segments get more of the imagination "
-           "compute (the resets already favour them, but the buffer's frames stay close to uniform)")
-    a("--deficit_temp", type=float, default=6.0, help="--deficit_replay: sharpness of the weights")
-    a("--focus_replay", type=float, default=0.0,
-      help="share of the policy update's imagination starts drawn from the windows before the probe sweeps' failures "
-           "(0 = off): the reset focus of --eprobe_share applied to what the update trains on")
-    a("--focus_replay_per", type=float, default=0.0,
-      help="adaptive share: this much per failing probe world (failures per sweep, smoothed by --eprobe_decay), capped at "
-           "--focus_replay (0: the fixed share --focus_replay)")
-    a("--focus_replay_wm", type=float, default=0.0, help="the same share for the world-model windows")
-    a("--focus_replay_win", type=int, default=2, help="bins before a probe failure that count as its replay window")
-    a("--lr_decay_iters", type=int, default=250_000)
-    a("--ckpt_every", type=int, default=2000)
-    a("--ckpt_minutes", type=float, default=3.0)
-    a("--keep_all_ckpts", action="store_true",
-      help="keep every policy checkpoint (default: after each save, delete the weights of all but the newest, the best evaluated and the not yet evaluated ones; evaluation results and metadata stay)")
-    a("--max_hours", type=float, default=None)
-    a("--log_every", type=int, default=50)
-    a("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
-    a("--seed", type=int, default=0)
-    a("--resume", type=str, default=None, help="run directory with last/ to continue from")
-    a("--snap_at", type=int, default=0,
-      help="write a fork point after this many iterations: <log_dir>/snap with the full training state (as last/) and "
-           "the replay buffer (~1 kB per transition); --resume <log_dir>/snap --log_dir <new> continues from it with the "
-           "buffer restored, so variants of the later iterations can be compared without retraining the prefix")
-    a("--sim_backend", type=str, default="mujoco", choices=["mujoco", "superdex"],
-      help="simulator: CPU MuJoCo (mujoco.batch) or SuperDex Physics (supermimic_mlx.sdx, --sim_threads worker processes)")
-    a("--init_from", type=str, default=None,
-      help="fine-tuning: start from the networks (world model, policy + EMA, critic, normalizers) of this run's last "
-           "checkpoint, with fresh optimizers and schedules; its network flags are taken over")
-    a("--reset_critic", action="store_true", help="--resume: start a fresh critic (and its optimizer); debugging")
-    a("--init_wm_only", action="store_true",
-      help="--init_from: take only the world model; the policy, its average and the critic start fresh (measures what a "
-           "pretrained world model buys; not a from-scratch comparison)")
-    a("--sim_threads", type=int, default=None, help="default: all CPU cores")
-    a("--probe_sim_threads", type=int, default=None, help="the probe sweep's simulator threads (default: --sim_threads)")
-    a("--overlap", action=argparse.BooleanOptionalAction, default=False,
-      help="XMimic actor | learner: the world-model and policy updates of iteration i run on a GPU stream while the CPU "
-           "simulator collects (and the probe sweep advances) with the policy and normalizers of iteration i - 1")
-    a("--goal_stride", type=int, default=1, help="spacing of the K goal frames (supermimic_vibed v2: 5, ~0.9 s lookahead)")
-    a("--critic_clamp", action=argparse.BooleanOptionalAction, default=False,
-      help="clamp critic values to the maximum attainable discounted return (supermimic_vibed v2)")
-    a("--pi_batch_warm", type=int, default=0,
-      help="compute schedule: policy batch for iterations < --pi_batch_switch (0 = off); cheap updates while the world "
-           "model and the policy ramp up, the full --pi_batch afterwards")
-    a("--pi_steps_warm", type=int, default=0,
-      help="compute schedule: --pi_steps before --pi_batch_switch (0 = off); e.g. --pi_batch_warm 512 --pi_steps_warm 2: "
-           "twice the optimizer steps on half batches while progress is step-limited, full batches for the tail")
-    a("--horizon_warm", type=int, default=0, help="compute schedule: imagination horizon before --pi_batch_switch (0 = off)")
-    a("--wm_batches_warm", type=int, default=0, help="compute schedule: world-model updates per iteration before --pi_batch_switch (0 = off)")
-    a("--pi_batch_switch", type=int, default=0, help="first iteration of the full compute (the end of the --*_warm settings)")
-    a("--ns_bf16", action=argparse.BooleanOptionalAction, default=False,
-      help="with --precision bf16: Muon's Newton-Schulz iteration in bf16 (as torch.optim.Muon). Off by default: no "
-           "measurable speedup here (Muon is ~2%% of an iteration) and the validated runs used fp32")
-    a("--eprobe_thread", action=argparse.BooleanOptionalAction, default=False,
-      help="--overlap: run each iteration's probe-sweep chunk on a worker thread (own GPU stream) concurrently with the "
-           "collection and the learner; same sweep, same results (the final chunk still precedes its collection)")
-    a("--eprobe_np_term", action=argparse.BooleanOptionalAction, default=False,
-      help="probe sweep: termination in numpy instead of the reward / termination graph (no GPU round trip; the probe "
-           "never uses the reward)")
-    a("--reward_cpu", action=argparse.BooleanOptionalAction, default=False,
-      help="--overlap: compute the actor's and the probe sweep's reward / termination heads on the CPU while the policy "
-           "forwards stay on the GPU (one GPU round trip per sequential sim step instead of two)")
-    a("--probe_device", type=str, default="gpu", choices=["gpu", "cpu"],
-      help="--overlap: run the probe sweep's policy forwards (a few hundred worlds) on the CPU, so each sequential sweep "
-           "step does not queue behind the learner on the GPU (the 4096-world actor stays on --actor_device)")
-    a("--actor_device", type=str, default="gpu", choices=["gpu", "cpu"],
-      help="--overlap: run the actor's and the probe sweep's policy forwards on the CPU (fp32, MLX's CPU backend), so they "
-           "do not queue behind the learner on the GPU")
-    a("--ln_bf16", action=argparse.BooleanOptionalAction, default=False, help="world-model LayerNorm on bf16 activations (see networks.LN_LOWP)")
-    a("--fast_learner", action=argparse.BooleanOptionalAction, default=False,
-      help="XMimic's learner hoisting: frames, goals and goal encodings of all imagined steps in one batch before the "
-           "rollout; the windows of all world-model batches sampled at once and their updates in one compiled call")
-    a("--precision", type=str, default="auto", choices=["fp32", "bf16", "auto"],
-      help="MLP matmul precision (upstream autocasts to bf16); auto: measured on this GPU at startup")
-    a("--profile", action="store_true", help="print a per-phase timing breakdown (adds synchronizations)")
-    a("--checkpoint_bptt", action=argparse.BooleanOptionalAction, default=None,
-      help="recompute each imagined step in the backward pass (saves memory; default: automatic from the GPU memory)")
-    return p
-
-
-def parse_args(argv=None):
-    p = build_parser()
-    pre, _ = p.parse_known_args(argv)
-    p.set_defaults(**PRESETS[pre.preset])
-    return p.parse_args(argv)
-
+from supermimic_mlx.train_args import PRESETS, build_parser, parse_args  # noqa: F401  (PRESETS: re-exported)
 
 args = parse_args()
-NET_KEYS = ("wm_hidden", "enc_hidden", "dec_hidden", "wm_structured", "pi_ref_skip", "hist", "goal_frames", "horizon", "goal_stride")
+NET_KEYS = ("wm_hidden", "enc_hidden", "dec_hidden", "wm_structured", "pi_ref_skip", "hist", "goal_frames", "horizon",
+            "goal_stride", "pi_fsq", "pi_proprio_only", "goal_robot_relative")  # fmt: skip
 if args.init_from:  # the pretrained run fixes the network architecture
-    _src = json.load(open(os.path.join(args.init_from, "args.json")))
-    for _k in NET_KEYS:
-        setattr(args, _k, _src[_k])
+    _src, _p = json.load(open(os.path.join(args.init_from, "args.json"))), build_parser()
+    for _k in NET_KEYS:  # a key newer than the source run: the parser's default (the option off)
+        setattr(args, _k, _src.get(_k, _p.get_default(_k)))
 
 import mlx.core as mx  # noqa: E402
 import mlx.nn as nn  # noqa: E402
@@ -263,6 +34,7 @@ import numpy as np  # noqa: E402
 
 from supermimic_mlx.buffer import ReplayBuffer  # noqa: E402
 from supermimic_mlx.checkpoint import load_tree, prune_checkpoints, save_tree  # noqa: E402
+from supermimic_mlx.gpc.tokens import code_stats  # noqa: E402
 from supermimic_mlx.kinematics import Kinematics  # noqa: E402
 from supermimic_mlx.mdp import MAX_STEP_REWARD, MDP, flatten_state, inv_dim, unflatten_state  # noqa: E402
 from supermimic_mlx.mirror import Mirror  # noqa: E402
@@ -324,7 +96,7 @@ J = len(g1.JOINT_NAMES)
 kin = Kinematics()
 motion = MotionLib.from_dir(g1.MOTION_DIR, kin, g1.load_motion)
 layout = XiLayout()
-mdp = MDP(kin, motion, layout.dim)
+mdp = MDP(kin, motion, layout.dim, proprio_only=args.pi_proprio_only, goal_robot_relative=args.goal_robot_relative)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
@@ -520,21 +292,30 @@ def actor_objective(r, d, v_boot, gamma):
 
 def _pi_loss_fast(S, o_hist, a_prev, f, xi, xi_n):
     """--fast_learner (XMimic): frames, goals and goal encodings of all HZ + 1 steps computed before the rollout in one
-    batch (they do not depend on the imagined state). Same objective as _pi_loss."""
+    batch (they do not depend on the imagined state). Same objective as _pi_loss. With --goal_robot_relative they do:
+    each step's goal and its encoding come from the imagined state, with their gradient (super-gpc's _imagine_step)."""
     B = f.shape[0]
     f_all = mx.concatenate([f + t for t in range(HZ + 1)])
-    G = motion.goal(f_all, K)
-    Z = pi.encode(G).reshape(HZ + 1, B, -1)
-    G = G.reshape(HZ + 1, B, -1)
+    rel = mdp.goal_robot_relative
+    if not rel:
+        G = motion.goal(f_all, K)
+        Z = pi.encode(G).reshape(HZ + 1, B, -1)
+        G = G.reshape(HZ + 1, B, -1)
     Fs = f_all.reshape(HZ + 1, B)
-    Ss, As, Aps = [], [], []
+    Ss, As, Aps, Gr = [], [], [], []
     for t in range(HZ):
         Aps.append(a_prev)
-        a_prev = pi(o_hist, G[t], z=Z[t])
+        if rel:
+            Gr.append(mdp.goal(S, Fs[t], K))
+            a_prev = pi(o_hist, Gr[t])
+        else:
+            a_prev = pi(o_hist, G[t], z=Z[t])
         S = wm.step(S, a_prev, xi_n)
         o1 = mdp.add_noise(mdp.obs(S, a_prev, xi, Fs[t + 1]))
         o_hist = mx.concatenate((o_hist[:, 1:], o1[:, None]), 1)
         Ss.append(S), As.append(a_prev)
+    if rel:
+        G = mx.stack(Gr + [mdp.goal(S, Fs[HZ], K)])  # (HZ + 1, B, goal): the bootstrap's goal from the last state
     flt = lambda xs: mx.concatenate(xs, 0)  # noqa: E731  (H*B, ...)
     S_all = tuple(flt([St[i] for St in Ss]) for i in range(6))
     fr = f_all[B:]
@@ -551,7 +332,7 @@ def _pi_loss_fast(S, o_hist, a_prev, f, xi, xi_n):
 
 
 def _pi_loss(S, o_hist, a_prev, f, xi, xi_n):
-    g = motion.goal(f, K)
+    g = mdp.goal(S, f, K)  # each step's goal from that step's state (--goal_robot_relative; else the reference's alone)
     step = nn.utils.checkpoint(pi, _flat_step) if CKPT_BPTT else None
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
     for _ in range(HZ):
@@ -562,7 +343,7 @@ def _pi_loss(S, o_hist, a_prev, f, xi, xi_n):
             S, a_prev, o_hist = tuple(out[:6]), out[6], out[7]
         else:
             S, a_prev, o_hist = _imag_step(S, o_hist, f1, xi, xi_n, g)
-        f, g = f1, motion.goal(f1, K)
+        f, g = f1, mdp.goal(S, f1, K)
         Ss.append(S), As.append(a_prev), Fs.append(f), Gs.append(g)
     flt = lambda xs: mx.concatenate(xs, 0)  # noqa: E731  (H*B, ...)
     S_all = tuple(flt([St[i] for St in Ss]) for i in range(6))
@@ -623,7 +404,7 @@ def _policy_update(s, hs, ha, hxi, hf, xi, f, a_prev, lr_pi, lr_v, ema_w):
     B = s.shape[0]
     S_c = tuple(mx.concatenate((S[i][None], Ss[i]), 0).reshape((-1,) + S[i].shape[1:]) for i in range(6))
     f_c = mx.concatenate((f[None], Fs), 0).reshape(-1)
-    g_c = mx.concatenate((motion.goal(f, K)[None], Gs), 0).reshape(-1, GOAL_DIM)
+    g_c = mx.concatenate((mdp.goal(S, f, K)[None], Gs), 0).reshape(-1, GOAL_DIM)
     xi_c = mx.broadcast_to(xi_n[None], (HZ + 1,) + xi_n.shape).reshape(-1, xi_n.shape[-1])
     X = mx.stop_gradient(_critic_input(S_c, f_c, xi_c, g_c)).reshape(HZ + 1, B, -1)
     # a non-finite imagined batch must not reach the critic's normalizer or weights (they would stay NaN for good)
@@ -717,7 +498,8 @@ def policy_update(lr_pi, lr_v):
 
 # ------------------------------------------------------------------------------------------------ collection
 env = TrackingSim(args.num_envs, motion, mdp, layout, gamma=args.gamma, fail_reset=args.fail_reset, bin_fix=args.bin_fix,
-                  seed=args.seed, nthread=args.sim_threads, backend=args.sim_backend)  # fmt: skip
+                  seed=args.seed, nthread=args.sim_threads, backend=args.sim_backend,
+                  self_collision=args.self_collision)  # fmt: skip
 if RESUME_CTRL is not None:
     env.bin_G, env.bin_fail, env.bin_w_avg = (np.array(RESUME_CTRL[k]) for k in ("bin_G", "bin_fail", "bin_w_avg"))
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, J, layout.dim, seed=args.seed)
@@ -757,9 +539,10 @@ ACT_KEY = {"k": mx.random.key(args.seed + 1)}
 
 
 def _obs_goal(s, a_prev, xi, f, fresh, hist, key):
-    o = mdp.add_noise(mdp.obs(unflatten_state(s), a_prev, xi, f), key=key)
+    S = unflatten_state(s)
+    o = mdp.add_noise(mdp.obs(S, a_prev, xi, f), key=key)
     hist = mx.where(fresh[:, None, None], mx.broadcast_to(o[:, None], hist.shape), mx.concatenate((hist[:, 1:], o[:, None]), 1))
-    return o, hist, motion.goal(f, K)
+    return o, hist, mdp.goal(S, f, K)
 
 
 def _act(s, a_prev, xi, f, fresh, hist, k1, k2):
@@ -846,6 +629,17 @@ def apply_deferred(deferred: list):
     deferred.clear()
 
 
+CODE_COLS = ("tok_ppl", "tok_entropy_ratio", "code_distinct", "extreme_frac") if args.pi_fsq else ()  # train_log.csv
+
+
+def code_usage() -> dict:
+    """--pi_fsq, at a log line: usage of the motion codes (gpc.tokens.code_stats) the policy assigns to the goals of
+    every training world's current state, the next collection step's. Read-only, after the learner: the policy is the
+    one that acts on these states (--overlap: the next iteration's ACT_PI snapshot)."""
+    S = unflatten_state(mx.array(env.state_flat()))
+    return code_stats(np.array(pi.codes(mdp.goal(S, mx.array(env.f.astype(np.int32)), K))))
+
+
 class LearnerThread:
     """--overlap: a worker thread that owns a GPU stream (MLX streams are per thread) and runs one learner job at a time;
     MLX releases the GIL while it evaluates, so the main thread steps the CPU simulator meanwhile."""
@@ -902,7 +696,8 @@ if EPROBE:
     EP_TILE = np.concatenate([np.arange(motion.clip_start_np[c], motion.clip_end_np[c] - 1, args.eprobe_tile) for c in range(len(motion.names))])
     P_EP = len(EP_TILE)
     penv = TrackingSim(P_EP, motion, mdp, layout, eval_mode=True, randomize=False, reset_noise=False, seed=args.seed,
-                       nthread=args.probe_sim_threads or args.sim_threads, backend=args.sim_backend)  # fmt: skip
+                       nthread=args.probe_sim_threads or args.sim_threads, backend=args.sim_backend,
+                       self_collision=args.self_collision)  # fmt: skip
     EP_PI = policy_from_args(vars(args), mdp.obs_dim, GOAL_DIM, J)  # the sweep's policy: a snapshot of the EMA
     if PROBE_CPU:
         EP_PI.fix_compute_dtype(None)
@@ -914,9 +709,10 @@ if EPROBE:
     print(f"--eprobe: {P_EP} probe worlds (tiles of {args.eprobe_tile} frames)", flush=True)
 
     def _ep_act(s, a_prev, xi, f, hist):
-        o = mdp.obs(unflatten_state(s), a_prev, xi, f)
+        S = unflatten_state(s)
+        o = mdp.obs(S, a_prev, xi, f)
         hist = mx.concatenate((hist[:, 1:], o[:, None]), 1)
-        return EP_PI(hist, motion.goal(f, K)), hist
+        return EP_PI(hist, mdp.goal(S, f, K)), hist
 
     ep_act_c = mx.compile(_ep_act, inputs=[EP_PI.state], outputs=[EP_PI.state])
     penv.cpu = PROBE_CPU or (args.overlap and args.reward_cpu)
@@ -1092,7 +888,8 @@ new_log = start_it == 0 or not os.path.exists(log_path)
 log_f = open(log_path, "a")
 if new_log:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,"
-                "ep_ret_norm,term_frac,it_per_s,lr,pi_lr,pi_mult,nonfinite,ms_collect,ms_wm,ms_pi\n")  # fmt: skip
+                "ep_ret_norm,term_frac,it_per_s,lr,pi_lr,pi_mult,nonfinite,ms_collect,ms_wm,ms_pi"
+                + "".join("," + k for k in CODE_COLS) + "\n")  # fmt: skip
     log_f.flush()
 t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
@@ -1272,7 +1069,9 @@ for it in range(start_it, args.iterations):
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean(stats["ep_len"]), mean(stats["ep_ret"]), term_frac, ips, lr,
                lr * pi_mult, float(pi_mult), int(CTR["nonfinite"].item())] + [1000 * tm[k] / args.log_every for k in ("collect", "wm", "pi")]  # fmt: skip
-        log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
+        cs = code_usage() if args.pi_fsq else {}
+        fields = row + [cs[k] for k in CODE_COLS]
+        log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in fields) + "\n")
         log_f.flush()
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
@@ -1281,7 +1080,9 @@ for it in range(start_it, args.iterations):
             print(f"--lr_decay_ret: {why} at it {it + 1}: policy LR x{args.pi_lr_mult} -> x{args.pi_lr_final:g} over {args.lr_decay_len} its", flush=True)
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} "
               f"surv {row[9]:.3f} | sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | "
-              f"{ips:.2f} it/s (collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f} ms) | gpu peak {mx.get_peak_memory() / 2**30:.1f} GB, active {mx.get_active_memory() / 2**30:.1f} GB",
+              f"{ips:.2f} it/s (collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f} ms) | gpu peak {mx.get_peak_memory() / 2**30:.1f} GB, active {mx.get_active_memory() / 2**30:.1f} GB"
+              + (f" | tok_ppl {cs['tok_ppl']:.1f} tok_entropy_ratio {cs['tok_entropy_ratio']:.3f} "
+                 f"code_distinct {cs['code_distinct']:.3f} extreme_frac {cs['extreme_frac']:.3f}" if cs else ""),
               flush=True)  # fmt: skip
         if args.profile and PROF:
             print("  profile (ms / iteration): " + ", ".join(f"{k} {v / args.log_every:.1f}" for k, v in sorted(PROF.items())), flush=True)
