@@ -59,9 +59,11 @@ class TrackingSim:
     def __init__(self, num_envs: int, motion: MotionLib, mdp: MDP, layout: XiLayout, gamma: float = 0.99,
                  eval_mode: bool = False, max_episode_steps: int = 500, reset_noise: bool = True,
                  randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False, seed: int = 0,
-                 nthread: int | None = None, backend: str = "mujoco"):  # fmt: skip
+                 nthread: int | None = None, backend: str = "mujoco", self_collision: bool = False):  # fmt: skip
         """``backend``: "mujoco" (CPU MuJoCo, mujoco.batch) or "superdex" (SuperDex Physics, supermimic_mlx.sdx;
-        ``nthread`` worker processes)."""
+        ``nthread`` worker processes). ``self_collision``: robot geoms collide with each other too (mujoco only)."""
+        if self_collision and backend == "superdex":
+            raise ValueError("self_collision is not supported by the superdex backend")
         self.N, self.J = num_envs, len(g1.JOINT_NAMES)
         self.motion, self.mdp, self.layout, self.gamma = motion, mdp, layout, gamma
         self.eval_mode = eval_mode
@@ -69,7 +71,7 @@ class TrackingSim:
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.reset_noise = reset_noise and not eval_mode
         self.rng = np.random.default_rng(seed + (7 if eval_mode else 0))
-        self.model = build_model()
+        self.model = build_model(self_collision=self_collision)
         self.ix = Index(self.model)
         nthread = nthread if nthread is not None else int(os.environ.get("SIM_THREADS", os.cpu_count() or 8))
         self.backend = backend

@@ -14,8 +14,8 @@ DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
-def robot_entity_spec() -> mujoco.MjSpec:
-    spec = g1.robot_spec()
+def robot_entity_spec(self_collision: bool = False) -> mujoco.MjSpec:
+    spec = g1.robot_spec(self_collision)
     for name in g1.JOINT_NAMES:
         effort, _, arm = g1.motor_of(name)
         spec.joint(name).armature = arm
@@ -34,12 +34,12 @@ def robot_entity_spec() -> mujoco.MjSpec:
     return spec
 
 
-def scene_spec(visual: bool = False) -> mujoco.MjSpec:
+def scene_spec(visual: bool = False, self_collision: bool = False) -> mujoco.MjSpec:
     world = mujoco.MjSpec()
     world.worldbody.add_body(name="terrain").add_geom(name="terrain", type=mujoco.mjtGeom.mjGEOM_PLANE, size=(0, 0, 0.01))
     if visual:
         world.worldbody.add_light(name="sun", pos=(0, 0, 1.5), type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
-    robot = robot_entity_spec()
+    robot = robot_entity_spec(self_collision)
     frame = world.worldbody.add_frame()
     frame.attach_body(robot.body("pelvis"), "robot/", "")
     q0 = np.zeros(7 + len(g1.JOINT_NAMES))
@@ -66,10 +66,10 @@ def apply_options(m: mujoco.MjModel) -> None:
     o.disableflags |= mujoco.mjtDisableBit.mjDSBL_AUTORESET
 
 
-def build_model(visual: bool = False) -> mujoco.MjModel:
+def build_model(visual: bool = False, self_collision: bool = False) -> mujoco.MjModel:
     """Compiled scene; ``visual`` keeps the visual geoms (rendering), otherwise they are removed (faster stepping and
     smaller models; they never collide)."""
-    spec = scene_spec(visual)
+    spec = scene_spec(visual, self_collision)
     if not visual:
         for geom in list(spec.geoms):
             if geom.contype == 0 and geom.conaffinity == 0:

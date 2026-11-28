@@ -125,12 +125,32 @@ def action_scales() -> np.ndarray:
     return np.array([action_scale(n) for n in JOINT_NAMES], dtype=np.float32)
 
 
-def robot_spec() -> mujoco.MjSpec:
-    """The G1 MJCF (tools/urdf_to_mjcf.py). Self-collisions off: collision geoms only touch the ground."""
+# Body pairs (not parent-child: MuJoCo filters those) whose collision geoms touch at the default standing pose; with
+# self-collision on they are excluded so the robot does not push against itself at rest. Found by building the scene
+# with contype 1 / conaffinity 1 and no excludes, setting the default joint pose with the root at INIT_ROOT_POS,
+# mj_forward with geom_margin 1 cm, and listing the robot-robot contact body pairs (MuJoCo already skips parent-child).
+# Without the margin there is no contact at all at rest; these six grandparent pairs are the ones within 1 cm, and
+# their geoms overlap as soon as the wrist, elbow or shoulder joints move.
+SELF_COLLISION_EXCLUDES: tuple[tuple[str, str], ...] = (
+    ("left_elbow_link", "left_wrist_pitch_link"),
+    ("left_wrist_roll_link", "left_wrist_yaw_link"),
+    ("left_shoulder_roll_link", "torso_link"),
+    ("right_shoulder_roll_link", "torso_link"),
+    ("right_elbow_link", "right_wrist_pitch_link"),
+    ("right_wrist_roll_link", "right_wrist_yaw_link"),
+)
+
+
+def robot_spec(self_collision: bool = False) -> mujoco.MjSpec:
+    """The G1 MJCF (tools/urdf_to_mjcf.py). By default collision geoms only touch the ground; ``self_collision`` makes
+    them touch each other too (minus SELF_COLLISION_EXCLUDES)."""
     spec = mujoco.MjSpec.from_file(MJCF_PATH)
     for geom in spec.geoms:
         if geom.contype or geom.conaffinity:
-            geom.contype, geom.conaffinity = 0, 1
+            geom.contype, geom.conaffinity = (1, 1) if self_collision else (0, 1)
+    if self_collision:
+        for a, b in SELF_COLLISION_EXCLUDES:
+            spec.add_exclude(bodyname1=a, bodyname2=b)
     return spec
 
 
