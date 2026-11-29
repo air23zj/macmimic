@@ -260,3 +260,27 @@ One run in this campaign (2026-11-17 00:37, `--utd 0.2` seed 2, iteration ~650) 
 ("firmware-detected lockup" in `/Library/Logs/DiagnosticReports/gpuEvent-python3.13-*.ips`). A second one killed C3f2_s1 on 2026-11-18 at 03:11 ("victim of GPU error/recovery", other
 GPU workloads were running). A run killed this way can only be continued exactly from a `--snap_at` fork point (the
 replay buffer is not in the regular checkpoints); `--resume` from `last` restarts with an empty buffer.
+
+## ∇Mimic (read 2026-11-28): what it means for MacMimic
+
+∇Mimic (Lu and Chen, arXiv:2610.41654, code github.com/sailab-ai/NablaMimic and NablaEngine, Apache-2.0) trains the
+same LAFAN1 G1 tracker from exact simulator gradients: a CUDA engine (one world per warp, hand-derived adjoint of the
+full MuJoCo contact dynamics, step plus gradient 1.78 ms for 4096 worlds on an RTX PRO 6000), per-sample
+median-relative gradient clipping (kappa 3) and multistep regression onto gradient-derived action targets. On one RTX
+PRO 6000 it reaches 0.82 in 2.5 min, 0.866 in 5.3 min and levels off at 0.929 (5 seeds, scored on MuJoCo Warp with
+self-collisions); InstantTrack v1.4 levels off at 0.890, SuperMimic's official code at 0.838 in that physics.
+
+- Not portable to the Mac as a method: it needs a fast differentiable simulator, and the Mac has none (CPU MuJoCo
+  gives finite differences only; MJX differentiates this model only in forward mode; NablaEngine is CUDA). A Metal
+  port of NablaEngine is an engine project; at an assumed 15-20x slower M4 Pro GPU its 572 updates to 0.82 would take
+  roughly 30-50 min, not clearly faster than `macmimic`'s 21.6 min.
+- Its two algorithmic components do not help world-model gradients: InstantTrack with per-sample clipping and action
+  targets on its world-model gradients reached 0.82 no sooner (paper section 7.2). Not worth an A/B here.
+- Hypotheses from its data path (not from exact gradients), each a 3-seed A/B after the SuperGPC reference:
+  1. Unmasked windows: continue an imagined window after a predicted fall from a fresh replay start instead of
+     masking the rest (with policy averaging they halved ∇Mimic's time to 0.82, 0.34 -> 0.15 h; alone +0.007).
+  2. Imagination horizon 64 instead of 32 (H = 32 cost ∇Mimic 0.04; world-model gradient tails are lighter, their
+     Fig. 3), at twice the imagination cost per update.
+  3. Windows started from live collector states instead of replay starts (+0.02 for ∇Mimic).
+- Scale: report MacMimic's time to their levels (0.721, 0.866, 0.890) and its plateau next to the strict target, with
+  the plant difference stated (ours: CPU MuJoCo, no self-collisions, as SuperMimic's paper).

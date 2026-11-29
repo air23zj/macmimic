@@ -47,8 +47,13 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
   `extreme_frac` 0.29, all 7 levels used. The strict target (0.82) is far: the `macmimic` humanoid evaluated 0.73 at
   its it 800 (0.23 h). If the reference ends its 6000 iterations below 0.82, the Stage 1 bar becomes the reference's
   best evaluated checkpoint (the design's second condition) and the strict target is reported separately.
+- **Reference at it 2000** (5.01 h): training return 0.637, normalized episode return 0.61. Evaluation of
+  `ckpt_002000`: normalized return **0.599**, no failed clip, `tok_ppl` 1921, `extreme_frac` 0.26. +0.026 per 500
+  iterations since it 1500: a straight line would reach ~0.80 by it 6000, so the strict 0.82 looks out of reach of
+  this budget.
 - Iteration speed next to the Stage 2 implementation's tests and the user's other workloads: 0.06-0.16 it/s
-  (world model 2.9-11.0 s per iteration against ~3.0 s quiet).
+  (world model 2.9-11.0 s per iteration against ~3.0 s quiet). The same dips (0.06 it/s, world model 10.5 s at it
+  1900) also occur with none of our work running: the Mac's other workloads cause them too.
 
 ### Hypotheses for the hill-climb (to test after the reference)
 
@@ -57,6 +62,34 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
 3. The macmimic systems levers carry over (overlap, batch schedule, focus replay); the extra per-step goal cost moves
    the learner/actor balance, so the policy batch may need re-tuning.
 4. Saturated codes (`extreme_frac`): a smaller pre-tanh scale or an entropy term, if code use limits the prior later.
+5. On-policy distillation instead of RL from scratch (added 2026-11-28, from a note on distilling a privileged teacher
+   into a student on the student's own samples). The `macmimic` humanoid tracker reaches 0.82 in 21.6 min on the same
+   simulator and action space. It becomes the teacher: the GPC student (FSQ encoder + proprio-only decoder) drives the
+   robot, and the loss regresses its action onto the teacher's action in the states the student visits (DAgger, as
+   PULSE distils PHC into a latent space). The teacher sees the reference, as the student's encoder does. Neither
+   super-gpc nor our port does this: both train Stage 1 by RL alone. The time to the bar includes the teacher's
+   21.6 min. Risks: the student's ceiling is the teacher's; the codes may be a worse vocabulary for the prior, so judge
+   `tok_ppl`, `extreme_frac` and Stage 2 quality as well as tracking; an RL fine-tune may be needed to close the gap.
+
+## Stage 2: the prior
+
+### Hypotheses (to test after the `supergpc_prior` reference)
+
+1. Prior-driven collection (DAgger). Super-gpc's Stage 2, like ours, learns only from rollouts the teacher drives, so
+   the prior never sees its own drift. Its evaluation already labels prior-driven states with the teacher's codes
+   (`code_match_teacher` in super-gpc's `stage2.py`), but only as a metric. Proposal: a share β of the worlds is
+   driven by the prior (nucleus-sampled codes into the frozen decoder), labelled by the teacher's codes for the
+   reference clip, β annealed from 0 upward. Target: the closed-loop bar (free survival, fall-or-stuck after a
+   2.4 m/s push), which teacher forcing alone does not train. Risk (bias): once the prior's motion leaves the clip,
+   the teacher's "return to the clip" label fights the prior's own continuation. Keep prior-driven stretches short
+   and reset them to the clip.
+2. Soft targets: a distribution over the 7 levels of each code from the teacher's pre-quantization values, in place
+   of a one-hot label with 0.01 smoothing. Low priority: smaller than (1), and it changes the loss that the token
+   perplexity is compared on.
+
+Already covered, and not repeated: restarting from failure points is what the adaptive start bins do
+(`--eprobe_resume` did not help the humanoid), and the world model's backpropagated return already gives a reward
+per step rather than one per episode.
 
 ## BONES-SEED licence (read 2026-11-28, LICENSE.md of `bones-studio/seed`)
 
