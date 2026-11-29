@@ -100,6 +100,28 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
 - Next, side by side (untimed, judged per iteration; the winner is re-timed solo): **H2** H1 + 2048-wide world
   model (`logs/gpc/gt_h2_s0`); **H3** H1 + policy EMA 0.995 (`logs/gpc/gt_h3_s0`).
 
+- **H5 on-policy distillation** (`src/supermimic_mlx/gpc/distill.py`, commits 9e96ed2 + 0953058, reviewed;
+  `logs/gpc/dist_s0`, untimed next to H2/H3): teacher `logs/hill/MM1_s2/ckpt_002000` (`macmimic`, 0.842, 35.0 min),
+  4096 worlds x 8 steps per iteration, replay 524,288 samples, 8 Adam updates of 4096 per iteration (lr 3e-4), teacher
+  share from 1 to 0 over iterations 0-100 (actual: student-only from it ~160), 1500 iterations (0.70 h on top of the
+  teacher's 0.58 h). Action MSE 1.35 -> 0.45 at it 100 -> 0.39 at it 1500, still falling slowly; student-driven
+  training episodes ending in a fall 41 % (it 200) -> 24 % (it 1500); `tok_ppl` (train log) 1510. Evaluation (every
+  5th checkpoint): 0.035 at it 300, 0.119 at it 550, **0.171 at it 1300 (1.19 h with the teacher), 38/40 clips
+  failed**. **Did not work**: far below RL (0.565 with 1 failed at 0.83 h). Likely cause: the teacher's action adds
+  the reference joint angles through its reference skip, which the student must carry through 16 codes of 7 levels;
+  regression gives the average action where the code cannot say which, and averaged actions do not balance. RL finds
+  a policy that works within the bottleneck instead. Not pursued further now; variants parked: the distillation loss
+  as a decaying auxiliary term inside RL (as ∇Mimic regresses onto action targets), or a teacher without the skip.
+- Memory incident (12:00): H2 + H3 + the distillation (3.3 GB replay) pushed the Mac into 13 GB of swap; H2 and H3
+  stalled in page-ins for ~50 min (numpy indexing of paged-out replay) and then thrashed against each other. H2 was
+  stopped at it 400 (to resume from `ckpt_000400`); H3 recovered. Rule: at most two GPC trainings at once on this Mac,
+  none next to a distillation run.
+- **Ruling (Stage 2 teacher):** no GPC tracker reaches the spec's 0.82 gate (the reference ends at 0.634, our RL
+  variants at ~0.57). Stage 2's reference and hill-climb use the Stage 1 reference's best checkpoint
+  (`logs/gpc/ref_s0/ckpt_005800`: 0.634, no failed clip, `tok_ppl` 1978), the same teacher for both, so their
+  comparison is fair; the 0.82 gate is deferred until a GPC tracker reaches it, and the Stage 2 numbers are re-measured
+  on that tracker then. Cost if wrong: one more Stage 2 reference run.
+
 ### Hypotheses for the hill-climb (to test after the reference)
 
 1. `torso_pose` computes FK of all 14 tracked bodies to read the torso: only pelvis -> waist -> torso is needed (cheap).
