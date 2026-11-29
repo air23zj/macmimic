@@ -51,9 +51,45 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
   `ckpt_002000`: normalized return **0.599**, no failed clip, `tok_ppl` 1921, `extreme_frac` 0.26. +0.026 per 500
   iterations since it 1500: a straight line would reach ~0.80 by it 6000, so the strict 0.82 looks out of reach of
   this budget.
+- **Reference final** (6000 iterations, 14.74 h, finished 2026-11-29 01:24; all 60 checkpoints evaluated afterwards,
+  4 at a time, `--keep_all_ckpts`, in `logs/gpc/ref_s0/eval.csv`):
+
+  | it | train h | norm return | failed | `tok_ppl` | `extreme_frac` |
+  |---|---|---|---|---|---|
+  | 500 | 1.11 | 0.362 | 16 | 902 | 0.45 |
+  | 1000 | 2.21 | 0.485 | 11 | 1633 | 0.32 |
+  | 2000 | 5.01 | 0.599 | 0 | 1921 | 0.26 |
+  | 3000 | 7.70 | 0.606 | 0 | 1925 | 0.24 |
+  | 4000 | 10.15 | 0.619 | 1 | 1930 | 0.24 |
+  | 5000 | 12.90 | 0.603 | 0 | 1977 | 0.25 |
+  | **5800** | **14.38** | **0.634** | **0** | 1978 | 0.25 |
+  | 6000 | 14.74 | 0.620 | 0 | 1978 | 0.25 |
+
+  A plateau from it 2000 on (0.60-0.63; neighbouring checkpoints differ by up to 0.016). The reference does not
+  clear the tracker floor (0.82, no failed clip), so, as ruled above, **the Stage 1 bar is its best evaluated
+  checkpoint: normalized return 0.634 with no failed clip, first reached at it 5800 (14.38 h raw)**. At its quiet
+  pace (6.54 s per iteration, the 10th percentile of its 50-iteration windows, which include the probe sweeps) it
+  5800 takes **10.5 h**; the difference is the Mac's other workloads. First crossings with no failed clip: 0.60 at
+  it 2100 (5.44 h), 0.62 at it 3200 (8.15 h). The spec's gate still applies: Stage 2 trains only on a tracker that
+  reaches 0.82. Token perplexity for the 80 % code-richness rule: 1978 at it 5800 (80 % = 1582).
 - Iteration speed next to the Stage 2 implementation's tests and the user's other workloads: 0.06-0.16 it/s
   (world model 2.9-11.0 s per iteration against ~3.0 s quiet). The same dips (0.06 it/s, world model 10.5 s at it
   1900) also occur with none of our work running: the Mac's other workloads cause them too.
+
+### 2026-11-29: `gpc_tracker` (the `macmimic` recipe)
+
+- **Seed 0, 2000 iterations** (`logs/gpc/gt_s0`, solo apart from the user's workloads, load average 20-28): 0.886 h,
+  0.48-0.71 it/s (4.2x the reference per iteration). Evaluation: 0.338 at it 300 (6.7 min), 0.509 at it 1000
+  (25.7 min), best **0.565 at it 1900 (50.0 min), 1 failed clip**; from it 1000 on 1-5 failed clips per checkpoint
+  (fallAndGetUp, fight, jumps), never 0. `tok_ppl` 1563 at it 2000: just under the 80 % rule (1582). Per hour far
+  ahead of the reference (0.31 with 15 failed at its 53 min), but it plateaus lower: 0.53-0.56 after it 1300.
+- The policy step-size decay hit its deadline at it 800 (`--lr_decay_by 800` from `macmimic`, training return 0.48);
+  the reference's (super-gpc's own rule: trigger 0.75, deadline 1400) came at it 1400. The macmimic deadline was set
+  for a tracker that reaches 0.75 by then; the GPC tracker does not.
+- Next: **H1** `--lr_decay_by 1400 --iterations 3000` (the reference's deadline). Then, if the plateau stays, the
+  per-iteration learning gap: the reference's training return was 0.608 at it 1000 against 0.510 here (policy batch
+  4096 vs 1280, 10 vs 3 world-model updates of a 2048- vs 1024-wide model): **H2** policy batch 2560, **H3** policy
+  EMA 0.995 (the reference's, for the oscillating failed clips).
 
 ### Hypotheses for the hill-climb (to test after the reference)
 
