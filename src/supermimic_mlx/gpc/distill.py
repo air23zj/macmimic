@@ -135,7 +135,8 @@ def load_teacher(path: str) -> tuple[str, dict, dict]:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
     wall = ck["meta"].get("wall_time")
     info = {"path": path, "sha256": sha, "digest": arrays_digest(ck["pi"]), "iteration": ck["meta"].get("iteration"),
-            "preset": a_.get("preset"), "wall_time": None if wall is None else float(wall)}  # fmt: skip
+            "preset": a_.get("preset"), "wall_time": None if wall is None else float(wall),
+            "sim_steps": ck["meta"].get("sim_steps")}  # fmt: skip
     return path, ck, info
 
 
@@ -259,6 +260,8 @@ class Collector:
             mx.array(s), mx.array(env.a_prev), mx.array(env.xi), mx.array(env.f.astype(np.int32)), mx.array(fresh),
             self.t_hist, self.s_hist, mx.array(drives), *self._keys())  # fmt: skip
         self.motion.goal_stride = self.stride
+        # Order matters: this eval must come before replay.add. Chaining add + async_eval with nothing evaluated in
+        # between stops MLX from writing the buffer in place, and every step then copies the whole replay.
         mx.eval(a, label, self.t_hist, self.s_hist, g_s, self.student.state)
         if replay is not None:  # written on the GPU while the CPU steps the physics
             replay.add(self.s_hist, g_s, label)
@@ -347,7 +350,8 @@ def save_checkpoint(args, it: int, elapsed: float, sim_steps: int, arrays: dict,
     t_wall = t_info["wall_time"] or 0.0
     meta = {"iteration": it, "wall_time": (t_wall if args.count_teacher_time else 0.0) + elapsed,
             "sim_steps": sim_steps, "args": vars(args), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "teacher": t_info, "teacher_wall_time": t_info["wall_time"], "distill_wall_time": elapsed}  # fmt: skip
+            "teacher": t_info, "teacher_wall_time": t_info["wall_time"], "distill_wall_time": elapsed,
+            "teacher_sim_steps": t_info.get("sim_steps"), "distill": True}  # fmt: skip
     save_tree(os.path.join(args.log_dir, f"ckpt_{it:06d}"), {"pi": arrays, "meta": meta})
 
 
