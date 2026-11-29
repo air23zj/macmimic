@@ -90,6 +90,15 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
   per-iteration learning gap: the reference's training return was 0.608 at it 1000 against 0.510 here (policy batch
   4096 vs 1280, 10 vs 3 world-model updates of a 2048- vs 1024-wide model): **H2** policy batch 2560, **H3** policy
   EMA 0.995 (the reference's, for the oscillating failed clips).
+- **H1 `--lr_decay_by 1400 --iterations 3000`** (`logs/gpc/gt_h1_s0`, solo): 1.286 h, training return 0.608 at
+  it 3000 (seed 0 baseline: 0.578 at it 2000). Evaluation: best **0.568 at it 2400 (61.4 min), 1 failed**; 0.55-0.57
+  with 1-4 failed clips from it 2400 to 3000. `tok_ppl` 1626 (passes the 80 % rule). **Did not work** for the
+  evaluated return (a tie with the baseline's 0.565) though training return rose; kept (codes richer, no cost).
+- World model, reference vs `gpc_tracker` at it 3000: loss 0.086 vs 0.168, imagined return 0.744 vs 0.690 (2048- vs
+  1024-wide, 10 vs 3 updates per iteration at 1x vs 8x step size, no mirror vs 0.5 mirror; the mirror only touches
+  state, actions and contact inputs, so it is consistent with the robot-relative goal window).
+- Next, side by side (untimed, judged per iteration; the winner is re-timed solo): **H2** H1 + 2048-wide world
+  model (`logs/gpc/gt_h2_s0`); **H3** H1 + policy EMA 0.995 (`logs/gpc/gt_h3_s0`).
 
 ### Hypotheses for the hill-climb (to test after the reference)
 
