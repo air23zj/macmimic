@@ -1,0 +1,529 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DexGO's grasp library (arXiv 2611.36195; the paper takes its pinch and enveloping grasps from UniCross, which is not
+released): candidate grasps from pre-shapes on a grid along each object, kept only if they hold in physics.
+
+Families (PRESHAPES), all for Wuji Hand 2 in its wrist (= palm) frame: fingers along -z, the thumb on the +x side, the
+palm facing +y.
+    pinch_across   thumb against the index and middle fingertips, the fingers curled down to a pinch ~10 cm in front of
+                   the palm (the pinch axis roughly along z); the object's long axis along x, across the fingers.
+    pinch_along    the same pinch with the object's long axis along y, along the curled fingers (pointing out of the
+                   palm), held 2-6 cm from an end, its longer part away from the palm. Measured: hardly any pass (the
+                   curled index and middle fingers leave no room above the pinch for the object's near end, and an
+                   object hanging from a fingertip pinch at its end slips out of it in the shake).
+    envelop_wrap   the object across the palm (long axis along x) at the finger roots, the four fingers and the thumb
+                   wrapped round it.
+    envelop_side   the same with the thumb alongside the object instead of wrapped round it.
+The families with the axis along x put the object's longer part towards the little finger (measured: better yields
+than towards the thumb for pinch_across and envelop_side, a little lower for envelop_wrap), so that a pinch_across and an
+enveloping grasp at the same azimuth hold the object the same way round: the object-to-hand rotation between a pinch and
+an enveloping grasp near the same end comes from their azimuths (the in-hand roll about the long axis, 0-180 deg) and,
+for pinch_along, from the 90 deg between the long axis along y and along x.
+
+Candidates (candidates()): grasp points along the long axis every 1 cm (centred on the object's centre; enveloping not
+within 2 cm of an end, pinch_across not within 1 cm, pinch_along 2-6 cm from an end), azimuths every 15 deg (the side of
+the object that faces the palm, or for pinch_along the thumb), and a small seeded wrist tilt (up to 5 deg about the two
+axes across the approach direction, hand x and z, about the grasp point). The object's pose in the wrist frame follows
+from the family: enveloping grasps put the object against the palm (2 mm clear of the palm collision mesh, from the
+section's geometry at that azimuth, tilt and axial position and then MuJoCo's distance query); pinches put the object's
+axis where the closing fingertips meet a section of its width (the fingers' closing path is precomputed), offset
+towards the palm by half its half width so that the fingertips meet it below its equator (seen from the palm), not
+above it, where the squeeze would push it out.
+
+The check (check(), spec section 3), in worlds of a DexGoEnv built with randomize=False, the hand palm down at the
+workspace centre (gravity pulls the object away from the palm):
+    1. reset into the candidate with the fingers open; the object held in place (scene.hold_objects, a weld);
+    2. close the fingers along the straight joint-space path from the open to the closed pre-shape over 0.5 s; for a
+       family with a squeeze (all but the enveloping grasps) each finger stops when it first touches the object, its
+       command then a fixed share of the path past that point (the PD squeeze), as a grasp controller closes to contact;
+    3. hold 0.1 s, release the object, let it settle for 0.6 s: the stored grasp is this settled state (the object's
+       pose in the wrist frame, the finger joints, the finger commands that hold it);
+    4. lift the wrist 5 cm and tilt it 20 deg about two axes over 1 s (the wrist target, a mocap body, set every two
+       physics steps): the tilt ramps up about world x, sweeps once round a 20 deg cone (so the tilt about world x and
+       about world y each reach +-20 deg) and ramps back down; then hold 0.2 s;
+    5. accept if, at every sample of steps 4 (and the hold after it), the object stayed within 1 cm and 10 deg of its
+       stored pose in the wrist frame, and the contact rule holds at the stored grasp and at the end: pinch, the thumb's
+       distal phalanx (tip or link 4) and at least one other finger's, and no palm contact; enveloping, the palm and at
+       least three fingers (any link of a finger counts).
+The max deviation over the whole 1.2 s shake-and-hold, not its end state, decides: an end-heavy object slipping in a
+pinch fails as soon as it has turned 10 deg.
+
+Library files: one npz per object, <dir>/<oid:03d>.npz, a directory per split.
+"""
+
+from __future__ import annotations
+
+import functools
+from dataclasses import dataclass
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+from ... import nprot
+from ..events import quat_mul
+from . import env as E
+from . import scene as sc
+from .objects import ObjectParams
+
+GRID_STEP = 0.01  # m between grasp points along the long axis
+AZIMUTH_STEP = 15.0  # deg
+TILT_MAX = np.deg2rad(5.0)  # per axis
+PALM_GAP = 0.002  # m between an enveloped object and the palm collision mesh at the reset
+PAD = 0.008  # m from a fingertip collision mesh's centre to its pad surface
+PAIR_AXIAL = 0.03  # m: pinch / envelop pairs closer than this along the axis are "near the same end"
+
+CLOSE_STEPS, HOLD_STEPS, SETTLE_STEPS, SHAKE_STEPS, POST_STEPS = 60, 12, 72, 120, 24  # physics steps of 1/120 s
+CTRL_EVERY = 2  # physics steps between finger / wrist target updates
+LIFT = 0.05  # m
+TILT = np.deg2rad(20.0)
+POS_TOL, ROT_TOL = 0.01, np.deg2rad(10.0)
+
+# palm down: hand x = world x, hand y (the palm normal) = world -z, hand z (the wrist side) = world y
+WRIST_QUAT = nprot.mat_to_quat(np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]))
+TYPES = ("pinch", "envelop")
+
+
+@dataclass(frozen=True, eq=False)
+class Preshape:
+    """One grasp family: finger configurations (20, thumb .. little finger, joint 1-4) and where the object sits in the
+    wrist frame. axis: the direction (hand frame) in which the object's longer part extends from the grasp point; ref:
+    the hand-frame direction the azimuth's side of the object faces (towards the palm, or the thumb for pinch_along);
+    point: the grasp point (enveloping: on the palm face, x and z used; pinches: from the closing path); end: (min, max)
+    distance of the grasp point from the nearer end; squeeze: guarded closing, the share of the open-to-closed path a
+    finger is commanded past its first contact (None: close fully); bias: pinches, the object's offset towards the palm
+    in half widths."""
+
+    name: str
+    type: str
+    open: np.ndarray
+    closed: np.ndarray
+    axis: np.ndarray
+    ref: np.ndarray
+    point: np.ndarray
+    end: tuple[float, float]
+    squeeze: float | None
+    bias: float = 0.0
+
+
+@dataclass(frozen=True, eq=False)
+class Candidate:
+    """A grasp to check: the object's pose in the wrist frame (position, quaternion wxyz) and the fingers' start."""
+
+    oid: int
+    family: str
+    axial: float  # m, grasp point along the object's long axis from its centre
+    azimuth: float  # deg
+    tilt: np.ndarray  # (3,) rotation vector (hand frame) applied about the grasp point
+    object_in_wrist: np.ndarray  # (7,)
+
+
+@dataclass(frozen=True, eq=False)
+class Grasp:
+    """A checked grasp: the settled object pose in the wrist frame (C*) and finger joints (q*); finger_cmd, the finger
+    position targets that held it (q* plus the PD squeeze)."""
+
+    oid: int
+    type: str  # "pinch" | "envelop"
+    family: str
+    axial: float
+    azimuth: float
+    object_in_wrist: np.ndarray  # (7,)
+    finger_q: np.ndarray  # (20,)
+    finger_cmd: np.ndarray | None = None  # (20,)
+
+
+def _q(thumb, index, middle, ring, little) -> np.ndarray:
+    return np.array([*thumb, *index, *middle, *ring, *little], np.float64)
+
+
+_FLAT = (0.0, 0.0, 0.1, 0.1)
+_PINCH_OPEN = _q((0.51, -1.48, 1.13, 0.93), (0.74, -0.07, 0.51, 0.25), (0.81, 0.02, 0.51, 0.25), _FLAT, _FLAT)
+_PINCH_CLOSED = _q((1.15, -0.58, 0.09, 0.02), (1.51, -0.25, -0.02, -0.06), (1.57, 0.02, -0.02, -0.07), _FLAT, _FLAT)
+_ENVELOP_OPEN = _q((-0.5, -0.8, 0.0, 0.0), _FLAT, _FLAT, _FLAT, _FLAT)
+_FIST = (1.4, 0.0, 1.6, 1.2)
+_X, _Y, _Z = np.eye(3)
+PRESHAPES: dict[str, Preshape] = {
+    "pinch_across": Preshape("pinch_across", "pinch", _PINCH_OPEN, _PINCH_CLOSED, -_X, -_Y, np.zeros(3), (0.01, np.inf),
+                             squeeze=0.6, bias=0.5),
+    "pinch_along": Preshape("pinch_along", "pinch", _PINCH_OPEN, _PINCH_CLOSED, _Y, _Z, np.zeros(3), (0.02, 0.06),
+                            squeeze=0.6),
+    "envelop_wrap": Preshape("envelop_wrap", "envelop", _ENVELOP_OPEN, _q((1.0, 0.2, 1.0, 0.8), *[_FIST] * 4), -_X, -_Y,
+                             np.array([0.0, 0.0, -0.075]), (0.02, np.inf), squeeze=None),
+    "envelop_side": Preshape("envelop_side", "envelop", _ENVELOP_OPEN, _q((0.2, 0.3, 0.6, 0.4), *[_FIST] * 4), -_X, -_Y,
+                             np.array([0.0, 0.0, -0.075]), (0.02, np.inf), squeeze=None),
+}  # fmt: skip
+
+
+# ------------------------------------------------------------------ hand geometry (wrist frame)
+@functools.cache
+def _hand() -> tuple[mujoco.MjModel, np.ndarray, list[int]]:
+    """The hand alone (palm at the origin), its finger qpos addresses and the five fingertip collision geoms."""
+    m = sc._hand_spec().compile()
+    qadr = np.array([m.jnt_qposadr[m.joint(n).id] for n in sc.FINGER_JOINTS])
+    tips = [m.geom(f"right_finger{f}_tip_sensor_col").id for f in range(1, 6)]
+    return m, qadr, tips
+
+
+@functools.cache
+def _palm_face() -> tuple[np.ndarray, float, np.ndarray, np.ndarray, np.ndarray]:
+    """The palm collision mesh's front face (its bounding box's +x face, towards the fingers' flexion side): unit
+    normal n, offset (n . p = offset on the face), centre, in-face axes (2, 3) and their half extents (2,)."""
+    m, _, _ = _hand()
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    g = m.geom("right_palm_collision").id
+    R, c, h = d.geom_xmat[g].reshape(3, 3), d.geom_xpos[g].copy(), m.geom_size[g]
+    n = R[:, 0] * np.sign(R[1, 0])  # the face towards +y
+    return n, float(n @ c + h[0]), c, R[:, 1:].T.copy(), h[1:].copy()
+
+
+@functools.cache
+def _closing_path(family: str, n: int = 201) -> tuple[np.ndarray, np.ndarray]:
+    """Thumb tip and index / middle tip midpoint (n, 3 each, wrist frame) along a pinch family's open-to-closed path."""
+    pre = PRESHAPES[family]
+    m, qadr, tips = _hand()
+    d = mujoco.MjData(m)
+    thumb, fingers = np.zeros((n, 3)), np.zeros((n, 3))
+    for i, s in enumerate(np.linspace(0.0, 1.0, n)):
+        d.qpos[qadr] = pre.open + s * (pre.closed - pre.open)
+        mujoco.mj_kinematics(m, d)
+        thumb[i] = d.geom_xpos[tips[0]]
+        fingers[i] = 0.5 * (d.geom_xpos[tips[1]] + d.geom_xpos[tips[2]])
+    return thumb, fingers
+
+
+# ------------------------------------------------------------------ object geometry
+def _scale(p: ObjectParams, z: np.ndarray) -> np.ndarray:
+    """Section scale at axial positions z (objects._scales, continuous)."""
+    t = np.clip((np.asarray(z) + 0.5 * p.length) / p.length, 0.0, 1.0)
+    if p.bulge != 1.0:
+        return 1.0 + (p.bulge - 1.0) * np.sin(np.pi * t)
+    return 1.0 + (p.taper - 1.0) * t
+
+
+def _ring(p: ObjectParams, k_round: int = 32) -> np.ndarray:
+    """Unit-scale section outline (k, 2): exact vertices for square and hexagon, a k_round-gon for round."""
+    if p.section == "round":
+        a = 2 * np.pi * np.arange(k_round) / k_round
+        return 0.5 * p.width * np.stack([np.cos(a), np.sin(a)], 1)
+    if p.section == "square":
+        hx, hy = 0.5 * p.width, 0.5 * p.thickness
+        return np.array([[hx, hy], [-hx, hy], [-hx, -hy], [hx, -hy]])
+    a = np.pi / 6 + np.pi / 3 * np.arange(6)
+    return (p.width / np.sqrt(3.0)) * np.stack([np.cos(a), np.sin(a)], 1)
+
+
+def _support(p: ObjectParams, z: float, u: np.ndarray) -> float:
+    """The section's extent from the axis in the (object-frame, in-section) direction u at axial position z."""
+    u = np.asarray(u, np.float64)[:2]
+    u = u / max(np.linalg.norm(u), 1e-9)
+    if p.section == "round":
+        return float(0.5 * p.width * _scale(p, z))
+    return float((_ring(p) @ u).max() * _scale(p, z))
+
+
+def _points(p: ObjectParams, z0: float, half: float, dz: float = 0.005) -> np.ndarray:
+    """Surface points (k, 3) of the object between axial positions z0 - half and z0 + half (clipped to the object)."""
+    zs = np.arange(max(z0 - half, -0.5 * p.length), min(z0 + half, 0.5 * p.length) + 1e-9, dz)
+    ring = _ring(p)
+    return np.concatenate([np.column_stack([ring * _scale(p, z), np.full(len(ring), z)]) for z in zs])
+
+
+# ------------------------------------------------------------------ candidates
+def _axial_grid(p: ObjectParams, end: tuple[float, float]) -> np.ndarray:
+    """Grasp points every GRID_STEP from the centre whose distance from the nearer end lies in end = (min, max)."""
+    k = np.arange(-int(0.5 * p.length / GRID_STEP) - 1, int(0.5 * p.length / GRID_STEP) + 2)
+    z = np.round(k * GRID_STEP, 6)
+    to_end = 0.5 * p.length - np.abs(z)
+    return z[(to_end >= end[0] - 1e-9) & (to_end <= end[1] + 1e-9)]
+
+
+def _rotz(a: float) -> np.ndarray:
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def object_rotation(pre: Preshape, axial: float, azimuth: float, tilt: np.ndarray) -> np.ndarray:
+    """The object's orientation in the wrist frame (3, 3): its long axis along -sign(axial) * pre.axis (so its longer
+    part extends along pre.axis), its azimuth direction facing pre.ref, then the tilt (hand frame)."""
+    ez = -(1.0 if axial >= 0 else -1.0) * pre.axis
+    ex = pre.ref
+    R = np.stack([ex, np.cross(ez, ex), ez], 1) @ _rotz(-np.deg2rad(azimuth))
+    return nprot.so3_exp(np.asarray(tilt, np.float64)) @ R
+
+
+@functools.lru_cache(maxsize=4)
+def _palm_probe(p: ObjectParams) -> tuple[mujoco.MjModel, mujoco.MjData, sc.SceneIndex, int]:
+    """A scene of object p alone, the wrist at the origin (so its world frame is the wrist frame), for palm distances."""
+    m, ix = sc.build_model([p])
+    d = mujoco.MjData(m)
+    d.qpos[ix.wrist_qpos] = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    return m, d, ix, m.geom("right_palm_collision").id
+
+
+def _palm_distance(p: ObjectParams, pos: np.ndarray, R: np.ndarray) -> float:
+    """Distance (m, < 0 in penetration, capped at 0.05) from the palm collision mesh to object p at pos, R (wrist
+    frame)."""
+    m, d, ix, g = _palm_probe(p)
+    d.qpos[ix.object_qpos] = np.concatenate([pos, nprot.mat_to_quat(R)])
+    mujoco.mj_kinematics(m, d)
+    return float(mujoco.mj_geomDistance(m, d, g, ix.object_geom, 0.05, None))
+
+
+def _envelop_pose(pre: Preshape, p: ObjectParams, axial: float, R: np.ndarray) -> np.ndarray:
+    """Object position (wrist frame) for an enveloping grasp: the grasp point on the palm mesh's bounding-box face at
+    pre.point's x, z; the object's nearest surface point over the palm PALM_GAP clear of that face (from the section's
+    geometry); then along the face normal until it is PALM_GAP clear of the palm mesh itself (two distance queries)."""
+    n, off, c, axes, half = _palm_face()
+    g = pre.point.copy()
+    g[1] = (off - n[0] * g[0] - n[2] * g[2]) / n[1]  # onto the face plane
+    t = g - R @ np.array([0.0, 0.0, axial])
+    pts = _points(p, axial, 0.06) @ R.T + t
+    rel = pts - c
+    inside = np.all(np.abs(rel @ axes.T) <= half, axis=1)
+    dist = pts[inside] @ n - off if inside.any() else pts @ n - off
+    t = t + (PALM_GAP - dist.min()) * n
+    for _ in range(2):
+        t = t + (PALM_GAP - _palm_distance(p, t, R)) * n
+    return t
+
+
+def _pinch_pose(pre: Preshape, p: ObjectParams, axial: float, R: np.ndarray) -> np.ndarray:
+    """Object position (wrist frame) for a pinch: the axis point at the grasp where the closing thumb and finger tips
+    are a section's width (+ pads) apart, moved towards the palm by bias half widths."""
+    thumb, fingers = _closing_path(pre.name)
+    gap = np.linalg.norm(fingers - thumb, axis=-1)
+    k = len(gap) // 2
+    for _ in range(3):  # the section's width along the pinch direction at the contact, and that contact
+        d = (fingers[k] - thumb[k]) / max(gap[k], 1e-9)
+        w = 2.0 * _support(p, axial, R.T @ d)
+        k = int(np.argmax(gap <= w + 2 * PAD)) if np.any(gap <= w + 2 * PAD) else len(gap) - 1
+    d = (fingers[k] - thumb[k]) / max(gap[k], 1e-9)
+    up = -_Y + d[1] * d  # towards the palm, across the pinch direction
+    centre = 0.5 * (thumb[k] + fingers[k]) + pre.bias * 0.5 * w * up / max(np.linalg.norm(up), 1e-9)
+    return centre - R @ np.array([0.0, 0.0, axial])
+
+
+def candidates(p: ObjectParams, family: str, seed: int = 0) -> list[Candidate]:
+    """The family's candidates for object p: grasp points along the axis (1 cm steps within the family's end range),
+    azimuths every 15 deg, each with a seeded tilt (uniform, up to 5 deg about hand x and z)."""
+    pre = PRESHAPES[family]
+    rng = np.random.default_rng([seed, p.oid, 0 if p.split == "train" else 1, list(PRESHAPES).index(family)])
+    out = []
+    for axial in _axial_grid(p, pre.end):
+        for azimuth in np.arange(0.0, 360.0, AZIMUTH_STEP):
+            tilt = np.array([rng.uniform(-TILT_MAX, TILT_MAX), 0.0, rng.uniform(-TILT_MAX, TILT_MAX)])
+            R = object_rotation(pre, float(axial), float(azimuth), tilt)
+            pos = (_envelop_pose if pre.type == "envelop" else _pinch_pose)(pre, p, float(axial), R)
+            out.append(Candidate(p.oid, family, float(axial), float(azimuth), tilt,
+                                 np.concatenate([pos, nprot.mat_to_quat(R)])))  # fmt: skip
+    return out
+
+
+# ------------------------------------------------------------------ the check
+_NAMES = list(sc.SENSOR_BODIES)
+_DISTAL = [[_NAMES.index(f"tip{f}"), _NAMES.index(f"link{f}_4")] for f in range(1, 6)]
+_FINGER = [[_NAMES.index(f"tip{f}")] + [_NAMES.index(f"link{f}_{j}") for j in range(1, 5)] for f in range(1, 6)]
+_PALM = _NAMES.index("palm")
+
+
+def contact_rule(kind: str, contact: np.ndarray) -> np.ndarray:
+    """(N,) bool: the type's contact rule on (N, 26) contact flags (pinch: thumb distal phalanx, another finger's, no
+    palm; envelop: palm and >= 3 fingers)."""
+    c = np.asarray(contact, bool)
+    if kind == "pinch":
+        distal = np.stack([c[:, i].any(-1) for i in _DISTAL], -1)
+        return distal[:, 0] & distal[:, 1:].any(-1) & ~c[:, _PALM]
+    fingers = np.stack([c[:, i].any(-1) for i in _FINGER], -1).sum(-1)
+    return c[:, _PALM] & (fingers >= 3)
+
+
+def shake_tilt(t: float) -> np.ndarray:
+    """Tilt (rotation vector about world x, y, 0; rad) at shake time t in [0, 1]: a cosine ramp up about x over 0.2 s,
+    one turn round the 20 deg cone over 0.6 s, a ramp back down over 0.2 s."""
+    if t < 0.2:
+        r, a = 0.5 * (1.0 - np.cos(np.pi * t / 0.2)), 0.0
+    elif t < 0.8:
+        r, a = 1.0, 2.0 * np.pi * (t - 0.2) / 0.6
+    else:
+        r, a = 0.5 * (1.0 + np.cos(np.pi * min(t - 0.8, 0.2) / 0.2)), 0.0
+    return TILT * r * np.array([np.cos(a), np.sin(a), 0.0])
+
+
+def _qconj(q: np.ndarray) -> np.ndarray:
+    return q * np.array([1.0, -1.0, -1.0, -1.0])
+
+
+def _in_wrist(env: E.DexGoEnv) -> tuple[np.ndarray, np.ndarray]:
+    """Every world's object pose in its measured wrist frame: position (N, 3), quaternion (N, 4)."""
+    s = env.state()
+    R = nprot.quat_to_mat(s["wrist_quat"])
+    pos = np.einsum("nji,nj->ni", R, s["object_pos"] - s["wrist_pos"])
+    return pos, quat_mul(_qconj(s["wrist_quat"]), s["object_quat"])
+
+
+def _angle(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return 2.0 * np.arccos(np.clip(np.abs(np.sum(a * b, -1)), 0.0, 1.0))
+
+
+def _object_index(env: E.DexGoEnv, p: ObjectParams) -> int:
+    for i, o in enumerate(env.objects):
+        if (o.split, o.oid) == (p.split, p.oid):
+            return i
+    raise ValueError(f"object ({p.split}, {p.oid}) is not one of the env's objects")
+
+
+def run_check(env: E.DexGoEnv, p: ObjectParams, cands: list[Candidate]) -> dict[str, np.ndarray]:
+    """The check of every candidate (in chunks of env.N worlds). Returns per candidate: accepted, max_disp (m) and
+    max_rot (rad) over the shake and the hold after it, rule_grasp / rule_end (the contact rule at the stored grasp and
+    at the end), and the stored grasp: object_in_wrist (7), finger_q (20), finger_cmd (20)."""
+    if env.randomize:
+        raise ValueError("the grasp check needs a DexGoEnv with randomize=False")
+    oi, n = _object_index(env, p), len(cands)
+    out = {"accepted": np.zeros(n, bool), "max_disp": np.zeros(n), "max_rot": np.zeros(n),
+           "rule_grasp": np.zeros(n, bool), "rule_end": np.zeros(n, bool), "object_in_wrist": np.zeros((n, 7)),
+           "finger_q": np.zeros((n, E.NF)), "finger_cmd": np.zeros((n, E.NF))}  # fmt: skip
+    for lo in range(0, n, env.N):
+        chunk = cands[lo : lo + env.N]
+        res = _check_chunk(env, oi, chunk)
+        for k, v in res.items():
+            out[k][lo : lo + len(chunk)] = v[: len(chunk)]
+    return out
+
+
+def _check_chunk(env: E.DexGoEnv, oi: int, chunk: list[Candidate]) -> dict[str, np.ndarray]:
+    N, k = env.N, len(chunk)
+    rows = list(chunk) + [chunk[-1]] * (N - k)  # spare worlds repeat the last candidate
+    pres = [PRESHAPES[c.family] for c in rows]
+    ids = np.arange(N)
+    q_open = np.stack([pr.open for pr in pres])
+    q_closed = np.stack([pr.closed for pr in pres])
+    squeeze = np.array([np.nan if pr.squeeze is None else pr.squeeze for pr in pres])
+    kinds = np.array([pr.type for pr in pres])
+    centre = np.array(sc.WORKSPACE_CENTRE)
+    env.reset(ids, np.full(N, oi), np.broadcast_to(centre, (N, 3)), np.broadcast_to(WRIST_QUAT, (N, 4)), q_open,
+              np.stack([c.object_in_wrist for c in rows]))  # fmt: skip
+    sc.hold_objects(env.batch, env.index, ids)
+    act, mocap = env.index.finger_act, env.index.mocap_id
+
+    def command(cmd):
+        env.cmd[:] = cmd
+        env.ctrl[:, act] = cmd
+
+    # close: each finger along its straight path; guarded families stop a fixed share past the first contact
+    s = np.zeros((N, 5))
+    stopped = np.zeros((N, 5), bool)
+    guarded = ~np.isnan(squeeze)
+    rate = CTRL_EVERY / CLOSE_STEPS
+    for _ in range(CLOSE_STEPS // CTRL_EVERY):
+        touch = np.stack([env.state()["contact"][:, i].any(-1) for i in _FINGER], -1) & guarded[:, None]
+        new = touch & ~stopped
+        s[new] = np.minimum(s[new] + np.repeat(squeeze[:, None], 5, 1)[new], 1.0)
+        stopped |= touch
+        s[~stopped] = np.minimum(s[~stopped] + rate, 1.0)
+        command(q_open + (q_closed - q_open) * np.repeat(s, 4, axis=1))
+        env.batch.step(nstep=CTRL_EVERY)
+    env.batch.step(nstep=HOLD_STEPS)
+    sc.hold_objects(env.batch, env.index, ids, active=False)
+    env.batch.step(nstep=SETTLE_STEPS)
+
+    st = env.state()
+    pos0, quat0 = _in_wrist(env)
+    grasp_rule = _rules(kinds, st["contact"])
+    result = {"object_in_wrist": np.concatenate([pos0, quat0], -1), "finger_q": st["finger_q"],
+              "finger_cmd": env.cmd.copy(), "rule_grasp": grasp_rule}  # fmt: skip
+    max_disp, max_rot = np.zeros(N), np.zeros(N)
+    for i in range((SHAKE_STEPS + POST_STEPS) // CTRL_EVERY):
+        t = min(1.0, (i + 0.5) * CTRL_EVERY / SHAKE_STEPS)
+        env.mocap_pos[:, mocap] = centre + [0.0, 0.0, LIFT * 0.5 * (1.0 - np.cos(np.pi * t))]
+        env.mocap_quat[:, mocap] = quat_mul(E.rotvec_quat(shake_tilt(t)), WRIST_QUAT)
+        env.batch.step(nstep=CTRL_EVERY)
+        pos, quat = _in_wrist(env)
+        max_disp = np.maximum(max_disp, np.linalg.norm(pos - pos0, axis=-1))
+        max_rot = np.maximum(max_rot, _angle(quat, quat0))
+    end_rule = _rules(kinds, env.state()["contact"])
+    result.update(max_disp=max_disp, max_rot=max_rot, rule_end=end_rule,
+                  accepted=(max_disp <= POS_TOL) & (max_rot <= ROT_TOL) & grasp_rule & end_rule)  # fmt: skip
+    return result
+
+
+def _rules(kinds: np.ndarray, contact: np.ndarray) -> np.ndarray:
+    out = np.zeros(len(kinds), bool)
+    for kind in TYPES:
+        sel = kinds == kind
+        if sel.any():
+            out[sel] = contact_rule(kind, contact[sel])
+    return out
+
+
+def check(env: E.DexGoEnv, p: ObjectParams, cands: list[Candidate]) -> list[Grasp]:
+    """The accepted candidates as grasps (their settled state before the shake)."""
+    r = run_check(env, p, cands)
+    return [
+        Grasp(c.oid, PRESHAPES[c.family].type, c.family, c.axial, c.azimuth, r["object_in_wrist"][i].copy(),
+              r["finger_q"][i].copy(), r["finger_cmd"][i].copy())
+        for i, c in enumerate(cands) if r["accepted"][i]
+    ]  # fmt: skip
+
+
+# ------------------------------------------------------------------ library
+def save_library(path: str | Path, grasps: list[Grasp]) -> None:
+    """One npz per object (<path>/<oid:03d>.npz) for grasps of one split."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    by_oid: dict[int, list[Grasp]] = {}
+    for g in grasps:
+        by_oid.setdefault(g.oid, []).append(g)
+    for oid, gs in by_oid.items():
+        cmd = [g.finger_cmd if g.finger_cmd is not None else np.full(20, np.nan) for g in gs]
+        np.savez(path / f"{oid:03d}.npz", type=np.array([g.type for g in gs]), family=np.array([g.family for g in gs]),
+                 axial=np.array([g.axial for g in gs]), azimuth=np.array([g.azimuth for g in gs]),
+                 object_in_wrist=np.stack([g.object_in_wrist for g in gs]),
+                 finger_q=np.stack([g.finger_q for g in gs]), finger_cmd=np.stack(cmd))  # fmt: skip
+
+
+def load_library(path: str | Path) -> dict[int, list[Grasp]]:
+    """{oid: grasps} from a directory written by save_library."""
+    out = {}
+    for f in sorted(Path(path).glob("[0-9][0-9][0-9].npz")):
+        z = np.load(f)
+        oid = int(f.stem)
+        cmd = z["finger_cmd"] if "finger_cmd" in z else np.full((len(z["axial"]), 20), np.nan)
+        out[oid] = [
+            Grasp(oid, str(z["type"][i]), str(z["family"][i]), float(z["axial"][i]), float(z["azimuth"][i]),
+                  z["object_in_wrist"][i].copy(), z["finger_q"][i].copy(),
+                  None if np.isnan(cmd[i]).all() else cmd[i].copy())
+            for i in range(len(z["axial"]))
+        ]  # fmt: skip
+    return out
+
+
+def pair_stats(library: dict[int, list[Grasp]], max_axial: float = PAIR_AXIAL) -> dict[str, float]:
+    """Grasp-type-change difficulty over every (pinch, envelop) pair of an object whose grasp points are at most
+    max_axial apart: object-to-hand rotation (deg, the angle between their object_in_wrist orientations) and finger
+    change (deg, the mean |difference| over the 20 finger joints), mean and max over the pairs; *_nearest: the mean over
+    pinch grasps of the smallest rotation to any such envelop partner (the easiest change from each pinch)."""
+    rot, fin, nearest = [], [], []
+    for gs in library.values():
+        P = [g for g in gs if g.type == "pinch"]
+        V = [g for g in gs if g.type == "envelop"]
+        if not P or not V:
+            continue
+        ap, av = np.array([g.axial for g in P]), np.array([g.axial for g in V])
+        near = np.abs(ap[:, None] - av[None, :]) <= max_axial + 1e-9
+        if not near.any():
+            continue
+        qp, qv = np.stack([g.object_in_wrist[3:] for g in P]), np.stack([g.object_in_wrist[3:] for g in V])
+        qp, qv = qp / np.linalg.norm(qp, axis=1, keepdims=True), qv / np.linalg.norm(qv, axis=1, keepdims=True)
+        r = np.degrees(2.0 * np.arccos(np.clip(np.abs(qp @ qv.T), 0.0, 1.0)))
+        fp, fv = np.stack([g.finger_q for g in P]), np.stack([g.finger_q for g in V])
+        f = np.degrees(np.abs(fp[:, None, :] - fv[None, :, :]).mean(-1))
+        rot.append(r[near])
+        fin.append(f[near])
+        nearest.append(np.where(near, r, np.inf).min(1)[near.any(1)])
+    if not rot:
+        return {"pairs": 0}
+    rot, fin, nearest = np.concatenate(rot), np.concatenate(fin), np.concatenate(nearest)
+    return {"pairs": int(len(rot)), "rotation_mean": float(rot.mean()), "rotation_max": float(rot.max()),
+            "finger_mean": float(fin.mean()), "finger_max": float(fin.max()),
+            "rotation_nearest_mean": float(nearest.mean())}  # fmt: skip
