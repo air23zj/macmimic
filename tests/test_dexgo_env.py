@@ -1,6 +1,7 @@
 """DexGO environment (supermimic_mlx.dex.dexgo.env): the incremental wrist action (tracking, rotation across pi), finger
 command clipping, grasp resets (object placement, no penetration after an object swap), Table S1 randomization, force
-pulses and seed determinism."""
+pulses and seed determinism; Phase 2's wrist-frame action option, resets into the grasp's finger command and
+instability detection."""
 
 import mujoco
 import numpy as np
@@ -392,3 +393,187 @@ def test_seed_determinism():
     assert set(a[1]) == set(E.state_fields())
     for k, (shape, dtype) in E.state_fields().items():
         assert a[1][k].shape == (8, *shape) and a[1][k].dtype == dtype, k
+
+
+# ---------------------------------------------------------------- Phase 2: training options
+def _wrist_mat(q):
+    m = np.zeros(9)
+    mujoco.mju_quat2Mat(m, np.asarray(q, np.float64))
+    return m.reshape(3, 3)
+
+
+def _deg_between(u, v):
+    return np.degrees(np.arccos(np.clip(u @ v / (np.linalg.norm(u) * np.linalg.norm(v)), -1.0, 1.0)))
+
+
+def test_reset_finger_cmd():
+    """Reset into the grasp's finger command: the joints at finger_q, the commands and the finger ctrl at the clipped
+    command; a row containing NaN falls back to finger_q, and so does omitting the argument (Phase 1)."""
+    n = 3
+    env = E.DexGoEnv(n, OBJ[:1], seed=0, nthread=1, randomize=False)
+    lo, hi = env.finger_lo, env.finger_hi
+    fq = lo + np.array([[0.3], [0.5], [0.7]]) * (hi - lo)  # per world, so misplaced rows would show
+    fq[:, ::3] = hi[::3] - 0.05  # + 0.1 overshoots these joints' upper limits: their command is clipped
+    cmd = fq + 0.1
+    cmd[1, 7] = np.nan  # world 1's row is unusable
+    ids = np.array([2, 0, 1])  # rows in any world order
+    env.reset(ids, np.zeros(n, np.int64), np.broadcast_to(CENTRE, (n, 3)), np.broadcast_to((1.0, 0, 0, 0), (n, 4)),
+              fq[ids], np.broadcast_to(FAR, (n, 7)), cmd[ids])  # fmt: skip
+    s, act = env.state(), env.index.finger_act
+    for w, want in ((0, np.clip(cmd[0], lo, hi)), (1, fq[1]), (2, np.clip(cmd[2], lo, hi))):
+        assert np.array_equal(s["finger_cmd"][w], want), w
+        assert np.array_equal(env.ctrl[w, act], want), w
+        assert np.array_equal(s["finger_q"][w], fq[w]), w  # the joints stay at finger_q
+    assert np.array_equal(s["finger_cmd"][0, ::3], hi[::3]) and np.all(s["finger_cmd"][0] > fq[0])
+    # the command is in force: it holds over a zero-action step and the fingers move towards it
+    s1 = env.step(np.zeros((n, 26)))
+    assert np.array_equal(s1["finger_cmd"], s["finger_cmd"])
+    assert np.mean(s1["finger_q"][0] - fq[0]) > 0.0
+    # omitted: the commands at finger_q, as in Phase 1
+    _reset(env, ids, (1.0, 0.0, 0.0, 0.0), fq[ids])
+    s = env.state()
+    assert np.array_equal(s["finger_cmd"], fq) and np.array_equal(env.ctrl[:, act], fq)
+    with pytest.raises(ValueError):
+        env.reset(ids, np.zeros(n, np.int64), np.broadcast_to(CENTRE, (n, 3)), np.broadcast_to((1.0, 0, 0, 0), (n, 4)),
+                  fq[ids], np.broadcast_to(FAR, (n, 7)), cmd[:2])  # fmt: skip
+
+
+def test_action_frame_option():
+    """The world frame is the default (the grasp tool's); an unknown frame is rejected."""
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1).action_frame == "world"
+    with pytest.raises(ValueError, match="action_frame"):
+        E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, action_frame="body")
+
+
+def test_wrist_frame_action():
+    """action_frame="wrist", the wrist tilted 40 deg about (1, 1, 0): a_p = e_x moves it 3 cm (10 %) along its own x
+    axis, a_r = e_z turns it 0.06 rad (10 %) about its own z axis (both within 3 deg; the world's axes are 28 and 40
+    deg away from them)."""
+    env = E.DexGoEnv(2, OBJ[:1], seed=0, nthread=1, randomize=False, action_frame="wrist")
+    q0 = _axis_quat([1.0, 1.0, 0.0], np.deg2rad(40.0))
+    _reset(env, np.arange(2), q0)
+    s0 = env.state()
+    a = np.zeros((2, 26))
+    a[0, 0] = 1.0  # world 0: a_p = e_x
+    a[1, 5] = 1.0  # world 1: a_r = e_z
+    s = env.step(a)
+    R0 = _wrist_mat(s0["wrist_quat"][0])
+    d = s["wrist_pos"][0] - s0["wrist_pos"][0]
+    assert 0.9 <= np.linalg.norm(d) / 0.03 <= 1.1, np.linalg.norm(d)
+    assert _deg_between(d, R0[:, 0]) < 3.0
+    body = _rotvec(_qmul(_qconj(s0["wrist_quat"][1]), s["wrist_quat"][1]))  # the rotation R0^T R1, in the wrist frame
+    assert 0.9 <= np.linalg.norm(body) / 0.06 <= 1.1, np.linalg.norm(body)
+    assert _deg_between(body, np.array([0.0, 0.0, 1.0])) < 3.0
+
+
+def test_wrist_frame_target_composes_on_the_right():
+    """After a step, the wrist-frame target is the measured pose moved in its own frame: mocap_quat = q (x)
+    rotvec_quat(0.06 a_r) (1e-9, either sign) and mocap_pos = p + R 0.03 a_p; the world-frame target composes on the
+    left: rotvec_quat(0.06 a_r) (x) q and p + 0.03 a_p."""
+    n, rng = 8, np.random.default_rng(4)
+    wp, wq = CENTRE + rng.uniform(-0.1, 0.1, (n, 3)), rng.normal(size=(n, 4))
+    a0, a = rng.uniform(-1.0, 1.0, (n, 26)), rng.uniform(-1.0, 1.0, (n, 26))
+    for frame in ("wrist", "world"):
+        env = E.DexGoEnv(n, OBJ[:1], seed=0, nthread=1, randomize=False, action_frame=frame)
+        env.reset(np.arange(n), np.zeros(n, np.int64), wp, wq, np.zeros((n, 20)), np.broadcast_to(FAR, (n, 7)))
+        env.step(a0)  # a measured pose off the reset one
+        s0 = env.state()
+        env.step(a)
+        mid = env.index.mocap_id
+        for w in range(n):
+            q, inc = s0["wrist_quat"][w], E.rotvec_quat(0.06 * a[w, 3:6])
+            want = _qmul(q, inc) if frame == "wrist" else _qmul(inc, q)
+            got = env.mocap_quat[w, mid]
+            assert min(np.abs(got - want).max(), np.abs(got + want).max()) < 1e-9, (frame, w)
+            dp = _wrist_mat(q) @ (0.03 * a[w, :3]) if frame == "wrist" else 0.03 * a[w, :3]
+            assert np.abs(env.mocap_pos[w, mid] - (s0["wrist_pos"][w] + dp)).max() < 1e-12, (frame, w)
+
+
+def test_unstable_flags_only_bad_worlds():
+    """NaN in world 2's object velocity before a step (MuJoCo resets that world during the step: its state is finite
+    again, its clock behind) and world 1's object 3.5 m away flag those worlds alone, steps later too; resetting
+    them clears the flags."""
+    n, zero = 4, np.zeros((4, 26))
+    env = E.DexGoEnv(n, OBJ, seed=0, nthread=1, randomize=True)
+    _reset(env, np.arange(n), (1.0, 0.0, 0.0, 0.0), object_ids=np.arange(n))
+    for _ in range(3):
+        env.step(zero)
+    assert not env.unstable().any()
+    env.qvel[2, env.index.object_dof[0]] = np.nan
+    env.step(zero)
+    assert np.isfinite(env.qpos).all() and np.isfinite(env.qvel).all()  # MuJoCo reset world 2: nothing non-finite
+    assert env.time[2] < 4 * 0.05 - 1e-6 and np.allclose(env.time[[0, 1, 3]], 4 * 0.05, rtol=0, atol=1e-12)
+    assert env.unstable().tolist() == [False, False, True, False]
+    env.qpos[1, env.index.object_qpos[:3]] = CENTRE + (3.5, 0.0, 0.0)
+    assert env.unstable().tolist() == [False, True, True, False]
+    for _ in range(2):
+        env.step(zero)
+        assert env.unstable().tolist() == [False, True, True, False]
+    _reset(env, [2, 1], (1.0, 0.0, 0.0, 0.0), object_ids=[2, 1])
+    assert not env.unstable().any()
+    for _ in range(3):
+        env.step(zero)
+        assert not env.unstable().any()
+
+
+def test_unstable_thresholds():
+    """Each criterion on its own, on a world at rest: an object velocity axis beyond 80 m/s, a finger beyond 80 rad/s,
+    the wrist or object beyond 3 m of the workspace centre, a non-finite qpos, a clock behind the control steps since
+    the reset (as MuJoCo's reset leaves it); just inside every threshold is stable."""
+    n = 8
+    env = E.DexGoEnv(n, OBJ[:1], seed=0, nthread=1, randomize=False)
+    ix = env.index
+    _reset(env, np.arange(n), (1.0, 0.0, 0.0, 0.0))
+    env.step(np.zeros((n, 26)))
+    assert not env.unstable().any()
+    env.qvel[0, ix.object_dof[1]] = -81.0
+    env.qvel[1, ix.finger_dof[13]] = 81.0
+    env.qpos[2, ix.wrist_qpos[:3]] = CENTRE + (0.0, 0.0, 3.1)
+    env.qpos[3, ix.object_qpos[:3]] = CENTRE + (-2.2, 2.2, 0.0)  # 3.11 m: the distance, not an axis
+    env.qpos[4, ix.object_qpos[3]] = np.inf
+    env.time[5] -= 0.05 / 6  # one physics step behind
+    env.qvel[6, ix.object_dof[:3]] = 79.0  # world 6: just inside every threshold
+    env.qvel[6, ix.finger_dof] = -79.0
+    env.qvel[6, ix.object_dof[3:]] = 500.0  # the object's spin is not a criterion
+    env.qpos[6, ix.object_qpos[:3]] = CENTRE + (0.0, 2.9, 0.0)
+    env.qpos[6, ix.wrist_qpos[:3]] = CENTRE + (2.9, 0.0, 0.0)
+    assert env.unstable().tolist() == [True] * 6 + [False, False]
+
+
+def test_unstable_direct_batch_steps():
+    """Ruling R2-3: stepping env.batch directly (grasps.run_check does) puts the clock ahead of the env's control
+    steps, which is not an instability; MuJoCo's reset after a bad value is still flagged when it happens in such a
+    step, or in a world's first control step after a reset (its restarted clock then shows the expected 0.05 s)."""
+    n, zero = 4, np.zeros((4, 26))
+    env = E.DexGoEnv(n, OBJ, seed=0, nthread=1, randomize=False)
+    _reset(env, np.arange(n), (1.0, 0.0, 0.0, 0.0), object_ids=np.arange(n))
+    env.qvel[3, env.index.object_dof[2]] = np.nan
+    env.step(zero)
+    assert np.array_equal(env.time, np.full(n, env.time[0])) and np.isfinite(env.qvel[3]).all()
+    assert env.unstable().tolist() == [False, False, False, True]
+    for _ in range(5):
+        env.batch.step(nstep=2)
+        assert env.unstable().tolist() == [False, False, False, True]
+    env.step(zero)
+    assert env.unstable().tolist() == [False, False, False, True]
+    env.qvel[0, env.index.object_dof[0]] = np.nan
+    env.batch.step(nstep=2)
+    assert env.unstable().tolist() == [True, False, False, True]
+    _reset(env, [0, 3], (1.0, 0.0, 0.0, 0.0), object_ids=[0, 3])
+    assert not env.unstable().any()
+
+
+def test_unstable_clock_bit_exact():
+    """The expected clock is summed as mj_step sums MuJoCo's, one timestep at a time, so the two agree bit for bit
+    however long a world runs without a reset (a product steps x 0.05 s differs from the first step, and drifts past
+    1e-9 s, which would flag the world, after 23,256 steps: 19 min); checked from a reset and from a large
+    clock."""
+    env = E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, randomize=False)
+    _reset(env, [0], (1.0, 0.0, 0.0, 0.0), PRESHAPE, (0.0, 0.05, -0.045, *ACROSS))
+    sc.hold_objects(env.batch, env.index, np.array([0]))
+    for start in (None, 2048.01):  # 2048.01 s, ~41,000 steps in: there a product's rounding differs at once
+        if start is not None:
+            env.time[0] = env._clock[0] = start
+        for _ in range(30):
+            env.step(np.zeros((1, 26)))
+            assert env.time[0] == env._clock[0] and not env.unstable()[0]

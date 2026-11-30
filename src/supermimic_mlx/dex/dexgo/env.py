@@ -4,10 +4,15 @@ dex.dexgo.scene in N worlds of mujoco.batch, reset into given grasps, driven by 
 domain randomization of the paper's Table S1.
 
 Action (N, 26), clipped to [-1, 1]: [a_p (3), a_r (3), a_q (20)]. Each control step re-anchors the wrist target (the
-mocap body the wrist is welded to) on the measured wrist pose: p_target = p + 0.03 a_p (m), R_target = exp([0.06 a_r]x)
-R (rotation vector in the world frame, composed as quaternions, so the target never jumps where a rotation vector
-would wrap at pi); the finger commands (position-actuator targets) integrate cmd = clip(cmd + 0.0417 a_q, lo, hi)
-within the joint ranges, so a command at its limit does not wind up. Then 6 physics steps of 1/120 s.
+mocap body the wrist is welded to) on the measured wrist pose p, R (quaternion q), in the env's action_frame:
+    "world" (the default; the grasp tool's): p_target = p + 0.03 a_p (m), R_target = exp([0.06 a_r]x) R, increments
+        in the world frame (target quaternion rotvec_quat(0.06 a_r) (x) q);
+    "wrist" (training: the policy observes everything in the wrist frame, where a world-frame increment, which needs
+        the wrist's yaw, could not be computed): p_target = p + R (0.03 a_p), R_target = R exp([0.06 a_r]x),
+        increments in the wrist's own frame (target quaternion q (x) rotvec_quat(0.06 a_r)).
+Both compose as quaternions, so the target never jumps where a rotation vector would wrap at pi. The finger commands
+(position-actuator targets) integrate cmd = clip(cmd + 0.0417 a_q, lo, hi) within the joint ranges, so a command at
+its limit does not wind up. Then 6 physics steps of 1/120 s.
 
 Randomization (randomize=True), redrawn for a world at each of its resets: object mass U(0.15, 0.30) kg (inertia scaled
 with it), friction U(0.5, 1.0) (the object geom's: it has the contact priority, so hand-object and floor-object
@@ -31,7 +36,20 @@ step's last physics step (as mj_step reports them: at the state one physics step
 reset() they are computed at the reset state.
 
 Each world starts as the model's defaults (objects[0] on the floor, the open hand at the workspace centre, nominal
-physics): reset it into a grasp before use.
+physics): reset it into a grasp before use. A reset puts the fingers at the grasp's finger_q and their commands at its
+finger_cmd (the squeezing targets that held it in the grasp check: a settled grasp's joints sit short of them where
+the fingers press on the object), else at finger_q.
+
+Instability (unstable()): a world is flagged if its qpos or qvel is non-finite; its object or wrist origin is more than
+3 m from the workspace centre; an axis of the object's linear velocity exceeds 80 m/s or a finger joint 80 rad/s (the
+pen's thresholds); or MuJoCo reset it to the model's defaults after a bad (NaN or huge) value, which mj_step does
+without raising. That reset shows in two ways, either of which flags the world until its next reset():
+    its clock is more than 1e-9 s behind the expected time, the control steps since its reset() x 6 timesteps (summed
+        as mj_step sums them, so the two agree bit for bit however long a world runs): MuJoCo restarted it at 0;
+    MuJoCo's bad-value warning counters (BADQPOS, BADQVEL, BADQACC) are nonzero; reset() clears them.
+Stepping env.batch directly (grasps.run_check does) puts the clock ahead of the expected time, which is not an
+instability: only a clock behind it counts (ruling R2-3). The counters catch MuJoCo's reset however the world was
+stepped, also in its first control step after a reset(), where the restarted clock shows the expected time again.
 """
 
 from __future__ import annotations
@@ -56,6 +74,13 @@ KD_RANGE = (0.127, 0.156)
 PULSE_PROB = 0.25
 PULSE_STD_PER_KG = 2.0  # N/kg: per-axis standard deviation per kg of object mass
 CONTEXT_FIELDS = ("mass", "friction", "com", "kp", "kd")  # com: CoM offset along the long axis from the centre, m
+ACTION_FRAMES = ("world", "wrist")
+UNSTABLE_DIST = 3.0  # m: the object or wrist origin from the workspace centre
+UNSTABLE_VEL = 80.0  # m/s on an axis of the object's linear velocity, rad/s of a finger joint
+CLOCK_TOL = 1e-9  # s: a clock this far behind the expected time was restarted by MuJoCo
+# MuJoCo's warnings for the bad values after which mj_step resets the world to the model's defaults
+_RESET_WARNINGS = [int(w) for w in (mujoco.mjtWarning.mjWARN_BADQPOS, mujoco.mjtWarning.mjWARN_BADQVEL,
+                                    mujoco.mjtWarning.mjWARN_BADQACC)]  # fmt: skip
 NUM_CONTACTS = len(sc.SENSOR_BODIES)
 NF = len(sc.FINGER_JOINTS)
 
@@ -89,10 +114,13 @@ class DexGoEnv:
     """N worlds of the DexGO scene: grasp resets, the incremental wrist and finger action, Table S1 randomization."""
 
     def __init__(self, num_envs: int, objects: list[ObjectParams], seed: int, nthread: int | None = None,
-                 randomize: bool = True):  # fmt: skip
+                 randomize: bool = True, action_frame: str = "world"):  # fmt: skip
         """objects: the objects worlds may hold (reset's object_ids index this list); nthread: simulation threads
-        (default SIM_THREADS or the CPU count), at most one per 8 worlds."""
-        self.N, self.objects, self.randomize = num_envs, list(objects), randomize
+        (default SIM_THREADS or the CPU count), at most one per 8 worlds; action_frame: "world" or "wrist", the frame
+        of the wrist action's increments (see the module docstring)."""
+        if action_frame not in ACTION_FRAMES:
+            raise ValueError(f"action_frame must be one of {ACTION_FRAMES}, got {action_frame!r}")
+        self.N, self.objects, self.randomize, self.action_frame = num_envs, list(objects), randomize, action_frame
         self.rng = np.random.default_rng(seed)
         self.model, self.index = m, ix = sc.build_model(self.objects)
         self.decimation = sc.DECIMATION
@@ -101,6 +129,7 @@ class DexGoEnv:
         self.qpos, self.qvel, self.ctrl = b.bind("qpos"), b.bind("qvel"), b.bind("ctrl")
         self.mocap_pos, self.mocap_quat, self.xfrc = b.bind("mocap_pos"), b.bind("mocap_quat"), b.bind("xfrc_applied")
         self.sensordata, self.actuator_force = b.bind("sensordata"), b.bind("actuator_force")
+        self.time, self._dt = b.bind("time"), m.opt.timestep
         # sensordata columns of the 26 sensors' (found, fx, fy, fz)
         self._sens = np.stack([np.arange(s.start, s.stop) for s in ix.contact_sensor_adr.values()])
         self.finger_lo, self.finger_hi = m.actuator_ctrlrange[ix.finger_act].T.copy()
@@ -112,6 +141,8 @@ class DexGoEnv:
         self._ctx = np.tile([p0.mass, p0.friction, com(p0)[2], sc.FINGER_KP, sc.FINGER_KV], (num_envs, 1))
         self.cmd = np.broadcast_to(m.qpos0[ix.finger_qpos].clip(self.finger_lo, self.finger_hi), (num_envs, NF)).copy()
         self.pulse = np.zeros((num_envs, 3))
+        # per world: the time its clock should show, the control steps since its reset in MuJoCo's time (unstable())
+        self._clock = self.time.copy()
         b.forward()
 
     # -------------------------------------------------------------- state
@@ -137,13 +168,16 @@ class DexGoEnv:
 
     # -------------------------------------------------------------- episodes
     def reset(self, ids: np.ndarray, object_ids: np.ndarray, wrist_pos: np.ndarray, wrist_quat: np.ndarray,
-              finger_q: np.ndarray, object_in_wrist: np.ndarray) -> None:  # fmt: skip
+              finger_q: np.ndarray, object_in_wrist: np.ndarray,
+              finger_cmd: np.ndarray | None = None) -> None:  # fmt: skip
         """Reset worlds ids (distinct, in any order; the other arguments give one row per id) into grasps:
         objects[object_ids] (0 <= id < len(objects)), the wrist (and its target) at wrist_pos / wrist_quat (wxyz), the
-        fingers at finger_q with their commands there (both clipped to the joint ranges), the object at
+        fingers at finger_q with their commands (and ctrl) at finger_cmd, the grasp's squeezing targets (a row
+        containing NaN, or None, commands finger_q instead; both are clipped to the joint ranges), the object at
         wrist o object_in_wrist (position, quaternion wxyz: the object's pose in the wrist frame), all at rest, the
         object hold released; redraws the worlds' randomization when randomizing, else sets the objects' own physics
-        and the nominal gains. Contacts, forces and torques are then those of the reset state."""
+        and the nominal gains. Contacts, forces and torques are then those of the reset state; the worlds' clocks,
+        control step counts and MuJoCo warning counters start again (unstable())."""
         ids = np.asarray(ids, np.int64).reshape(-1)
         k = len(ids)
         if len(np.unique(ids)) != k:
@@ -153,6 +187,7 @@ class DexGoEnv:
         wq = _unit(np.asarray(wrist_quat, np.float64).reshape(k, 4))
         fq = np.asarray(finger_q, np.float64).reshape(k, NF)
         ow = np.asarray(object_in_wrist, np.float64).reshape(k, 7)
+        fc = None if finger_cmd is None else np.asarray(finger_cmd, np.float64).reshape(k, NF)
         if len(oid) != k:
             raise ValueError(f"{k} world ids for {len(oid)} object ids")
         if np.any((oid < 0) | (oid >= len(self.objects))):
@@ -161,9 +196,11 @@ class DexGoEnv:
             return
         order = np.argsort(ids)  # the batch takes world ids in increasing order
         ids, oid, wp, wq, fq, ow = ids[order], oid[order], wp[order], wq[order], fq[order], ow[order]
+        fc = None if fc is None else fc[order]
         b, ix, m = self.batch, self.index, self.model
         objs = [self.objects[i] for i in oid]
         b.reset(ids, stage=mujoco.mjtStage.mjSTAGE_NONE)  # model defaults: zero velocities, xfrc, hold released
+        self._clock[ids] = self.time[ids]  # 0, and no warnings: the clock and counters unstable() reads start again
         sc.assign_objects(b, m, ix, ids, objs)  # the object's own physics, then set_const
         if self.randomize:
             self._randomize(ids, objs)
@@ -178,7 +215,11 @@ class DexGoEnv:
         self.mocap_quat[ids, ix.mocap_id] = wq
         fq = np.clip(fq, self.finger_lo, self.finger_hi)  # the joint ranges (= the actuators' ctrlrange)
         qpos[ids[:, None], ix.finger_qpos[None, :]] = fq
-        self.cmd[ids] = fq
+        if fc is None:
+            self.cmd[ids] = fq
+        else:
+            no_cmd = np.isnan(fc).any(-1, keepdims=True)
+            self.cmd[ids] = np.where(no_cmd, fq, np.clip(fc, self.finger_lo, self.finger_hi))
         self.ctrl[ids[:, None], ix.finger_act[None, :]] = self.cmd[ids]
         qpos[ids[:, None], self._oq[None, :3]] = wp + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), ow[:, :3])
         qpos[ids[:, None], self._oq[None, 3:]] = _unit(quat_mul(wq, _unit(ow[:, 3:])))
@@ -226,8 +267,13 @@ class DexGoEnv:
             raise ValueError(f"action shape {a.shape}, expected {(self.N, NUM_ACTIONS)}")
         ix, mid = self.index, self.index.mocap_id
         q = self.qpos
-        self.mocap_pos[:, mid] = q[:, self._wq[:3]] + WRIST_POS_STEP * a[:, :3]
-        self.mocap_quat[:, mid] = _unit(quat_mul(rotvec_quat(WRIST_ROT_STEP * a[:, 3:6]), _unit(q[:, self._wq[3:]])))
+        p, wq, dq = q[:, self._wq[:3]], _unit(q[:, self._wq[3:]]), rotvec_quat(WRIST_ROT_STEP * a[:, 3:6])
+        if self.action_frame == "wrist":  # increments in the wrist's own frame: p + R dp, q (x) dq
+            self.mocap_pos[:, mid] = p + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), WRIST_POS_STEP * a[:, :3])
+            self.mocap_quat[:, mid] = _unit(quat_mul(wq, dq))
+        else:  # in the world frame: p + dp, dq (x) q
+            self.mocap_pos[:, mid] = p + WRIST_POS_STEP * a[:, :3]
+            self.mocap_quat[:, mid] = _unit(quat_mul(dq, wq))
         self.cmd = np.clip(self.cmd + FINGER_STEP * a[:, 6:], self.finger_lo, self.finger_hi)
         self.ctrl[:, ix.finger_act] = self.cmd
         if self.randomize:
@@ -239,4 +285,25 @@ class DexGoEnv:
         self.xfrc[:, ix.object_body, :3] = self.pulse
         self.batch.step(nstep=self.decimation)
         self.xfrc[:, ix.object_body, :3] = 0.0  # the pulse ends with the step (also for direct batch.step calls)
+        for _ in range(self.decimation):  # as mj_step advances the clock: one timestep at a time
+            self._clock += self._dt
         return self.state()
+
+    def unstable(self) -> np.ndarray:
+        """(N,) bool: the worlds whose simulation broke (see the module docstring): a non-finite qpos or qvel, the
+        object or wrist origin beyond UNSTABLE_DIST of the workspace centre, an object linear-velocity axis or a
+        finger joint beyond UNSTABLE_VEL, or a reset MuJoCo made after a bad value (the clock behind the control steps
+        since the world's reset, or MuJoCo's bad-value warnings). Direct env.batch steps are not instabilities."""
+        q, v, ix = self.qpos, self.qvel, self.index
+        centre = np.asarray(sc.WORKSPACE_CENTRE)
+        with np.errstate(invalid="ignore", over="ignore"):
+            bad = ~(np.isfinite(q).all(-1) & np.isfinite(v).all(-1))
+            far = (np.linalg.norm(q[:, self._oq[:3]] - centre, axis=-1) > UNSTABLE_DIST) | (
+                np.linalg.norm(q[:, self._wq[:3]] - centre, axis=-1) > UNSTABLE_DIST
+            )
+            fast = (np.abs(v[:, self._od[:3]]) > UNSTABLE_VEL).any(-1) | (
+                np.abs(v[:, ix.finger_dof]) > UNSTABLE_VEL
+            ).any(-1)
+        behind = self.time < self._clock - CLOCK_TOL
+        reset_by_mujoco = (self.batch.warning[:, _RESET_WARNINGS, 1] > 0).any(-1)
+        return bad | far | fast | behind | reset_by_mujoco
