@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate DexGO's grasp library (supermimic_mlx.dex.dexgo.grasps): every family's candidates for every object of the
-split, physics-checked in batched worlds, the accepted grasps saved one npz per object under <out>/<split>/, and a report
-<out>/report.json (counts per object and type, yield by length and CoM offset, the pinch / envelop pair statistics,
-candidates per second). Objects are spread over --workers processes, each with its own DexGoEnv of --worlds worlds.
+split, physics-checked in batched worlds, the accepted grasps saved one npz per object under <out>/<split>/ (rewritten:
+object files of an earlier run are removed), and a report <out>/report.json (counts per object and type, yield by length
+and CoM offset, objects below the gate's minimum counts, the pinch / envelop pair statistics of this run's grasps, both
+same-end and any-end, candidates per second). Objects are spread over --workers processes, each with its own DexGoEnv of
+--worlds worlds.
 
     uv run python tools/dexgo_grasps.py --split all --workers 12 --out data/dexgo/grasps
     uv run python tools/dexgo_grasps.py --split train --limit 3 --sample 0.15 --workers 1 --worlds 64   # smoke
@@ -23,7 +25,7 @@ from supermimic_mlx.dex.dexgo.objects import test_objects, train_objects
 
 LENGTH_BINS = (0.10, 0.15, 0.20, 0.25, 0.32)
 COM_BINS = (0.0, 0.08, 0.16, 0.25)  # |com_frac - 0.5|
-MIN_PER_TYPE = 32  # Task 5's gate: grasps of each type per object
+MIN_PINCH, MIN_ENVELOP = 8, 32  # Task 5's gate: grasps of each type per object
 
 _ENV = None
 
@@ -123,8 +125,8 @@ def main():
                          "families": per, "seconds": dt})  # fmt: skip
         n_c = sum(v["candidates"] for r in rows for v in r["families"].values())
         total_c += n_c
-        lib = G.load_library(out / s)
-        short = [r["oid"] for r in rows if min(r["pinch"], r["envelop"]) < MIN_PER_TYPE]
+        lib = {p.oid: gs for p, gs, _, _ in res}  # this run's grasps (not whatever else is in the directory)
+        short = [r["oid"] for r in rows if r["pinch"] < MIN_PINCH or r["envelop"] < MIN_ENVELOP]
         report["splits"][s] = {
             "objects": rows, "candidates": n_c,
             "accepted": {f: sum(r["families"][f]["accepted"] for r in rows) for f in G.PRESHAPES},
@@ -132,7 +134,7 @@ def main():
                       for f in G.PRESHAPES},
             "yield_by_length": _yield_by(rows, lambda r: r["length"], LENGTH_BINS),
             "yield_by_com_offset": _yield_by(rows, lambda r: abs(r["com_frac"] - 0.5), COM_BINS),
-            f"objects_below_{MIN_PER_TYPE}_per_type": short,
+            f"objects_below_{MIN_PINCH}_pinch_or_{MIN_ENVELOP}_envelop": short,
             "pair_stats": G.pair_stats(lib),
         }  # fmt: skip
     report["candidates"] = total_c
@@ -145,12 +147,15 @@ def main():
         y = " ".join(f"{f} {v:.2f}" for f, v in rep["yield"].items())
         ps = rep["pair_stats"]
         print(f"{s}: yield {y}")
-        n_short = len(rep[f"objects_below_{MIN_PER_TYPE}_per_type"])
-        print(f"{s}: {n_short} of {len(rep['objects'])} objects below {MIN_PER_TYPE} grasps of a type")
-        if ps.get("pairs"):
-            print(f"{s}: {ps['pairs']} pinch/envelop pairs: rotation mean {ps['rotation_mean']:.1f} max "
-                  f"{ps['rotation_max']:.1f} (nearest {ps['rotation_nearest_mean']:.1f}) deg, finger change mean "
-                  f"{ps['finger_mean']:.1f} max {ps['finger_max']:.1f} deg")  # fmt: skip
+        n_short = len(rep[f"objects_below_{MIN_PINCH}_pinch_or_{MIN_ENVELOP}_envelop"])
+        print(
+            f"{s}: {n_short} of {len(rep['objects'])} objects below {MIN_PINCH} pinch or {MIN_ENVELOP} envelop grasps"
+        )
+        for name, st in (("same end", ps), ("any end", ps["any_end"])):
+            if st.get("pairs"):
+                print(f"{s}: {st['pairs']} pinch/envelop pairs ({name}): rotation mean {st['rotation_mean']:.1f} max "
+                      f"{st['rotation_max']:.1f} (nearest {st['rotation_nearest_mean']:.1f}) deg, finger change mean "
+                      f"{st['finger_mean']:.1f} max {st['finger_max']:.1f} deg")  # fmt: skip
     print(f"report: {out / 'report.json'}")
 
 

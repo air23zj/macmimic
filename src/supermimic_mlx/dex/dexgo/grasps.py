@@ -35,17 +35,19 @@ workspace centre (gravity pulls the object away from the palm):
     2. close the fingers along the straight joint-space path from the open to the closed pre-shape over 0.5 s; each
        finger stops when it first touches the object, its command then a fixed share of the path past that point (the
        PD squeeze), as a grasp controller closes to contact (a family without a squeeze closes fully);
-    3. hold 0.1 s, release the object, let it settle for 0.6 s: the stored grasp is this settled state (the object's
-       pose in the wrist frame, the finger joints, the finger commands that hold it);
+    3. hold 0.1 s and release the object: its pose in the wrist frame at the release is the reference pose; let it
+       settle for 0.6 s: the stored grasp is this settled state (the object's pose in the wrist frame, the finger
+       joints, the finger commands that hold it);
     4. lift the wrist 5 cm and tilt it 20 deg about two axes over 1 s (the wrist target, a mocap body, set every two
        physics steps): the tilt ramps up about world x, sweeps once round a 20 deg cone (so the tilt about world x and
        about world y each reach +-20 deg) and ramps back down; then hold 0.2 s;
-    5. accept if, at every sample of steps 4 (and the hold after it), the object stayed within 1 cm and 10 deg of its
-       stored pose in the wrist frame, and the contact rule holds at the stored grasp and at the end: pinch, the thumb's
-       distal phalanx (tip or link 4) and at least one other finger's, and no palm contact; enveloping, the palm and at
-       least three fingers (any link of a finger counts).
-The max deviation over the whole 1.2 s shake-and-hold, not its end state, decides: an end-heavy object slipping in a
-pinch fails as soon as it has turned 10 deg.
+    5. accept if, at every sample (every two physics steps) of the settle, the shake and the hold after it, the object
+       stayed within 1 cm and 10 deg of its reference pose in the wrist frame, and the contact rule holds at the stored
+       grasp and at the end: pinch, the thumb's distal phalanx (tip or link 4) and at least one other finger's, and no
+       palm contact; enveloping, the palm and at least three fingers (any link of a finger counts).
+The max deviation from the release pose over the whole 1.8 s settle-shake-hold window, not its end state, decides: an
+object that swings or slips after the release (an end-heavy object pinched far from its centre of mass turning towards
+hanging) fails as soon as it has moved 1 cm or turned 10 deg, before or after the stored grasp.
 
 Library files: one npz per object, <dir>/<oid:03d>.npz, a directory per split.
 """
@@ -144,7 +146,7 @@ _FIST = (1.4, 0.0, 1.6, 1.2)
 _X, _Y, _ = np.eye(3)
 PRESHAPES: dict[str, Preshape] = {
     "pinch_across": Preshape("pinch_across", "pinch", _PINCH_OPEN, _PINCH_CLOSED, -_X, -_Y, np.zeros(3), (0.01, np.inf),
-                             squeeze=0.6, bias=0.5),
+                             squeeze=0.25, bias=0.5),
     "envelop_wrap": Preshape("envelop_wrap", "envelop", _ENVELOP_OPEN, _q((1.0, 0.2, 1.0, 0.8), *[_FIST] * 4), -_X, -_Y,
                              np.array([0.0, 0.0, -0.055]), (0.02, np.inf), squeeze=0.4),
     "envelop_side": Preshape("envelop_side", "envelop", _ENVELOP_OPEN, _q((0.2, 0.3, 0.6, 0.4), *[_FIST] * 4), -_X, -_Y,
@@ -372,14 +374,16 @@ def _object_index(env: E.DexGoEnv, p: ObjectParams) -> int:
 
 
 def run_check(env: E.DexGoEnv, p: ObjectParams, cands: list[Candidate]) -> dict[str, np.ndarray]:
-    """The check of every candidate (in chunks of env.N worlds). Returns per candidate: accepted, max_disp (m) and
-    max_rot (rad) over the shake and the hold after it, rule_grasp / rule_end (the contact rule at the stored grasp and
-    at the end), and the stored grasp: object_in_wrist (7), finger_q (20), finger_cmd (20)."""
+    """The check of every candidate (in chunks of env.N worlds). Returns per candidate: accepted; max_disp (m) and
+    max_rot (rad), the largest deviation of the object's pose in the wrist frame from its pose at the release, over the
+    settle, the shake and the hold after it; settle_disp / settle_rot, that deviation at the stored (settled) grasp;
+    shake_disp / shake_rot (diagnostic), the largest deviation from the stored grasp over the shake and hold; rule_grasp / rule_end (the contact rule at the stored grasp and at the end); and the stored grasp: object_in_wrist
+    (7), finger_q (20), finger_cmd (20)."""
     if env.randomize:
         raise ValueError("the grasp check needs a DexGoEnv with randomize=False")
     oi, n = _object_index(env, p), len(cands)
-    out = {"accepted": np.zeros(n, bool), "max_disp": np.zeros(n), "max_rot": np.zeros(n),
-           "rule_grasp": np.zeros(n, bool), "rule_end": np.zeros(n, bool), "object_in_wrist": np.zeros((n, 7)),
+    out = {"accepted": np.zeros(n, bool), "max_disp": np.zeros(n), "max_rot": np.zeros(n), "settle_disp": np.zeros(n),
+           "settle_rot": np.zeros(n), "shake_disp": np.zeros(n), "shake_rot": np.zeros(n), "rule_grasp": np.zeros(n, bool), "rule_end": np.zeros(n, bool), "object_in_wrist": np.zeros((n, 7)),
            "finger_q": np.zeros((n, E.NF)), "finger_cmd": np.zeros((n, E.NF))}  # fmt: skip
     for lo in range(0, n, env.N):
         chunk = cands[lo : lo + env.N]
@@ -422,25 +426,38 @@ def _check_chunk(env: E.DexGoEnv, oi: int, chunk: list[Candidate]) -> dict[str, 
         command(q_open + (q_closed - q_open) * np.repeat(s, 4, axis=1))
         env.batch.step(nstep=CTRL_EVERY)
     env.batch.step(nstep=HOLD_STEPS)
+    # the reference: the object's pose in the wrist frame at the release; every later sample is measured against it
+    pos_r, quat_r = _in_wrist(env)
+    max_disp, max_rot = np.zeros(N), np.zeros(N)
+
+    def track():
+        pos, quat = _in_wrist(env)
+        disp, rot = np.linalg.norm(pos - pos_r, axis=-1), _angle(quat, quat_r)
+        np.maximum(max_disp, disp, out=max_disp)
+        np.maximum(max_rot, rot, out=max_rot)
+        return pos, quat, disp, rot
+
     sc.hold_objects(env.batch, env.index, ids, active=False)
-    env.batch.step(nstep=SETTLE_STEPS)
+    for _ in range(SETTLE_STEPS // CTRL_EVERY):
+        env.batch.step(nstep=CTRL_EVERY)
+        pos0, quat0, settle_disp, settle_rot = track()
 
     st = env.state()
-    pos0, quat0 = _in_wrist(env)
     grasp_rule = _rules(kinds, st["contact"])
     result = {"object_in_wrist": np.concatenate([pos0, quat0], -1), "finger_q": st["finger_q"],
-              "finger_cmd": env.cmd.copy(), "rule_grasp": grasp_rule}  # fmt: skip
-    max_disp, max_rot = np.zeros(N), np.zeros(N)
+              "finger_cmd": env.cmd.copy(), "rule_grasp": grasp_rule, "settle_disp": settle_disp,
+              "settle_rot": settle_rot}  # fmt: skip
+    shake_disp, shake_rot = np.zeros(N), np.zeros(N)
     for i in range((SHAKE_STEPS + POST_STEPS) // CTRL_EVERY):
         t = min(1.0, (i + 0.5) * CTRL_EVERY / SHAKE_STEPS)
         env.mocap_pos[:, mocap] = centre + [0.0, 0.0, LIFT * 0.5 * (1.0 - np.cos(np.pi * t))]
         env.mocap_quat[:, mocap] = quat_mul(E.rotvec_quat(shake_tilt(t)), WRIST_QUAT)
         env.batch.step(nstep=CTRL_EVERY)
-        pos, quat = _in_wrist(env)
-        max_disp = np.maximum(max_disp, np.linalg.norm(pos - pos0, axis=-1))
-        max_rot = np.maximum(max_rot, _angle(quat, quat0))
+        pos, quat, _, _ = track()
+        np.maximum(shake_disp, np.linalg.norm(pos - pos0, axis=-1), out=shake_disp)
+        np.maximum(shake_rot, _angle(quat, quat0), out=shake_rot)
     end_rule = _rules(kinds, env.state()["contact"])
-    result.update(max_disp=max_disp, max_rot=max_rot, rule_end=end_rule,
+    result.update(max_disp=max_disp, max_rot=max_rot, shake_disp=shake_disp, shake_rot=shake_rot, rule_end=end_rule,
                   accepted=(max_disp <= POS_TOL) & (max_rot <= ROT_TOL) & grasp_rule & end_rule)  # fmt: skip
     return result
 
@@ -466,9 +483,12 @@ def check(env: E.DexGoEnv, p: ObjectParams, cands: list[Candidate]) -> list[Gras
 
 # ------------------------------------------------------------------ library
 def save_library(path: str | Path, grasps: list[Grasp]) -> None:
-    """One npz per object (<path>/<oid:03d>.npz) for grasps of one split."""
+    """Write grasps of one split as exactly the library in <path>: one npz per object (<path>/<oid:03d>.npz); object
+    files already there are removed first, so the directory never mixes in objects from an earlier run."""
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
+    for f in path.glob("[0-9][0-9][0-9].npz"):
+        f.unlink()
     by_oid: dict[int, list[Grasp]] = {}
     for g in grasps:
         by_oid.setdefault(g.oid, []).append(g)
@@ -496,11 +516,13 @@ def load_library(path: str | Path) -> dict[int, list[Grasp]]:
     return out
 
 
-def pair_stats(library: dict[int, list[Grasp]], max_axial: float = PAIR_AXIAL) -> dict[str, float]:
-    """Grasp-type-change difficulty over every (pinch, envelop) pair of an object whose grasp points are at most
-    max_axial apart: object-to-hand rotation (deg, the angle between their object_in_wrist orientations) and finger
-    change (deg, the mean |difference| over the 20 finger joints), mean and max over the pairs; *_nearest: the mean over
-    pinch grasps of the smallest rotation to any such envelop partner (the easiest change from each pinch)."""
+def end_side(axial: float | np.ndarray) -> np.ndarray:
+    """The object end a grasp point is nearer to: +1 for axial >= 0 (the +z end, as object_rotation decides which way
+    round the object is held), -1 below."""
+    return np.where(np.asarray(axial) >= 0.0, 1, -1)
+
+
+def _pairs(library: dict[int, list[Grasp]], max_axial: float, same_end: bool) -> dict[str, float]:
     rot, fin, nearest = [], [], []
     for gs in library.values():
         P = [g for g in gs if g.type == "pinch"]
@@ -509,6 +531,8 @@ def pair_stats(library: dict[int, list[Grasp]], max_axial: float = PAIR_AXIAL) -
             continue
         ap, av = np.array([g.axial for g in P]), np.array([g.axial for g in V])
         near = np.abs(ap[:, None] - av[None, :]) <= max_axial + 1e-9
+        if same_end:
+            near &= end_side(ap)[:, None] == end_side(av)[None, :]
         if not near.any():
             continue
         qp, qv = np.stack([g.object_in_wrist[3:] for g in P]), np.stack([g.object_in_wrist[3:] for g in V])
@@ -525,3 +549,13 @@ def pair_stats(library: dict[int, list[Grasp]], max_axial: float = PAIR_AXIAL) -
     return {"pairs": int(len(rot)), "rotation_mean": float(rot.mean()), "rotation_max": float(rot.max()),
             "finger_mean": float(fin.mean()), "finger_max": float(fin.max()),
             "rotation_nearest_mean": float(nearest.mean())}  # fmt: skip
+
+
+def pair_stats(library: dict[int, list[Grasp]], max_axial: float = PAIR_AXIAL) -> dict:
+    """Grasp-type-change difficulty over the (pinch, envelop) pairs of each object near the same end: grasp points at
+    most max_axial apart and on the same side of the object's centre (end_side), so both hold the object the same way
+    round. Object-to-hand rotation (deg, the angle between their object_in_wrist orientations) and finger change (deg,
+    the mean |difference| over the 20 finger joints), mean and max over the pairs; rotation_nearest_mean: the mean over
+    pinch grasps of the smallest rotation to any partner (the easiest change from each pinch). "any_end": the same
+    statistics without the same-end condition (pairs straddling the centre are held end-reversed, ~180 deg apart)."""
+    return {**_pairs(library, max_axial, True), "any_end": _pairs(library, max_axial, False)}

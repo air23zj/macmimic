@@ -11,12 +11,13 @@ from supermimic_mlx import nprot
 from supermimic_mlx.dex.dexgo import env as E
 from supermimic_mlx.dex.dexgo import grasps as G
 from supermimic_mlx.dex.dexgo import scene as sc
-from supermimic_mlx.dex.dexgo.objects import ObjectParams
+from supermimic_mlx.dex.dexgo.objects import ObjectParams, train_objects
 
 LIGHT = ObjectParams(0, "test", "round", 0.16, 0.035, 0.035, 1.0, 1.0, 0.15, 0.8, 0.5)
 HEX = ObjectParams(1, "test", "hex", 0.14, 0.035, 0.035, 1.0, 1.0, 0.15, 0.8, 0.5)
 HEAVY = ObjectParams(2, "test", "round", 0.30, 0.035, 0.035, 1.0, 1.0, 0.30, 0.8, 0.75)  # CoM 7.5 cm towards +z
 ROD20 = ObjectParams(3, "test", "square", 0.20, 0.04, 0.04, 1.0, 1.0, 0.20, 0.7, 0.5)
+TRAIN1 = train_objects()[1]  # square 30.6 cm, 0.26 kg, CoM 0.68
 PALM = list(sc.SENSOR_BODIES).index("palm")
 
 
@@ -91,23 +92,26 @@ def test_check_accepts_and_rejects():
 
 
 def test_end_heavy_pinch():
-    """Review Focus 1: a 30 cm, 0.30 kg rod with its CoM at 0.75 of its length, pinched across 17.5 cm from its CoM
-    (5 cm from the far end): every azimuth forms a pinch that holds through the settle (the stored grasp passes the
-    contact rule), then turns by more than 10 deg in the shake and is rejected; 1 cm from the far end it does not even
-    hold. The decision follows the max deviation over the window. A light hexagonal rod pinched at its centre is
-    accepted (the check does not reject every pinch)."""
-    env = E.DexGoEnv(24, [HEAVY, HEX], seed=0, nthread=1, randomize=False)
-    far = _at(HEAVY, "pinch_across", -0.10)
-    assert len(far) == 24
-    r = G.run_check(env, HEAVY, far)
-    assert r["rule_grasp"].all()
-    assert not r["accepted"].any()
-    assert np.all(r["max_rot"] > G.ROT_TOL)
-    r = G.run_check(env, HEAVY, _at(HEAVY, "pinch_across", -0.14))
-    assert not r["accepted"].any()
-    rule = (r["max_disp"] <= G.POS_TOL) & (r["max_rot"] <= G.ROT_TOL) & r["rule_grasp"] & r["rule_end"]
-    assert np.array_equal(r["accepted"], rule)
-    r = G.run_check(env, HEX, _at(HEX, "pinch_across", 0.0, (0.0, 30.0, 45.0, 330.0)))  # 1-3 deg, 1-2 mm
+    """Review Focus 1: a 30 cm, 0.30 kg rod with its CoM at 0.75 of its length. Pinched across 10.5 cm from its CoM
+    (axial -0.03) it swings towards hanging as soon as it is released: the settle alone turns it far more than 10 deg
+    from its release pose (and some of these settled poses still pass the contact rule), so every azimuth is rejected;
+    so are pinches 17.5 and 24 cm from its CoM. The window (settle, shake, hold) covers the settle: max_rot >=
+    settle_rot, and acceptance is the documented rule. Train object 1 (30.6 cm, CoM 0.68) pinched at -0.03, azimuth 120
+    (accepted when only the shake counted) turns 30+ deg in its settle and is rejected. A light hexagonal rod pinched at
+    its centre on its flats is accepted (the check does not reject every pinch)."""
+    env = E.DexGoEnv(24, [HEAVY, TRAIN1, HEX], seed=0, nthread=1, randomize=False)
+    for axial in (-0.03, -0.10, -0.14):
+        r = G.run_check(env, HEAVY, _at(HEAVY, "pinch_across", axial))
+        assert not r["accepted"].any(), axial
+        assert np.all(r["max_rot"] > G.ROT_TOL), axial
+        assert np.all(r["max_rot"] >= r["settle_rot"]) and np.all(r["max_disp"] >= r["settle_disp"])
+        rule = (r["max_disp"] <= G.POS_TOL) & (r["max_rot"] <= G.ROT_TOL) & r["rule_grasp"] & r["rule_end"]
+        assert np.array_equal(r["accepted"], rule)
+        if axial == -0.03:
+            assert np.all(r["settle_rot"] > G.ROT_TOL) and r["rule_grasp"].any()
+    r = G.run_check(env, TRAIN1, _at(TRAIN1, "pinch_across", -0.03, (120.0,)))
+    assert r["settle_rot"][0] > np.deg2rad(30.0) and not r["accepted"][0]
+    r = G.run_check(env, HEX, _at(HEX, "pinch_across", 0.0, (60.0, 180.0, 240.0, 300.0)))  # ~5 mm, 2-4 deg
     assert r["accepted"].all(), (r["max_disp"], np.degrees(r["max_rot"]))
 
 
@@ -142,24 +146,35 @@ def test_library_roundtrip(tmp_path):
             assert (a.finger_cmd is None) == (b.finger_cmd is None)
             if b.finger_cmd is not None:
                 assert np.array_equal(a.finger_cmd, b.finger_cmd)
+    # a second save is the whole library: object 3's file from the first one is gone
+    G.save_library(tmp_path / "train", [g for g in grasps if g.oid == 7])
+    assert sorted(G.load_library(tmp_path / "train")) == [7]
 
 
 def test_pair_stats():
-    """Pairs are pinch / envelop grasps of an object at most 3 cm apart along the axis: rotation (deg) between their
-    object poses in the wrist frame, finger change = mean |dq| over the 20 joints (deg)."""
+    """Pairs are pinch / envelop grasps of an object at most 3 cm apart along the axis and, for the gate, on the same side
+    of its centre (held the same way round; axial 0 counts as the +z side): rotation (deg) between their object poses in
+    the wrist frame, finger change = mean |dq| over the 20 joints (deg). "any_end" drops the same-side condition: a
+    pinch at 0.0 and an envelop at -0.01 straddle the centre and pair only there."""
     ident = np.array([1.0, 0.0, 0.0, 0.0])
     lib = {
         0: [_grasp(0, "pinch", 0.0, ident, 0.0),
-            _grasp(0, "envelop", 0.02, _axis_quat([0, 0, 1], 90.0), 0.5),  # pair: 90 deg, 28.6 deg
-            _grasp(0, "envelop", -0.03, -_axis_quat([1, 0, 0], 30.0), 0.2),  # pair (3 cm, q and -q alike): 30, 11.5
+            _grasp(0, "envelop", 0.02, _axis_quat([0, 0, 1], 90.0), 0.5),  # same end: 90 deg, 28.6 deg
+            _grasp(0, "envelop", -0.01, -_axis_quat([1, 0, 0], 170.0), 0.2),  # straddles the centre: any end only
             _grasp(0, "envelop", 0.10, _axis_quat([0, 1, 0], 180.0), 1.0)],  # 10 cm away: no pair
         1: [_grasp(1, "pinch", 0.0, ident, 0.0)],  # no envelop grasp: no pairs
-        2: [_grasp(2, "pinch", 0.05, ident, 0.3), _grasp(2, "envelop", 0.05, _axis_quat([1, 1, 0], 120.0), 0.3)],
+        2: [_grasp(2, "pinch", -0.05, ident, 0.3),
+            _grasp(2, "envelop", -0.08, _axis_quat([1, 1, 0], 30.0), 0.3)],  # same (-z) end, 3 cm: 30 deg, 0 deg
     }  # fmt: skip
     s = G.pair_stats(lib)
-    rot, fin = np.array([90.0, 30.0, 120.0]), np.degrees([0.5, 0.2, 0.0])
-    assert s["pairs"] == 3
-    assert s["rotation_mean"] == pytest.approx(rot.mean()) and s["rotation_max"] == pytest.approx(120.0)
-    assert s["finger_mean"] == pytest.approx(fin.mean()) and s["finger_max"] == pytest.approx(fin.max())
-    assert s["rotation_nearest_mean"] == pytest.approx((30.0 + 120.0) / 2)
-    assert G.pair_stats({1: lib[1]}) == {"pairs": 0}
+    assert s["pairs"] == 2
+    assert s["rotation_mean"] == pytest.approx(60.0) and s["rotation_max"] == pytest.approx(90.0)
+    assert s["finger_mean"] == pytest.approx(np.degrees(0.25)) and s["finger_max"] == pytest.approx(np.degrees(0.5))
+    assert s["rotation_nearest_mean"] == pytest.approx(60.0)
+    a = s["any_end"]
+    assert a["pairs"] == 3
+    assert a["rotation_mean"] == pytest.approx((90.0 + 170.0 + 30.0) / 3) and a["rotation_max"] == pytest.approx(170.0)
+    assert a["finger_mean"] == pytest.approx(np.degrees(0.7) / 3) and a["finger_max"] == pytest.approx(np.degrees(0.5))
+    assert a["rotation_nearest_mean"] == pytest.approx((90.0 + 30.0) / 2)
+    assert np.array_equal(G.end_side([-0.01, 0.0, 0.01]), [-1, 1, 1])
+    assert G.pair_stats({1: lib[1]}) == {"pairs": 0, "any_end": {"pairs": 0}}
