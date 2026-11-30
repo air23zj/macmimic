@@ -1,0 +1,469 @@
+"""DexGO's world-model learner (supermimic_mlx.dex.dexgo.learner.DexGoLearner): its network sizes and the world
+model's input layout, the world-model inputs' invariance to a rotation of the world (Review Focus 1), one imagined
+step against the simulator's record (executed action, reward, next observation), the goal held over the horizon, the
+soft drop rule in imagination, the imagined force pulses, one finite update on a short replay, and the options it
+rejects. Tests that step the simulator pin the objects where they need them to stay (the grid helper library's fingers
+penetrate their objects)."""
+
+import functools
+import math
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+from mlx.utils import tree_flatten
+
+from supermimic_mlx.dex import kinematics
+from supermimic_mlx.dex import networks as dn
+from supermimic_mlx.dex.buffer import DexReplay
+from supermimic_mlx.dex.dexgo import learner as DL
+from supermimic_mlx.dex.dexgo import reward as R
+from supermimic_mlx.dex.dexgo import scene as sc
+from supermimic_mlx.dex.dexgo import sim as S
+from supermimic_mlx.dex.dexgo import task as T
+from supermimic_mlx.dex.dexgo.objects import test_objects as _test_objects
+from supermimic_mlx.dex.learner import LearnerCfg
+from supermimic_mlx.dex.pen.learner import MACMIMIC_WM
+from tests.dexgo_helpers import grid_library
+from tests.test_dex_pen_learner import _TrueWorld
+from tests.test_dexgo_task import _mem, _mx, _pack, _rodrigues, _rotated, _scene, _task
+
+OBJ = _test_objects()[:2]
+TINY = dict(wm_hidden=(32, 32), critic_hidden=(32, 32), wm_window=4, wm_batch=16, pi_batch=8, critic_minibatches=2,
+            critic_epochs=1)  # fmt: skip
+WM_KEYS = ["x", "x1", "u", "action", "m", "contact", "terminated", "pulse", "xi"]
+NORM_KEYS = ("x", "x1", "u", "m", "action", "contact", "pulse", "xi")
+START_KEYS = ["x", "m", "hist", "xi"]
+
+
+# ------------------------------------------------------------------ helpers
+@functools.lru_cache(maxsize=1)
+def _lib():
+    return grid_library(OBJ)
+
+
+def _env(n, **kw) -> S.DexGoTaskEnv:
+    return S.DexGoTaskEnv(n, OBJ, _lib(), seed=kw.pop("seed", 0), nthread=2, **kw)
+
+
+def _learner(task, **kw) -> DL.DexGoLearner:
+    return DL.DexGoLearner(task, T.XI_DIM, LearnerCfg(**{**TINY, **kw}), seed=0)
+
+
+def _pinned_records(env, steps: int, scale: float = 0.3, seed: int = 1) -> list[dict]:
+    """The objects pinned where they are, then `steps` records of small random actions (no goal is reached before
+    step 5, so the memory's goal and the observation follow the recorded steps)."""
+    sc.hold_objects(env.env.batch, env.env.index, np.arange(env.N))
+    rng = np.random.default_rng(seed)
+    return [env.step(rng.uniform(-scale, scale, (env.N, 26)).astype(np.float32))[0] for _ in range(steps)]
+
+
+def _start(rec) -> dict:
+    """An imagination start of every world from a record (what the trainer's sample_starts gives)."""
+    return {k: mx.array(rec[k]) for k in START_KEYS}
+
+
+def _points(task, mem) -> mx.array:
+    return task.points[mx.array(np.asarray(mem["obj"]).astype(np.int32))]
+
+
+def _np64(a) -> np.ndarray:
+    return np.array(a).astype(np.float64)
+
+
+class _Spy:
+    """The world model, keeping the inputs it was given."""
+
+    def __init__(self, wm):
+        self.wm, self.inputs = wm, []
+
+    def __call__(self, x, inputs):
+        self.inputs.append(inputs)
+        return self.wm(x, inputs)
+
+
+def _synthetic_start(task, rng, n) -> dict:
+    """n random starts (test_dexgo_task's scenes and memories) with Table S1's masses and gains in xi."""
+    s, mem = _scene(rng, n), _mem(rng, n)
+    xi = rng.uniform(0, 1, (n, T.XI_DIM))
+    xi[:, 0], xi[:, 3], xi[:, 4] = rng.uniform(0.15, 0.3, n), rng.uniform(5.8, 6.2, n), rng.uniform(0.127, 0.156, n)
+    x, m = mx.array(_pack(s)), _mx(mem)
+    return {"x": x, "m": T.flatten_memory(m), "hist": task.actor_obs(x, m, _points(task, mem)),
+            "xi": mx.array(xi.astype(np.float32))}  # fmt: skip
+
+
+# ------------------------------------------------------------------ tests
+def test_shapes():
+    """Actor 141 -> 26; world model 168 -> 64 + 26; termination head 76 + 262 = 338; critic 262. The world model's
+    inputs tile WM_SLICES: the state's joints and wrist-frame object channels, the wrist's velocities and gravity in
+    the wrist frame, xi, the pulse, the raw local geometry and the executed action. The context is critic_obs; the
+    head's input on a recorded transition is x1 under the environment's next memory."""
+    assert (DL.OBS_DIM, DL.ACT_DIM, DL.CRITIC_DIM, DL.WM_IN_DIM, DL.HEAD_DIM) == (141, 26, 262, 168, 338)
+    spans = sorted(DL.WM_SLICES.values())
+    assert spans[0][0] == 0 and spans[-1][1] == 168 and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+    assert DL.ERROR_FLOOR.shape == (64,) and DL.ERROR_FLOOR.dtype == np.float32
+    np.testing.assert_array_equal(DL.ERROR_FLOOR[:52], dn.ERROR_FLOOR)
+    np.testing.assert_array_equal(DL.ERROR_FLOOR[52:], np.float32([0.001] * 3 + [0.005] * 3 + [0.02] * 3 + [0.05] * 3))
+
+    n = 4
+    env = _env(n)
+    L = _learner(env.task)
+    assert L.actor.norm.mean.shape == (141,) and L.actor.net.layers[-1].weight.shape[0] == 26
+    assert L.wm.norm.mean.shape == (168,) and L.wm.net.layers[-1].weight.shape[0] == 64 + 26
+    assert L.wm.delta_norm.mean.shape == (64,) and L.wm.error_std().shape == (64,)
+    assert L.fail.norm.mean.shape == (338,) and L.critic.norm.mean.shape == (262,)
+    recs = _pinned_records(env, 3)
+    rec, rec1 = recs[1], recs[2]
+    assert not rec["done"].any()
+    x, x1, u, a, m, c, pulse, xi = (mx.array(rec[k]) for k in ("x", "x1", "u", "action", "m", "contact", "pulse", "xi"))
+    mem = T.unflatten_memory(m)
+    pts = _points(env.task, mem)
+    inp = L.wm_inputs(x, xi, pulse, u, pts)
+    assert inp.shape == (n, 168)
+    s = R.unpack(rec["x"].astype(np.float64))
+    RWt = np.swapaxes(s["RW"], -1, -2)
+    um = R.unpack(x)
+    parts = {"q_qd": rec["x"][:, :40], "object": rec["x"][:, 40:58],
+             "wrist_vel": np.concatenate((np.einsum("nij,nj->ni", RWt, s["vW"]),
+                                          np.einsum("nij,nj->ni", RWt, s["wW"])), -1),
+             "gravity": np.einsum("nij,j->ni", RWt, [0.0, 0.0, -1.0]), "xi": rec["xi"], "pulse": rec["pulse"],
+             "geo": np.array(env.task.geometry(um["q"], um["pC"], um["RC"], pts)).reshape(n, 60),
+             "u": rec["u"]}  # fmt: skip
+    assert list(parts) == list(DL.WM_SLICES)
+    for name, (lo, hi) in DL.WM_SLICES.items():
+        np.testing.assert_allclose(_np64(inp[:, lo:hi]), parts[name], atol=1e-5, err_msg=name)
+    assert 0.0 < np.abs(parts["geo"]).max() < 0.3  # metres, not the encoded geometry
+    x1p, logit = L.wm(x, inp)
+    assert x1p.shape == (n, 76) and logit.shape == (n, 26)
+    np.testing.assert_array_equal(np.array(L.context(x, mem, xi, pts)), np.array(env.task.critic_obs(x, mem, xi, pts)))
+    head = L.true_features(x1, m, a, u, c, xi)
+    assert head.shape == (n, 338)
+    np.testing.assert_array_equal(np.array(head[:, :76]), rec["x1"])
+    env_next = T.unflatten_memory(mx.array(rec1["m"]))  # the environment's memory after the step
+    np.testing.assert_allclose(np.array(head[:, 76:]), np.array(env.task.critic_obs(x1, env_next, xi, pts)), atol=1e-5)
+    assert L.act(mx.array(rec["hist"])).shape == (n, 26)
+
+
+def test_options_rejected():
+    """MacMimic's reorient world-model options, imagined goal relabeling, the hard task logic, the pen's 4x velocity
+    noise, the cube's observation outliers switched off and a context other than DexGO's 12 values are errors, not
+    silently ignored; noise-free imagination and imag_push=False are accepted. The reorient task's step and cube
+    symmetry windows raise."""
+    task = _task()
+    for flag in MACMIMIC_WM:
+        with pytest.raises(ValueError, match=flag):
+            _learner(task, **{flag: True})
+    for kw, name in ((dict(imag_goal_frac=0.5), "imag_goal_frac"), (dict(soft_task=False), "soft_task"),
+                     (dict(imag_vel_noise_4x=True), "imag_vel_noise_4x"),
+                     (dict(imag_obs_outliers=False), "imag_obs_outliers")):  # fmt: skip
+        with pytest.raises(ValueError, match=name):
+            _learner(task, **kw)
+    with pytest.raises(ValueError, match="xi_dim"):
+        DL.DexGoLearner(task, 46, LearnerCfg(**TINY))
+    _learner(task, imag_obs_noise=False, imag_obs_outliers=False)
+    L = _learner(task, imag_push=False)
+    with pytest.raises(NotImplementedError):
+        L.step_task(*[None] * 9)
+    with pytest.raises(ValueError, match="sym"):
+        L._wm_loss({"sym": mx.zeros((2, 3, 3))}, None)
+
+
+def test_wm_inputs_invariant():
+    """Review Focus 1. Turning the whole scene about world z (the wrist's pose and velocities, the object's world pose
+    and velocities, the world force pulse) and shifting it leaves the world model's inputs unchanged (1e-5); about any
+    other axis only the gravity slice changes, to the turned wrist's R^T g. The pulse enters as the record has it, in
+    the pre-step wrist frame."""
+    task = _task()
+    L = _learner(task)
+    rng = np.random.default_rng(4)  # test_yaw_invariance's scenes
+    n = 16
+    s, mem = _scene(rng, n), _mem(rng, n)
+    xi = mx.array(rng.uniform(0, 1, (n, T.XI_DIM)).astype(np.float32))
+    u = mx.array(rng.uniform(-0.1, 0.1, (n, 26)).astype(np.float32))
+    pulse_world = rng.normal(0, 0.5, (n, 3))
+    pts = _points(task, mem)
+
+    def inputs(s_, pulse_):
+        pulse = np.einsum("nji,nj->ni", s_["RW"], pulse_)  # R_W^T pulse: the replay's frame
+        return _np64(L.wm_inputs(mx.array(_pack(s_)), xi, mx.array(pulse.astype(np.float32)), u, pts))
+
+    ref = inputs(s, pulse_world)
+    assert np.isfinite(ref).all()
+    shift = np.array([0.4, -0.2, 0.3])
+    for yaw in (0.3, math.pi / 2, math.pi, -2.0):
+        Q = _rodrigues([0, 0, 1], yaw)
+        s2, _ = _rotated(s, mem, Q)
+        s2 = dict(s2, pW=s2["pW"] + shift, p_obj=s2["p_obj"] + shift)
+        np.testing.assert_allclose(inputs(s2, pulse_world @ Q.T), ref, atol=1e-5, err_msg=f"yaw {yaw}")
+    g0, g1 = DL.WM_SLICES["gravity"]
+    rest = np.r_[0:g0, g1 : DL.WM_IN_DIM]
+    for axis, angle in (([1, 0, 0], 0.7), ([0, 1, 0], -1.2), ([1, 1, 1], 2.5), ([0.3, -0.5, 0.2], math.pi)):
+        Q = _rodrigues(axis, angle)
+        s2, _ = _rotated(s, mem, Q)
+        got = inputs(s2, pulse_world @ Q.T)
+        np.testing.assert_allclose(got[:, rest], ref[:, rest], atol=1e-5, err_msg=str(axis))
+        assert np.abs(got[:, g0:g1] - ref[:, g0:g1]).max() > 0.1
+        np.testing.assert_allclose(got[:, g0:g1], np.einsum("nji,j->ni", Q @ s["RW"], [0.0, 0.0, -1.0]), atol=1e-6)
+
+
+def test_imagined_step_matches_simulator():
+    """One imagined step on recorded transitions (the world model returning the recorded x1 and saturated contact
+    logits, the actor the recorded action) from a 16-world replay start: the executed action is the record's u, the
+    reward is reward_np on the record with the analytic PD torque of each world's gains (no drop), and the next
+    observation is the one the environment's policy saw next (no observation noise on either side). The world model's
+    inputs carry the clean geometry of each step's state. With the termination head on (P_head clipped to 0.1), the
+    head sees x1 under the environment's next memory, the step ends with probability 0.1 and its reward pays 0.1 x the
+    drop's -30."""
+    n = 16
+    env = _env(n, obs_noise=False)
+    recs = _pinned_records(env, 4)
+    rec, rec1 = recs[2], recs[3]
+    keep = ~rec["done"]
+    assert keep.sum() >= 12
+    L = _learner(env.task, horizon=2, imag_obs_noise=False)
+    a = mx.array(rec["action"])
+    seen = []
+    L.actor = lambda obs: (seen.append(obs), a)[1]
+    L.wm = world = _TrueWorld(rec["x1"], rec["contact"])
+    _, (_, rs, conts, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+    np.testing.assert_array_equal(np.array(seen[0]), rec["hist"])
+    np.testing.assert_allclose(np.array(world.inputs[0][:, 142:]), rec["u"], atol=1e-6)  # the executed action
+    mem = {k: _np64(v) for k, v in T.unflatten_memory(mx.array(rec["m"])).items()}
+    x, u, xi = (rec[k].astype(np.float64) for k in ("x", "u", "xi"))
+    tau = np.clip(xi[:, 3:4] * (u[:, 6:] - x[:, :20]) - xi[:, 4:5] * x[:, 20:40], -2.0, 2.0)
+    assert (np.abs(tau) < 2.0).any()
+    r, terms, _ = R.reward_np(rec["x1"], mem, mem["sigma"], rec["action"], mem["a1"], mem["a2"], rec["contact"], tau,
+                              np.zeros(n, bool))  # fmt: skip
+    assert np.abs(terms["smooth"]).max() > 0 and np.abs(terms["torque"]).max() > 0
+    np.testing.assert_allclose(np.array(rs[0])[keep], r[keep], atol=1e-3)
+    assert (np.array(conts[0])[keep] > 0.999).all()  # no drop, no head
+    np.testing.assert_allclose(np.array(seen[1])[keep], rec1["hist"][keep], atol=1e-4)
+    g0, g1 = DL.WM_SLICES["geo"]
+    pts = _points(env.task, mem)
+    for j, state in enumerate((rec["x"], rec["x1"])):  # step 1 starts from the world model's x1
+        um = R.unpack(mx.array(state))
+        geo = np.array(env.task.geometry(um["q"], um["pC"], um["RC"], pts)).reshape(n, 60)
+        np.testing.assert_allclose(np.array(world.inputs[j][:, g0:g1]), geo, atol=1e-6, err_msg=f"step {j}")
+        np.testing.assert_allclose(np.array(world.inputs[j][:, :58]), state[:, :58], atol=1e-6)
+
+    heads = []
+    L.fail = lambda f: (heads.append(f), mx.full(f.shape[:-1], 10.0))[1]
+    L.use_fail = 1.0
+    _, (_, rs, conts, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+    env_next = T.unflatten_memory(mx.array(rec1["m"]))
+    x1, xi1 = mx.array(rec["x1"]), mx.array(rec["xi"])
+    np.testing.assert_array_equal(np.array(heads[0][:, :76]), rec["x1"])
+    np.testing.assert_allclose(np.array(heads[0][:, 76:])[keep],
+                               np.array(env.task.critic_obs(x1, env_next, xi1, pts))[keep], atol=1e-5)  # fmt: skip
+    np.testing.assert_allclose(np.array(conts[0])[keep], 0.9, atol=1e-4)
+    np.testing.assert_allclose(np.array(rs[0])[keep], r[keep] + 0.1 * R.R_DROP, atol=1e-3)
+
+
+def test_imagined_observation_noise():
+    """With imag_obs_noise (the default) the imagined observation carries the simulator's finger noise: against the
+    noise-free imagined observation of the same step, q moves by U(+-0.02) per joint, the joint error q* - q and the
+    PD error cmd - q by minus the same draw, and the goal errors and gravity do not move."""
+    n = 8
+    env = _env(n)
+    rec = _pinned_records(env, 2)[-1]
+    seen = {}
+    for noise in (True, False):
+        L = _learner(env.task, horizon=2, imag_obs_noise=noise)
+        obs = []
+        L.actor = lambda o, obs=obs: (obs.append(o), mx.array(rec["action"]))[1]
+        L.wm = _TrueWorld(rec["x1"], rec["contact"])
+        L._rollout(_start(rec), mx.array(0.0), mx.random.key(4))
+        seen[noise] = _np64(obs[1])
+    dev = seen[True] - seen[False]
+    sl = {k: slice(*v) for k, v in T.OBS_SLICES.items()}
+    dq = dev[:, sl["q"]]
+    assert 0 < np.abs(dq).max() <= 0.02 + 1e-6 and np.abs(dq).min() > 0
+    np.testing.assert_allclose(dev[:, sl["eq"]], -dq, atol=1e-5)
+    np.testing.assert_allclose(dev[:, sl["pd"]], -dq, atol=1e-5)
+    for k in ("eG", "eC", "eH", "gravity"):
+        np.testing.assert_array_equal(dev[:, sl[k]], 0.0, err_msg=k)
+
+
+def test_imagination_keeps_goal():
+    """Over a 4-step imagined rollout (the learner's own world model) every step's memory keeps the start's goal fields
+    bit for bit (G*, C*, q*, sigma, the task, the object, the anchor); its finger command follows the clipping rule
+    from the actor's a_q (clipped at the joint limits), and a1, a2 shift by one action per step."""
+    n, H = 8, 4
+    env = _env(n)
+    rec = _pinned_records(env, 2)[-1]
+    lo, hi = np.array(env.task.lo), np.array(env.task.hi)
+    near_hi = (np.arange(n) % 2 == 0)[:, None]
+    mem0 = T.unflatten_memory(mx.array(rec["m"]))
+    mem0["cmd"] = mx.array(np.where(near_hi, hi - 0.01, lo + 0.01).astype(np.float32))  # a full step crosses a limit
+    st = dict(_start(rec), m=T.flatten_memory(mem0))
+    rng = np.random.default_rng(2)
+    acts = rng.uniform(-1, 1, (H, n, 26)).astype(np.float32)
+    acts[0, :, 6:] = np.where(near_hi, 1.0, -1.0)  # step 0: towards the near limit
+    L = _learner(env.task, horizon=H)
+    calls = iter(range(H))
+    L.actor = lambda obs: mx.array(acts[next(calls)])
+    mems, context = [], L.context
+    L.context = lambda x, mem, *args, **kw: (mems.append(mem), context(x, mem, *args, **kw))[1]
+    L._rollout(st, mx.array(0.0), mx.random.key(0))
+    assert len(mems) == H + 1
+    for t in range(H):
+        m0, m1 = ({k: np.array(v) for k, v in mm.items()} for mm in (mems[t], mems[t + 1]))
+        for k in T.GOAL_FIELDS:
+            np.testing.assert_array_equal(m1[k], np.array(mem0[k]), err_msg=f"{k} at step {t}")
+        np.testing.assert_allclose(m1["cmd"], np.clip(m0["cmd"] + 0.0417 * acts[t, :, 6:], lo, hi), atol=1e-6)
+        np.testing.assert_array_equal(m1["a1"], acts[t])
+        np.testing.assert_array_equal(m1["a2"], m0["a1"])
+        np.testing.assert_array_equal(m1["age"], m0["age"] + 1)
+    cmd1 = np.array(mems[1]["cmd"])
+    np.testing.assert_array_equal(cmd1[0::2], np.broadcast_to(hi, (n // 2, 20)))
+    np.testing.assert_array_equal(cmd1[1::2], np.broadcast_to(lo, (n // 2, 20)))
+
+
+def test_imagined_drop():
+    """A start whose object sits 20 cm off its anchor segment [anchor, C*_p] (the world model keeping it there, in
+    contact as recorded): the step-0 termination probability (the soft drop rule, no head) exceeds 0.99, and the reward
+    is within 0.5 of the kernel and regularization terms minus 30."""
+    n = 8
+    env = _env(n)
+    rec = _pinned_records(env, 2)[-1]
+    mem = T.unflatten_memory(mx.array(rec["m"]))
+    anchor, C_p = _np64(mem["anchor"]), _np64(mem["C_p"])
+    v = C_p - anchor
+    r = np.random.default_rng(3).normal(size=(n, 3))
+    perp = r - (r * v).sum(-1, keepdims=True) / np.maximum((v * v).sum(-1, keepdims=True), 1e-12) * v
+    perp /= np.linalg.norm(perp, axis=-1, keepdims=True)
+    x = rec["x"].copy()
+    x[:, 40:43] = anchor + 0.2 * perp  # 20 cm off the segment, beside its anchor end
+    np.testing.assert_allclose(R.seg_distance(x[:, 40:43].astype(np.float64), anchor, C_p), 0.2, atol=1e-5)
+    L = _learner(env.task, horizon=1)
+    a = mx.array(rec["action"])
+    L.actor = lambda obs: a
+    L.wm = world = _TrueWorld(x, rec["contact"])
+    _, (_, rs, conts, _) = L._rollout(dict(_start(rec), x=mx.array(x)), mx.array(0.0), mx.random.key(0))
+    assert (1 - np.array(conts[0]) > 0.99).all()
+    xm, xi = mx.array(x), mx.array(rec["xi"])
+    tau = env.task.pd_torque(xm, env.task.finger_command(mem["cmd"], a[:, 6:]), xi[:, 3], xi[:, 4])
+    _, terms, _ = R.reward(xm, mem, a, mx.sigmoid(world.logit), tau, mx.zeros((n,)))
+    expect = sum(_np64(terms[k]) for k in ("kernel", "cover", "torque", "smooth")) + R.R_DROP
+    assert np.abs(_np64(rs[0]) - expect).max() < 0.5, (_np64(rs[0]), expect)
+
+
+def test_imagined_pulses():
+    """Imagined force pulses follow the simulator's distribution (plan Call 7): a quarter of the steps get one,
+    N(0, (2 N/kg x mass)^2) per axis (the world model's pulse input); imag_push=False turns them off."""
+    task = _task()
+    n, H = 64, 8
+    st = _synthetic_start(task, np.random.default_rng(8), n)
+    mass = np.array(st["xi"][:, 0])
+    for push in (True, False):
+        L = _learner(task, horizon=H, imag_push=push)
+        L.wm = spy = _Spy(L.wm)
+        L._rollout(st, mx.array(0.0), mx.random.key(1))
+        P = np.stack([np.array(i[:, 79:82]) for i in spy.inputs])  # (H, n, 3)
+        if not push:
+            assert not P.any()
+            continue
+        fired = np.abs(P).max(-1) > 0
+        assert abs(fired.mean() - 0.25) < 5 * math.sqrt(0.25 * 0.75 / fired.size), fired.mean()
+        z = (P / (2.0 * mass)[None, :, None])[fired]
+        assert abs(z.std() - 1) < 0.15 and abs(z.mean()) < 0.25, (z.mean(), z.std())
+
+
+def _replay(env, L, steps=12):
+    """`steps` steps of random actions in a replay (the environment's record), the learner's normalizers fed as
+    collected (the training worlds, a batch with an invalid row skipped); returns the replay, a batch of world-model
+    windows and a batch of imagination starts (as the trainer gives them)."""
+    N = env.N
+    buf = DexReplay(steps, N, env.replay_fields(), seed=0)
+    rows = buf.train_envs
+    rng = np.random.default_rng(0)
+    for _ in range(steps):
+        rec, _ = env.step(rng.uniform(-1, 1, (N, 26)).astype(np.float32))
+        buf.add(rec)
+        L.update_norms(*(mx.array(rec[k][rows]) for k in NORM_KEYS), mx.array(bool(rec["valid"][rows].all())))
+    w = buf.sample(32, L.cfg.wm_window, keys=WM_KEYS)
+    wm = {k: mx.array(v) for k, v in w.items() if k != "env"}
+    wm["terminated"] = wm["terminated"].astype(mx.float32)
+    s = buf.sample_starts(8, START_KEYS)
+    return buf, wm, {k: mx.array(v) for k, v in s.items() if k != "env"}
+
+
+class _ReplayWorld:
+    """A world model that predicts a window's recorded steps (each step's x1 and its contacts as saturated logits)."""
+
+    def __init__(self, w):
+        self.w, self.inputs = w, []
+
+    def __call__(self, x, inputs):
+        j = len(self.inputs)
+        self.inputs.append(inputs)
+        return self.w["x1"][:, j], mx.where(self.w["contact"][:, j] > 0.5, 30.0, -30.0)
+
+    def error_std(self):
+        return mx.array(DL.ERROR_FLOOR)
+
+
+def test_window_recursion():
+    """World-model windows: each step's input carries the window's xi (its first step's), the step's recorded pulse and
+    executed action, the chained state (x <- the predicted x1) and its clean geometry. A world model that predicts the
+    recorded steps has no state loss, and its termination-head features (the memory restarted from each step's record,
+    advanced by the predicted contacts) are the true ones under the next memory ("next"); the "recorded" variant's
+    true features are x1 under the step's recorded memory."""
+    env = _env(16)
+    for variant in ("next", "recorded"):
+        L = _learner(env.task, head_true_memory=variant)
+        _, wm, _ = _replay(env, L, steps=8)
+        L.wm = world = _ReplayWorld(wm)
+        loss, (pred, true) = L._wm_loss(wm, None)
+        assert pred.shape == true.shape == (32, 4, 338)
+        assert float(loss) < 1e-6
+        pts = _points(env.task, T.unflatten_memory(wm["m"][:, 0]))
+        sl = DL.WM_SLICES
+        for j in range(L.cfg.wm_window):
+            inp = np.array(world.inputs[j])
+            x = wm["x"][:, 0] if j == 0 else wm["x1"][:, j - 1]
+            um = R.unpack(x)
+            geo = np.array(env.task.geometry(um["q"], um["pC"], um["RC"], pts)).reshape(32, 60)
+            np.testing.assert_allclose(inp[:, slice(*sl["q_qd"])], np.array(x[:, :40]), atol=1e-6)
+            np.testing.assert_allclose(inp[:, slice(*sl["geo"])], geo, atol=1e-6)
+            np.testing.assert_array_equal(inp[:, slice(*sl["xi"])], np.array(wm["xi"][:, 0]))
+            np.testing.assert_array_equal(inp[:, slice(*sl["pulse"])], np.array(wm["pulse"][:, j]))
+            np.testing.assert_array_equal(inp[:, slice(*sl["u"])], np.array(wm["u"][:, j]))
+            if variant == "next":
+                np.testing.assert_allclose(np.array(pred[:, j]), np.array(true[:, j]), atol=1e-5, err_msg=f"step {j}")
+            else:
+                x1r, mem = wm["x1"][:, j], T.unflatten_memory(wm["m"][:, j])
+                want = np.concatenate((np.array(x1r), np.array(env.task.critic_obs(x1r, mem, wm["xi"][:, 0], pts))), -1)
+                np.testing.assert_allclose(np.array(true[:, j]), want, atol=1e-6)
+
+
+def test_one_update_is_finite():
+    """64 worlds with randomization (pulses) and 12 steps of random actions in a DexReplay, the normalizers fed as
+    collected: with the analytic kinematics gradient and the termination head on, a world-model + head update and a
+    policy + critic update give finite losses and finite, nonzero gradients, and change the actor, the world model,
+    the head and the critic."""
+    was = kinematics.analytic_vjp()
+    kinematics.set_analytic_vjp(True)
+    try:
+        env = _env(64)
+        L = _learner(env.task, horizon=4)
+        buf, wm, st = _replay(env, L)
+        assert np.abs(buf.data["pulse"]).max() > 0 and float(L.wm.norm.count) > 0 and float(L.fail.norm.count) > 0
+        L.use_fail = 1.0
+        (lw, _), gw = nn.value_and_grad(L.wm, L._wm_loss)(wm, None)
+        (lp, _), gp = nn.value_and_grad(L.actor, L._rollout)(st, mx.array(0.0), mx.random.key(0))
+        for loss, g in ((lw, gw), (lp, gp)):
+            g = [np.array(v) for _, v in tree_flatten(g)]
+            assert np.isfinite(float(loss)) and all(np.isfinite(v).all() for v in g)
+            assert sum(float((v * v).sum()) for v in g) > 0
+        before = {k: np.array(v) for k, v in tree_flatten(L.state)}
+        out = (*L.wm_update(wm, 1e-3), *L.policy_update(st, 1e-3, 0.0, np.random.default_rng(0)))
+        mx.eval(out, L.state)
+        assert all(np.isfinite(float(v)) for v in out), out
+        after = {k: np.array(v) for k, v in tree_flatten(L.state)}
+        assert all(np.isfinite(v).all() for v in after.values())
+        for part in ("0.net", "1.net", "2.net", "3.net"):  # actor, world model, termination head, critic
+            assert any(not np.array_equal(before[k], after[k]) for k in before if k.startswith(part)), part
+    finally:
+        kinematics.set_analytic_vjp(was)

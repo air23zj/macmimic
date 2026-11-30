@@ -90,3 +90,49 @@ def test_other_precisions_leave_every_mlp_global():
     L = SimpleNamespace(actor=Actor(12, 3), fail=FailureHead(10), wm=WorldModel(30, 4, (16, 16)), critic=Critic(12))
     apply_precision(SimpleNamespace(precision="fp32"), L)
     assert all(m.net.cdt == "global" for m in (L.actor, L.fail, L.wm, L.critic))
+
+
+def test_world_model_layouts():
+    """The sizes are parameters (DexGO's world model and head) and the defaults are dex.mdp's: a world model with a
+    64-value state change (reward.integrate) returns (B, 76) states and 26 contact logits and starts at integrate(x, 0);
+    FailureHead(262, state_dim=76) takes 338 inputs; kin_prior (the kinematic integral of dex.mdp's 52-value change)
+    with another state change raises, and so does an error floor of the wrong size."""
+    import pytest
+
+    from supermimic_mlx import nprot
+    from supermimic_mlx.dex import mdp
+    from supermimic_mlx.dex.dexgo import reward as R
+    from supermimic_mlx.dex.dexgo.learner import ERROR_FLOOR as DEXGO_FLOOR
+
+    mx.random.seed(0)
+    rng = np.random.default_rng(0)
+    B = 8
+
+    def rot():
+        q = rng.normal(size=(B, 4))
+        return nprot.quat_to_mat(q / np.linalg.norm(q, axis=-1, keepdims=True)).reshape(B, 9)
+
+    x = np.concatenate((rng.normal(size=(B, 40)), 0.05 * rng.normal(size=(B, 3)), rot(), rng.normal(size=(B, 6)),
+                        rng.normal(size=(B, 3)), rot(), rng.normal(size=(B, 6))), -1)  # fmt: skip
+    x = mx.array(x.astype(np.float32))
+    wm = WorldModel(168, 26, (16, 16), delta_dim=64, error_floor=DEXGO_FLOOR, integrate_fn=R.integrate)
+    x1, logit = wm(x, mx.array(rng.normal(size=(B, 168)).astype(np.float32)))
+    assert x1.shape == (B, 76) and logit.shape == (B, 26)
+    np.testing.assert_allclose(np.array(x1), np.array(R.integrate(x, mx.zeros((B, 64)))), atol=1e-6)
+    assert wm.delta_norm.mean.shape == (64,) and wm.error_std().shape == (64,)
+    np.testing.assert_array_equal(np.array(wm.error_floor), DEXGO_FLOOR)
+    assert _non_weights(wm) == []
+    head = FailureHead(262, state_dim=76)
+    assert head.norm.mean.shape == (338,) and head.net.layers[0].weight.shape == (256, 338)
+    assert head(mx.zeros((B, 338))).shape == (B,)
+    with pytest.raises(ValueError, match="kin_prior"):
+        WorldModel(168, 26, (16, 16), (0.05, 6), delta_dim=64, error_floor=DEXGO_FLOOR, integrate_fn=R.integrate)
+    with pytest.raises(ValueError, match="kin_prior"):
+        WorldModel(30, 4, (16, 16), (0.05, 6), integrate_fn=R.integrate)
+    with pytest.raises(ValueError, match="error_floor"):
+        WorldModel(168, 26, (16, 16), delta_dim=64)  # dex.mdp's 52 floors for a 64-value change
+    # the defaults: dex.mdp's 58-value state and 52-value change, as every existing task's
+    wm0 = WorldModel(30, 4, (16, 16))
+    assert wm0.delta_dim == 52 and wm0.integrate_fn is mdp.integrate and wm0.net.layers[-1].weight.shape[0] == 56
+    np.testing.assert_array_equal(np.array(wm0.error_floor), ERROR_FLOOR)
+    assert FailureHead(10).norm.mean.shape == (68,)

@@ -79,29 +79,40 @@ class Actor(nn.Module):
 
 
 class WorldModel(nn.Module):
-    """(state, simulator context, disturbance cache, executed joint target) -> next state, contact logits."""
+    """(state, simulator context, disturbance cache, executed joint target) -> next state, contact logits.
 
-    def __init__(self, inp_dim: int, contact_dim: int, hidden=(2048, 2048, 2048), kin_prior: tuple | None = None):
+    delta_dim, error_floor and integrate_fn describe the predicted state change: its size, the per-dimension floors of
+    its error normalization (error_std) and the map (state, change) -> next state. The defaults are the reorient and
+    pen tasks' 52-value change of dex.mdp; another task passes its own (DexGO: reward.DELTA_DIM, reward.integrate)."""
+
+    def __init__(self, inp_dim: int, contact_dim: int, hidden=(2048, 2048, 2048), kin_prior: tuple | None = None, *,
+                 delta_dim: int = DELTA_DIM, error_floor=ERROR_FLOOR, integrate_fn=integrate):  # fmt: skip
         super().__init__()
-        self.contact_dim = contact_dim
+        if kin_prior is not None and (delta_dim != DELTA_DIM or integrate_fn is not integrate):
+            raise ValueError(f"kin_prior integrates dex.mdp's {DELTA_DIM}-value state change (dex.mdp.integrate), not "
+                             f"a {delta_dim}-value one or another integrate_fn")  # fmt: skip
+        error_floor = np.asarray(error_floor, np.float32)
+        if error_floor.shape != (delta_dim,):
+            raise ValueError(f"error_floor has shape {error_floor.shape}, expected ({delta_dim},)")
+        self.contact_dim, self.delta_dim, self.integrate_fn = contact_dim, delta_dim, integrate_fn
         # --wm_kin_prior: (control dt, physics substeps); the integrated channels become the kinematic integral of the
         # predicted velocities plus a residual (the network's output times the delta's std, no mean)
         self.kin_prior = kin_prior
         self.norm = RunningNorm(inp_dim)
-        self.delta_norm = RunningNorm(DELTA_DIM, eps=1e-4)
-        self.net = MLP(inp_dim, list(hidden), DELTA_DIM + contact_dim, act="silu", layer_norm=True)
+        self.delta_norm = RunningNorm(delta_dim, eps=1e-4)
+        self.net = MLP(inp_dim, list(hidden), delta_dim + contact_dim, act="silu", layer_norm=True)
         last = self.net.layers[-1]
         last.weight = mx.zeros_like(last.weight)
-        last.bias = mx.concatenate((mx.zeros((DELTA_DIM,)), mx.full((contact_dim,), -3.0)))
-        self.error_floor = mx.array(ERROR_FLOOR)
+        last.bias = mx.concatenate((mx.zeros((delta_dim,)), mx.full((contact_dim,), -3.0)))
+        self.error_floor = mx.array(error_floor)
         # a constant (upstream: a registered buffer); trainable, Adam raises it until the loss ignores a dimension
         self.freeze(keys=["error_floor"], recurse=False)
 
     def __call__(self, x, inputs):
         y = self.net(self.norm(inputs))
-        d, c = y[..., :DELTA_DIM], y[..., DELTA_DIM:]
+        d, c = y[..., : self.delta_dim], y[..., self.delta_dim :]
         if self.kin_prior is None:
-            return integrate(x, d * self.delta_norm.std() + self.delta_norm.mean), c
+            return self.integrate_fn(x, d * self.delta_norm.std() + self.delta_norm.mean), c
         mask = mx.array(INTEGRATED)
         d = d * self.delta_norm.std() + mx.where(mask, 0.0, self.delta_norm.mean)
         return integrate(x, d + mx.where(mask, kinematic_delta(x, d, *self.kin_prior), 0.0)), c
@@ -113,10 +124,11 @@ class WorldModel(nn.Module):
 class FailureHead(nn.Module):
     """P(the real simulator terminates on entering this state), from the post-transition state and its context."""
 
-    def __init__(self, context_dim: int, hidden=(256, 128)):
+    def __init__(self, context_dim: int, hidden=(256, 128), *, state_dim: int = STATE_DIM):
+        """Input: the state (state_dim; default dex.mdp's 58) then its context (context_dim)."""
         super().__init__()
-        self.norm = RunningNorm(STATE_DIM + context_dim)
-        self.net = MLP(STATE_DIM + context_dim, list(hidden), 1, act="elu")
+        self.norm = RunningNorm(state_dim + context_dim)
+        self.net = MLP(state_dim + context_dim, list(hidden), 1, act="elu")
 
     def __call__(self, features):
         return self.net(self.norm(features))[..., 0]
