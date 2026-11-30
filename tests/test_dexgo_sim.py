@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from supermimic_mlx import nprot
+from supermimic_mlx.dex.dexgo import env as E
 from supermimic_mlx.dex.dexgo import goals as GO
 from supermimic_mlx.dex.dexgo import reward as R
 from supermimic_mlx.dex.dexgo import scene as sc
@@ -115,8 +116,9 @@ def test_reset_into_library_grasp():
 def test_record_layout(monkeypatch):
     """Review Focus 5. The record's fields, shapes and dtypes are replay_fields'; x1 is the post-step state, u the
     executed action, pulse the env's pulse in the pre-step wrist frame. A world forced to drop (its object teleported
-    0.5 m) is reset during the step, and its record still carries the pre-reset xi, memory, observation and state; the
-    curriculum gets exactly one outcome, a failure."""
+    0.5 m) is reset during the step, and its record still carries the pre-reset xi, memory, observation and state, and
+    the step's own x1 (the dropped object), contacts and pulse, not the reset's; the curriculum gets exactly one
+    outcome, a failure."""
     n = 16
     env = _env(n)
     calls = _spy_reports(monkeypatch, env)
@@ -155,6 +157,16 @@ def test_record_layout(monkeypatch):
     x0, xi0 = R.pack_state(env.env.state()), env.xi
     m0, h0 = np.array(T.flatten_memory(env.mem)), np.array(env.obs_history())
     task, level, spec = env.goal_task[w], env.goal_level[w], env.specs[w]
+    q0 = env.env.state()["wrist_quat"]
+    stepped, env_step = [], env.env.step
+
+    def capture(action):  # the state DexGoEnv.step returns: before any reset
+        s = env_step(action)
+        stepped.append({k: v.copy() for k, v in s.items()})
+        return s
+
+    monkeypatch.setattr(env.env, "step", capture)
+    monkeypatch.setattr(E, "PULSE_PROB", 1.0)  # every world is pushed during this step
     rec, info = env.step(_zero(env))
     assert rec["done"][w] and rec["terminated"][w] and rec["valid"][w]
     assert not rec["done"][others].any() and rec["valid"][others].all()
@@ -169,6 +181,16 @@ def test_record_layout(monkeypatch):
     assert not np.array_equal(rec["hist"][w], np.array(env.obs_history())[w])
     assert env.specs[w] is not spec and env.age[w] == 0
     np.testing.assert_array_equal(rec["x1"][others], R.pack_state(env.env.state())[others])
+    # the step's own transition: x1 the dropped object, its contacts and pulse, not the reset's
+    s1, after = stepped[0], env.env.state()
+    np.testing.assert_array_equal(rec["x1"], R.pack_state(s1))
+    mw = T.unflatten_memory(mx.array(rec["m"][w]))
+    assert R.seg_distance(rec["x1"][w, 40:43], np.array(mw["anchor"]), np.array(mw["C_p"])) > 0.15
+    assert not np.allclose(rec["x1"][w], R.pack_state(after)[w], atol=1e-3)
+    np.testing.assert_array_equal(rec["contact"][w], s1["contact"][w].astype(np.float32))
+    assert after["contact"][w].any() and not np.array_equal(rec["contact"][w], after["contact"][w].astype(np.float32))
+    np.testing.assert_allclose(nprot.quat_to_mat(q0[w]) @ rec["pulse"][w], s1["pulse"][w], atol=1e-5)
+    assert np.abs(s1["pulse"][w]).max() > 0 and not env.env.pulse[w].any()  # the reset cleared the env's pulse
     assert calls == [(task, level, False, False)]
 
 
@@ -310,6 +332,32 @@ def test_goal_reached_on_timeout_scored_once(monkeypatch):
     assert [c[:3] for c in calls] == [(g, 0, True)] * 2
 
 
+def test_goal_reached_on_a_drop_step_is_a_failure(monkeypatch):
+    """E_t scripted below sigma (and below 1) on every step; world 0's object leaves the hand before the 5th step, so
+    its 5th step below sigma is also a drop: the drop wins, world 0's goal gets exactly one report, a failure with no
+    success at tolerance either; world 1 reaches its goal on the same step."""
+    reward_np = R.reward_np
+
+    def scripted(*args):
+        r, terms, E = reward_np(*args)
+        return r, terms, np.full_like(E, 0.5)
+
+    monkeypatch.setattr(R, "reward_np", scripted)
+    env = _env(2, randomize=False)
+    calls = _spy_reports(monkeypatch, env)
+    ids = np.arange(2)
+    _pin(env, ids)
+    env.set_goals(ids, ["R", "T"], *_current_goal(env, ids), sigma=10.0)
+    for k in range(5):
+        if k == 4:
+            _pin(env, [0], active=False)
+            env.env.qpos[0, env.env.index.object_qpos[2]] += 0.5
+        rec, info = env.step(_zero(env))
+    assert rec["terminated"].tolist() == [True, False] and rec["done"].tolist() == [True, False]
+    assert info["goals"] == 1 and info["drops"].tolist() == [True] and info["episode_goals"].tolist() == [0]
+    assert calls == [(GO.TASKS.index("T"), 0, True, True), (GO.TASKS.index("R"), 0, False, False)]
+
+
 def test_drop_ends_episode(monkeypatch):
     """An open hand lets the object fall: the step that detects it is terminated with the -30 drop in its reward, the
     world starts a new episode (age 0), the curriculum gets a failure for the dropped goal."""
@@ -434,6 +482,61 @@ def test_eval_episode_outcomes(monkeypatch):
                    2: (False, False, True, False, 3), 3: (False, True, False, False, 12),
                    4: (False, True, False, False, 12)}  # fmt: skip
     assert not env.queue
+
+
+def test_idle_eval_worlds_do_not_restart(monkeypatch):
+    """Eval worlds without an episode run the idle episode with no time limit or success: with every step scripted as
+    meeting both criteria and max_steps 6, the active world ends with success at step 5 and idles; idle worlds never
+    restart (their age keeps counting), never end, their records are invalid and they report nothing."""
+    monkeypatch.setattr(R, "eval_ok_np", lambda x, goal, contact, criteria: np.ones(len(x), bool))
+    env = _env(3, mode="eval", max_steps=6)
+    spec = env.sampler.episode(1, "RTGL", np.random.default_rng(0))
+    env.start_episodes([0], [spec])
+    _pin(env, np.arange(3))
+    idle = env.specs[1]
+    assert env.active.tolist() == [True, False, False] and env.specs[2] is idle
+    finished = []
+    for k in range(12):
+        rec, info = env.step(_zero(env))
+        finished += info["finished"]
+        if k == 4:
+            _pin(env, [0])  # world 0 now idles
+        assert info["unstable"] == 0, "fixture: a pinned grid grasp went unstable"
+        assert info["ended"] == len(info["finished"]) == (1 if k == 4 else 0)
+        assert not rec["done"][1:].any() and not rec["valid"][1:].any() and (env.age[1:] == k + 1).all()
+        if k > 4:
+            assert not rec["valid"][0] and not rec["done"][0]
+    assert env.specs[1] is idle and env.specs[0] is idle and not env.active.any() and env.age[0] == 7
+    assert [f["spec"] for f in finished] == [spec]
+    assert finished[0]["success_default"] and finished[0]["success_relaxed"] and finished[0]["steps"] == 5
+
+
+def test_eval_independent_of_batch_and_slot():
+    """An evaluation episode's records and outcome depend on neither the batch size nor the world slot: a spec queued
+    behind another in a 1-world environment and the same spec alone in world 2 of 3 give identical records."""
+    rng = np.random.default_rng(0)
+    sampler = GO.GoalSampler(_lib(), OBJ)
+    s0, s1 = sampler.episode(0, "RG", rng), sampler.episode(1, "L", rng)
+
+    def run(n, ids, specs, steps):
+        env = _env(n, mode="eval", max_steps=8)
+        env.start_episodes(ids, specs)
+        recs, outcome = [], None
+        for _ in range(steps):
+            w = [i for i in range(n) if env.specs[i] is s1 and env.active[i]]
+            rec, info = env.step(np.full((n, 26), 0.1, np.float32))
+            if w:
+                recs.append({k: v[w[0]].copy() for k, v in rec.items()})
+            outcome = next((f for f in info["finished"] if f["spec"] is s1), outcome)
+        return recs, outcome
+
+    a, outcome_a = run(1, [0], [s0, s1], 16)
+    b, outcome_b = run(3, [2], [s1], 8)
+    assert len(a) == len(b) > 0 and outcome_a is not None
+    for ra, rb in zip(a, b):
+        for k in ra:
+            np.testing.assert_array_equal(ra[k], rb[k], err_msg=k)
+    assert outcome_a == outcome_b
 
 
 def test_task_sampling_follows_curriculum():

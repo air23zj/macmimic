@@ -20,9 +20,11 @@ One control step (step()), every world:
     2. DexGoEnv.step(action), x1 = pack_state of the post-physics state;
     3. unstable: DexGoEnv.unstable(), or a non-finite x or x1;
     4. on x1 against the pre-step memory's goal: E_t, the no-contact counter nc1, the drop rule, the reward (with the
-       drop's -30), and the success counters: succ (consecutive steps with E_t < sigma), succ1 (E_t < 1) and tol_hit
-       (succ1 reached 5 during the goal); in eval mode the default and relaxed counters (reward.eval_ok_np);
-    5. terminated = drop or unstable; done = terminated, the episode at max_steps or (eval) default success;
+       drop's -30), and the success counters: succ (consecutive steps with E_t < sigma), succ1 (E_t < 1); in eval
+       mode the default and relaxed counters (reward.eval_ok_np);
+    5. terminated = drop or unstable; done = terminated, the episode at max_steps or (eval) default success (an idle
+       eval world only when terminated); tol_hit (succ1 reached 5 during the goal) and the goal or relaxed success
+       are credited only on a step that is not terminated;
     6. the memory advanced (DexGoTask.advance) and the executed action u = executed(a, cmd1);
     7. goals reached (succ >= 5, not terminated). Train: the success reported to the curriculum; unless the episode
        ends this step, the next goal starts from the reached one: its task drawn from the curriculum (up to 8 redraws
@@ -48,7 +50,8 @@ transition the world made, the new episode starts with the next record. valid: s
 Info: ended (episodes ended), reward (mean over valid worlds), unstable, goals (goals reached this step); for the ended
 episodes episode_goals (goals reached in the episode), episode_len (control steps) and drops (ended by a drop); eval:
 finished, a list of {spec, success_default, success_relaxed, drop, unstable, steps}, one per ended episode. In eval,
-idle worlds count nowhere (they restart the idle episode, object 0's first grasp held still, whenever theirs ends).
+idle worlds count nowhere: they run the idle episode (object 0's first grasp, the wrist upright, an L goal at G0) with
+no time limit or success, and restart it only when it breaks (a drop or instability).
 
 Memory (task.MEM_DIMS) at a goal's start: G*, C* (the target grasp's object_in_wrist) and q* (its finger_q), sigma (the
 curriculum's width of the task when the goal starts; in eval EVAL_SIGMA), the task one-hot, the object index, and the
@@ -371,17 +374,17 @@ class DexGoTaskEnv:
                 ok_d, ok_r = (rw.eval_ok_np(x1, m0, contact, c) for c in ("default", "relaxed"))
                 self.ok_default = np.where(ok_d, self.ok_default + 1, 0)
                 self.ok_relaxed = np.where(ok_r, self.ok_relaxed + 1, 0)
-        self.tol_hit |= self.succ1 >= rw.SUCCESS_STEPS
-        # 5. terminations
+        # 5. terminations; a terminated step credits no success (at sigma, at tolerance, or in eval)
         terminated = drop | unstable
         timeout = self.age >= self.max_steps
+        self.tol_hit |= (self.succ1 >= rw.SUCCESS_STEPS) & ~terminated
         if self.train:
             reached = (self.succ >= rw.SUCCESS_STEPS) & ~terminated
             done = terminated | timeout
         else:
             reached = (self.ok_default >= rw.SUCCESS_STEPS) & ~terminated
             self.relaxed_hit |= (self.ok_relaxed >= rw.SUCCESS_STEPS) & ~terminated
-            done = terminated | timeout | reached
+            done = terminated | ((timeout | reached) & active)  # idle worlds restart only when they break
         reached &= active
         valid = ~unstable & np.isfinite(r) & active
         # 6. memory
