@@ -37,11 +37,11 @@ def _reset(env, i, cands, shift=None):
 
 def test_candidate_grid():
     """A 20 cm object: grasp points every 1 cm from the centre, enveloping none within 2 cm of an end, pinch_across
-    none within 1 cm, pinch_along 2-6 cm from an end; 24 azimuths each; tilts within 5 deg about hand x and z; the long
+    none within 1 cm; 24 azimuths each; tilts within 5 deg about hand x and z; the long
     axis along the family's hand axis; seeded; enveloping placements 2 mm clear of the palm (no palm contact at the
     reset, but contact once the object is moved 4 mm towards it)."""
-    expect = {"pinch_across": np.arange(-9, 10), "pinch_along": np.r_[-8:-3, 4:9],
-              "envelop_wrap": np.arange(-8, 9), "envelop_side": np.arange(-8, 9)}  # fmt: skip
+    expect = {"pinch_across": np.arange(-9, 10), "envelop_wrap": np.arange(-8, 9), "envelop_side": np.arange(-8, 9)}
+    assert set(G.PRESHAPES) == set(expect)
     for fam, k in expect.items():
         c = G.candidates(ROD20, fam)
         assert len(c) == 24 * len(k), fam
@@ -107,7 +107,7 @@ def test_end_heavy_pinch():
     assert not r["accepted"].any()
     rule = (r["max_disp"] <= G.POS_TOL) & (r["max_rot"] <= G.ROT_TOL) & r["rule_grasp"] & r["rule_end"]
     assert np.array_equal(r["accepted"], rule)
-    r = G.run_check(env, HEX, _at(HEX, "pinch_across", 0.0, (0.0, 60.0, 120.0)))
+    r = G.run_check(env, HEX, _at(HEX, "pinch_across", 0.0, (0.0, 30.0, 45.0, 330.0)))  # 1-3 deg, 1-2 mm
     assert r["accepted"].all(), (r["max_disp"], np.degrees(r["max_rot"]))
 
 
@@ -127,7 +127,7 @@ def test_library_roundtrip(tmp_path):
     for oid in (3, 7):
         for i in range(5):
             q = rng.normal(size=4)
-            grasps.append(G.Grasp(oid, G.TYPES[i % 2], list(G.PRESHAPES)[i % 4], float(rng.uniform(-0.1, 0.1)),
+            grasps.append(G.Grasp(oid, G.TYPES[i % 2], list(G.PRESHAPES)[i % len(G.PRESHAPES)], float(rng.uniform(-0.1, 0.1)),
                                   float(15 * i), np.r_[rng.normal(size=3), q / np.linalg.norm(q)], rng.normal(size=20),
                                   None if i == 4 else rng.normal(size=20)))  # fmt: skip
     G.save_library(tmp_path / "train", grasps)

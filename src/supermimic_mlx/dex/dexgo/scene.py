@@ -35,7 +35,12 @@ from .objects import ObjectParams, com, mesh_vertices, primitive
 
 TIMESTEP = 1.0 / 120.0
 DECIMATION = 6  # physics steps per 20 Hz control step
-OPTIONS = MujocoOptions(timestep=TIMESTEP, iterations=10, ls_iterations=20)
+# impratio 10 (MuJoCo's default is 1, pyramidal cone kept): with impratio 1 the soft friction constraints let a held
+# object creep, a simulation artifact rather than the task's physics; measured, a centred fingertip pinch of a 22 cm,
+# 0.22 kg rod turned 13-14 deg in 1.2 s with the wrist only lifting, 4 deg at impratio 10 (ruling T4-a; the elliptic
+# cone holds better still but costs 2-3x the step time).
+IMPRATIO = 10.0
+OPTIONS = MujocoOptions(timestep=TIMESTEP, impratio=IMPRATIO, iterations=10, ls_iterations=20)
 WORKSPACE_CENTRE = (0.0, 0.0, 1.0)
 FINGER_KP, FINGER_KV, FINGER_TORQUE_LIMIT = 6.0, 0.14, 2.0
 # The wrist weld (and object_hold): time constant 2 physics steps (MuJoCo's safe minimum), damping ratio 0.75, impedance

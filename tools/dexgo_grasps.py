@@ -5,7 +5,8 @@ split, physics-checked in batched worlds, the accepted grasps saved one npz per 
 candidates per second). Objects are spread over --workers processes, each with its own DexGoEnv of --worlds worlds.
 
     uv run python tools/dexgo_grasps.py --split all --workers 12 --out data/dexgo/grasps
-    uv run python tools/dexgo_grasps.py --split train --limit 3 --sample 0.05 --workers 1   # smoke: 5 % of candidates
+    uv run python tools/dexgo_grasps.py --split train --limit 3 --sample 0.15 --workers 1 --worlds 64   # smoke
+    uv run python tools/dexgo_grasps.py --split train --oids 59,29,77 --sample 0.15 --workers 1 --worlds 64
 """
 
 import argparse
@@ -78,6 +79,7 @@ def main():
     ap.add_argument("--threads", type=int, default=1, help="simulation threads per process")
     ap.add_argument("--out", default="data/dexgo/grasps")
     ap.add_argument("--limit", type=int, default=0, help="only the first N objects of each split")
+    ap.add_argument("--oids", default="", help="only these comma-separated object ids (of each split)")
     ap.add_argument("--sample", type=float, default=1.0, help="check a seeded random share of the candidates")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
@@ -85,6 +87,9 @@ def main():
     splits = {"train": train_objects(), "test": test_objects()}
     if a.split != "all":
         splits = {a.split: splits[a.split]}
+    if a.oids:
+        keep = {int(x) for x in a.oids.split(",")}
+        splits = {s: [p for p in objs if p.oid in keep] for s, objs in splits.items()}
     if a.limit:
         splits = {s: objs[: a.limit] for s, objs in splits.items()}
     objects = [p for objs in splits.values() for p in objs]

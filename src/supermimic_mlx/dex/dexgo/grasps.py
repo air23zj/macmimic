@@ -6,35 +6,35 @@ Families (PRESHAPES), all for Wuji Hand 2 in its wrist (= palm) frame: fingers a
 palm facing +y.
     pinch_across   thumb against the index and middle fingertips, the fingers curled down to a pinch ~10 cm in front of
                    the palm (the pinch axis roughly along z); the object's long axis along x, across the fingers.
-    pinch_along    the same pinch with the object's long axis along y, along the curled fingers (pointing out of the
-                   palm), held 2-6 cm from an end, its longer part away from the palm. Measured: hardly any pass (the
-                   curled index and middle fingers leave no room above the pinch for the object's near end, and an
-                   object hanging from a fingertip pinch at its end slips out of it in the shake).
-    envelop_wrap   the object across the palm (long axis along x) at the finger roots, the four fingers and the thumb
-                   wrapped round it.
+    envelop_wrap   the object across the lower palm (long axis along x), the four fingers and the thumb wrapped round
+                   it.
     envelop_side   the same with the thumb alongside the object instead of wrapped round it.
-The families with the axis along x put the object's longer part towards the little finger (measured: better yields
-than towards the thumb for pinch_across and envelop_side, a little lower for envelop_wrap), so that a pinch_across and an
-enveloping grasp at the same azimuth hold the object the same way round: the object-to-hand rotation between a pinch and
-an enveloping grasp near the same end comes from their azimuths (the in-hand roll about the long axis, 0-180 deg) and,
-for pinch_along, from the 90 deg between the long axis along y and along x.
+A pinch with the object along the fingers (pinch_along) was tried and dropped (ruling T4-a): with the object's axis
+along y, along the curled fingers and held 2-6 cm from an end, and with a lateral pinch against the side of a curled
+index finger (axis along y or z), 0-7 % of candidates passed on 8 training objects at impratio 10 (the curled fingers
+occupy the space the object needs, most lateral candidates start in contact, and an object hanging from a fingertip
+pinch near its end slips out).
+All families put the object's longer part towards the little finger (measured at impratio 1: better yields than
+towards the thumb for pinch_across and envelop_side, a little lower for envelop_wrap), so that a pinch and an
+enveloping grasp at the same azimuth hold the object the same way round: the object-to-hand rotation between a pinch
+and an enveloping grasp near the same end comes from their azimuths (the in-hand roll about the long axis, 0-180 deg),
+their tilts and how each settles.
 
 Candidates (candidates()): grasp points along the long axis every 1 cm (centred on the object's centre; enveloping not
-within 2 cm of an end, pinch_across not within 1 cm, pinch_along 2-6 cm from an end), azimuths every 15 deg (the side of
-the object that faces the palm, or for pinch_along the thumb), and a small seeded wrist tilt (up to 5 deg about the two
-axes across the approach direction, hand x and z, about the grasp point). The object's pose in the wrist frame follows
-from the family: enveloping grasps put the object against the palm (2 mm clear of the palm collision mesh, from the
-section's geometry at that azimuth, tilt and axial position and then MuJoCo's distance query); pinches put the object's
-axis where the closing fingertips meet a section of its width (the fingers' closing path is precomputed), offset
-towards the palm by half its half width so that the fingertips meet it below its equator (seen from the palm), not
-above it, where the squeeze would push it out.
+within 2 cm of an end, pinch_across not within 1 cm), azimuths every 15 deg (the side of the object that faces the
+palm), and a small seeded wrist tilt (up to 5 deg about the two axes across the approach direction, hand x and z,
+about the grasp point). The object's pose in the wrist frame follows from the family: enveloping grasps put the object
+against the palm (2 mm clear of the palm collision mesh, from the section's geometry at that azimuth, tilt and axial
+position and then MuJoCo's distance query); pinches put the object's axis where the closing fingertips meet a section
+of its width (the fingers' closing path is precomputed), offset towards the palm by half its half width so that the
+fingertips meet it below its equator (seen from the palm), not above it, where the squeeze would push it out.
 
 The check (check(), spec section 3), in worlds of a DexGoEnv built with randomize=False, the hand palm down at the
 workspace centre (gravity pulls the object away from the palm):
     1. reset into the candidate with the fingers open; the object held in place (scene.hold_objects, a weld);
-    2. close the fingers along the straight joint-space path from the open to the closed pre-shape over 0.5 s; for a
-       family with a squeeze (all but the enveloping grasps) each finger stops when it first touches the object, its
-       command then a fixed share of the path past that point (the PD squeeze), as a grasp controller closes to contact;
+    2. close the fingers along the straight joint-space path from the open to the closed pre-shape over 0.5 s; each
+       finger stops when it first touches the object, its command then a fixed share of the path past that point (the
+       PD squeeze), as a grasp controller closes to contact (a family without a squeeze closes fully);
     3. hold 0.1 s, release the object, let it settle for 0.6 s: the stored grasp is this settled state (the object's
        pose in the wrist frame, the finger joints, the finger commands that hold it);
     4. lift the wrist 5 cm and tilt it 20 deg about two axes over 1 s (the wrist target, a mocap body, set every two
@@ -87,7 +87,7 @@ TYPES = ("pinch", "envelop")
 class Preshape:
     """One grasp family: finger configurations (20, thumb .. little finger, joint 1-4) and where the object sits in the
     wrist frame. axis: the direction (hand frame) in which the object's longer part extends from the grasp point; ref:
-    the hand-frame direction the azimuth's side of the object faces (towards the palm, or the thumb for pinch_along);
+    the hand-frame direction the azimuth's side of the object faces (towards the palm);
     point: the grasp point (enveloping: on the palm face, x and z used; pinches: from the closing path); end: (min, max)
     distance of the grasp point from the nearer end; squeeze: guarded closing, the share of the open-to-closed path a
     finger is commanded past its first contact (None: close fully); bias: pinches, the object's offset towards the palm
@@ -141,16 +141,14 @@ _PINCH_OPEN = _q((0.51, -1.48, 1.13, 0.93), (0.74, -0.07, 0.51, 0.25), (0.81, 0.
 _PINCH_CLOSED = _q((1.15, -0.58, 0.09, 0.02), (1.51, -0.25, -0.02, -0.06), (1.57, 0.02, -0.02, -0.07), _FLAT, _FLAT)
 _ENVELOP_OPEN = _q((-0.5, -0.8, 0.0, 0.0), _FLAT, _FLAT, _FLAT, _FLAT)
 _FIST = (1.4, 0.0, 1.6, 1.2)
-_X, _Y, _Z = np.eye(3)
+_X, _Y, _ = np.eye(3)
 PRESHAPES: dict[str, Preshape] = {
     "pinch_across": Preshape("pinch_across", "pinch", _PINCH_OPEN, _PINCH_CLOSED, -_X, -_Y, np.zeros(3), (0.01, np.inf),
                              squeeze=0.6, bias=0.5),
-    "pinch_along": Preshape("pinch_along", "pinch", _PINCH_OPEN, _PINCH_CLOSED, _Y, _Z, np.zeros(3), (0.02, 0.06),
-                            squeeze=0.6),
     "envelop_wrap": Preshape("envelop_wrap", "envelop", _ENVELOP_OPEN, _q((1.0, 0.2, 1.0, 0.8), *[_FIST] * 4), -_X, -_Y,
-                             np.array([0.0, 0.0, -0.075]), (0.02, np.inf), squeeze=None),
+                             np.array([0.0, 0.0, -0.055]), (0.02, np.inf), squeeze=0.4),
     "envelop_side": Preshape("envelop_side", "envelop", _ENVELOP_OPEN, _q((0.2, 0.3, 0.6, 0.4), *[_FIST] * 4), -_X, -_Y,
-                             np.array([0.0, 0.0, -0.075]), (0.02, np.inf), squeeze=None),
+                             np.array([0.0, 0.0, -0.055]), (0.02, np.inf), squeeze=0.4),
 }  # fmt: skip
 
 
@@ -254,7 +252,7 @@ def object_rotation(pre: Preshape, axial: float, azimuth: float, tilt: np.ndarra
 
 @functools.lru_cache(maxsize=4)
 def _palm_probe(p: ObjectParams) -> tuple[mujoco.MjModel, mujoco.MjData, sc.SceneIndex, int]:
-    """A scene of object p alone, the wrist at the origin (so its world frame is the wrist frame), for palm distances."""
+    """A scene of object p alone, the wrist at the origin (its world frame is the wrist frame), for palm distances."""
     m, ix = sc.build_model([p])
     d = mujoco.MjData(m)
     d.qpos[ix.wrist_qpos] = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
