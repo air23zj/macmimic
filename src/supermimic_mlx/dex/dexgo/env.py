@@ -14,9 +14,9 @@ with it), friction U(0.5, 1.0) (the object geom's: it has the contact priority, 
 contacts take it), centre of mass on the long axis at U(0.25, 0.75) of the length, finger PD stiffness U(5.8, 6.2)
 N m/rad and damping U(0.127, 0.156) N m s/rad (one draw per world for all 20 fingers). And every control step, with
 probability 0.25 per world, a force pulse on the object: per axis N(0, (2 N/kg x the world's object mass)^2), applied
-at the object's centre of mass (xfrc_applied) for that control step's 6 physics steps. randomize=False: the object's
-own ObjectParams mass, friction and CoM, the nominal gains 6.0 / 0.14, no pulses. Finger configuration noise
-(+-0.02 rad) is an observation term (Phase 2): the state here is clean.
+at the object's centre of mass (xfrc_applied) for that control step's 6 physics steps, then cleared. randomize=False:
+the object's own ObjectParams mass, friction and CoM, the nominal gains 6.0 / 0.14, no pulses. Finger configuration
+noise (+-0.02 rad) is an observation term (Phase 2): the state here is clean.
 
 State (state(), and step()'s return), float64 except contact; all in the world frame:
     wrist_pos (3), wrist_quat (4, wxyz, normalized), wrist_vel (6: linear velocity of the wrist origin, then angular
@@ -139,10 +139,11 @@ class DexGoEnv:
     def reset(self, ids: np.ndarray, object_ids: np.ndarray, wrist_pos: np.ndarray, wrist_quat: np.ndarray,
               finger_q: np.ndarray, object_in_wrist: np.ndarray) -> None:  # fmt: skip
         """Reset worlds ids (distinct, in any order; the other arguments give one row per id) into grasps:
-        objects[object_ids], the wrist (and its target) at wrist_pos / wrist_quat (wxyz), the fingers at finger_q with
-        their commands there (clipped to the joint ranges), the object at wrist o object_in_wrist (position, quaternion
-        wxyz: the object's pose in the wrist frame), all at rest, the object hold released; redraws the worlds'
-        randomization when randomizing. Contacts, forces and torques are then those of the reset state."""
+        objects[object_ids] (0 <= id < len(objects)), the wrist (and its target) at wrist_pos / wrist_quat (wxyz), the
+        fingers at finger_q with their commands there (both clipped to the joint ranges), the object at
+        wrist o object_in_wrist (position, quaternion wxyz: the object's pose in the wrist frame), all at rest, the
+        object hold released; redraws the worlds' randomization when randomizing, else sets the objects' own physics
+        and the nominal gains. Contacts, forces and torques are then those of the reset state."""
         ids = np.asarray(ids, np.int64).reshape(-1)
         k = len(ids)
         if len(np.unique(ids)) != k:
@@ -154,6 +155,8 @@ class DexGoEnv:
         ow = np.asarray(object_in_wrist, np.float64).reshape(k, 7)
         if len(oid) != k:
             raise ValueError(f"{k} world ids for {len(oid)} object ids")
+        if np.any((oid < 0) | (oid >= len(self.objects))):
+            raise ValueError(f"object ids must index the env's {len(self.objects)} objects, got {oid.tolist()}")
         if k == 0:
             return
         order = np.argsort(ids)  # the batch takes world ids in increasing order
@@ -165,6 +168,7 @@ class DexGoEnv:
         if self.randomize:
             self._randomize(ids, objs)
         else:
+            self._nominal_gains(ids)
             self._ctx[ids] = [[p.mass, p.friction, com(p)[2], sc.FINGER_KP, sc.FINGER_KV] for p in objs]
         self.object_ids[ids] = oid
         qpos = self.qpos
@@ -172,13 +176,24 @@ class DexGoEnv:
         qpos[ids[:, None], self._wq[None, 3:]] = wq
         self.mocap_pos[ids, ix.mocap_id] = wp
         self.mocap_quat[ids, ix.mocap_id] = wq
+        fq = np.clip(fq, self.finger_lo, self.finger_hi)  # the joint ranges (= the actuators' ctrlrange)
         qpos[ids[:, None], ix.finger_qpos[None, :]] = fq
-        self.cmd[ids] = np.clip(fq, self.finger_lo, self.finger_hi)
+        self.cmd[ids] = fq
         self.ctrl[ids[:, None], ix.finger_act[None, :]] = self.cmd[ids]
         qpos[ids[:, None], self._oq[None, :3]] = wp + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), ow[:, :3])
         qpos[ids[:, None], self._oq[None, 3:]] = _unit(quat_mul(wq, _unit(ow[:, 3:])))
         self.pulse[ids] = 0.0
         b.forward(ids)
+
+    def _nominal_gains(self, ids: np.ndarray) -> None:
+        """The nominal finger gains (6.0 / 0.14) for worlds ids, where earlier randomization made them per-world."""
+        a = self.index.finger_act
+        if self.batch.expanded("actuator_gainprm") is not None:
+            self.batch.expand("actuator_gainprm")[ids[:, None], a[None, :], 0] = sc.FINGER_KP
+        if self.batch.expanded("actuator_biasprm") is not None:
+            bp = self.batch.expand("actuator_biasprm")
+            bp[ids[:, None], a[None, :], 1] = -sc.FINGER_KP
+            bp[ids[:, None], a[None, :], 2] = -sc.FINGER_KV
 
     def _randomize(self, ids: np.ndarray, objs: list[ObjectParams]) -> None:
         """Table S1 for worlds ids: object mass, friction and CoM, finger PD gains; then scene.set_const."""
@@ -221,4 +236,5 @@ class DexGoEnv:
             self.pulse = self.rng.standard_normal((self.N, 3)) * (std * on)[:, None]
         self.xfrc[:, ix.object_body, :3] = self.pulse
         self.batch.step(nstep=self.decimation)
+        self.xfrc[:, ix.object_body, :3] = 0.0  # the pulse ends with the step (also for direct batch.step calls)
         return self.state()

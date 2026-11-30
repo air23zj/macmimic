@@ -71,12 +71,16 @@ def test_wrist_tracks_step():
     reached = np.array(reached)
     assert np.all((reached[0] >= 0.9) & (reached[0] <= 1.1)), reached[0]
     assert reached[1:].max() <= 1.0, reached
-    # off-axis motion stays small
+    # off-axis motion stays small: translation worlds keep their orientation, rotation worlds their position
     s = env.state()
     for w in range(3):
         d = s["wrist_pos"][w] - s0["wrist_pos"][w]
         assert np.abs(np.delete(d, w)).max() < 1e-3
         assert _angle(s["wrist_quat"][w], q0) < 0.01
+    for w in range(3, 6):
+        rv = _rotvec(_qmul(s["wrist_quat"][w], _qconj(s0["wrist_quat"][w])))
+        assert np.abs(np.delete(rv, w - 3)).max() < 1e-3
+        assert np.abs(s["wrist_pos"][w] - s0["wrist_pos"][w]).max() < 1e-3
 
 
 def test_rotation_wrap():
@@ -161,6 +165,30 @@ def test_reset_places_object():
         d = env.batch.get_data(int(w))
         assert np.abs(d.qpos[env.index.object_qpos[:3]] - s["object_pos"][w]).max() < 1e-12
     assert np.array_equal(s["wrist_pos"][1], before["wrist_pos"][1])  # world 1 untouched
+
+
+def test_reset_rejects_bad_object_ids():
+    env = E.DexGoEnv(2, OBJ[:2], seed=0, nthread=1, randomize=True)
+    _reset(env, [0, 1], (1.0, 0.0, 0.0, 0.0), object_ids=[1, 0])
+    before, ctx = env.state(), env.context()
+    for bad in (-1, len(OBJ[:2])):
+        with pytest.raises(ValueError, match="object ids"):
+            _reset(env, [0, 1], (0.0, 1.0, 0.0, 0.0), object_ids=[0, bad])
+    after = env.state()  # rejected before anything was reset
+    assert all(np.array_equal(before[k], after[k]) for k in before) and np.array_equal(env.context(), ctx)
+    assert np.array_equal(env.object_ids, [1, 0])
+
+
+def test_reset_clips_fingers():
+    """A finger pose 0.1 rad past a joint limit starts at the limit, commanded there."""
+    env = E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, randomize=False)
+    lo, hi = env.finger_lo, env.finger_hi
+    fq = np.where(np.arange(20) % 2 == 0, hi + 0.1, lo - 0.1)
+    _reset(env, [0], (1.0, 0.0, 0.0, 0.0), fq)
+    s = env.state()
+    want = np.where(np.arange(20) % 2 == 0, hi, lo)
+    assert np.array_equal(s["finger_q"][0], want) and np.array_equal(s["finger_cmd"][0], want)
+    assert np.array_equal(env.ctrl[0, env.index.finger_act], want)
 
 
 def _hand_geoms(m, ix):
@@ -270,6 +298,24 @@ def test_randomization_ranges():
         assert np.all(s["pulse"] == 0.0)
 
 
+def test_nominal_gains_after_randomized():
+    """Resetting without randomization after randomized resets restores the nominal gains in the physics too."""
+    env = E.DexGoEnv(4, OBJ, seed=3, nthread=1, randomize=True)
+    _reset(env, np.arange(4), (1.0, 0.0, 0.0, 0.0), object_ids=np.arange(4))
+    a = env.index.finger_act
+    assert not np.allclose(env.batch.expanded("actuator_gainprm")[:, a, 0], 6.0)
+    env.randomize = False
+    _reset(env, [1, 2], (1.0, 0.0, 0.0, 0.0), object_ids=[1, 2])
+    gp, bp = env.batch.expanded("actuator_gainprm"), env.batch.expanded("actuator_biasprm")
+    for w in (1, 2):
+        assert np.all(gp[w, a, 0] == 6.0) and np.all(bp[w, a, 1] == -6.0) and np.all(bp[w, a, 2] == -0.14)
+        assert np.array_equal(env.context()[w, 3:], [6.0, 0.14])
+        mw = env.batch.get_model(w)
+        assert np.all(mw.actuator_gainprm[a, 0] == 6.0) and np.all(mw.actuator_biasprm[a, 1:3] == (-6.0, -0.14))
+    for w in (0, 3):  # not reset: still randomized
+        assert gp[w, a[0], 0] == env.context()[w, 3] != 6.0
+
+
 def test_force_pulse_stats():
     n, steps = 16, 2000
     env = E.DexGoEnv(n, OBJ, seed=11, nthread=2, randomize=True)
@@ -299,6 +345,7 @@ def test_pulse_acts_for_one_step():
         expect = (np.array([0.0, 0.0, -9.81]) + s["pulse"] / mass[:, None]) * 0.05
         assert np.abs(dv - expect).max() < 1e-6
         assert np.abs(s["object_vel"][:, 3:]).max() < 1e-9
+        assert np.all(env.xfrc[:, env.index.object_body] == 0.0)  # cleared after the step: direct batch steps see none
         seen += int(np.any(s["pulse"] != 0.0, -1).sum())
         s0 = s
     assert seen > 0
