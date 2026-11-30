@@ -2,7 +2,8 @@
 model's input layout, the world-model inputs' invariance to a rotation of the world (Review Focus 1), one imagined
 step against the simulator's record (executed action, reward, next observation), the goal held over the horizon, the
 soft drop rule in imagination, the imagined force pulses, one finite update on a short replay, and the options it
-rejects. Tests that step the simulator pin the objects where they need them to stay (the grid helper library's fingers
+rejects, the termination head's invariant input and true branch (rulings T7-a, T7-b), and the world-model update's
+handling of non-finite records. Tests that step the simulator pin the objects where they need them to stay (the grid helper library's fingers
 penetrate their objects)."""
 
 import functools
@@ -26,7 +27,6 @@ from supermimic_mlx.dex.dexgo.objects import test_objects as _test_objects
 from supermimic_mlx.dex.learner import LearnerCfg
 from supermimic_mlx.dex.pen.learner import MACMIMIC_WM
 from tests.dexgo_helpers import grid_library
-from tests.test_dex_pen_learner import _TrueWorld
 from tests.test_dexgo_task import _mem, _mx, _pack, _rodrigues, _rotated, _scene, _task
 
 OBJ = _test_objects()[:2]
@@ -72,6 +72,28 @@ def _np64(a) -> np.ndarray:
     return np.array(a).astype(np.float64)
 
 
+class _TrueWorld:
+    """A world model that returns the recorded transition (state and contacts as saturated logits) and keeps the inputs
+    it was given."""
+
+    def __init__(self, x1, contact):
+        self.x1, self.logit, self.inputs = mx.array(x1), mx.where(mx.array(contact) > 0.5, 30.0, -30.0), []
+
+    def __call__(self, x, inputs):
+        self.inputs.append(inputs)
+        return self.x1, self.logit
+
+
+def _head_state(x) -> np.ndarray:
+    """The termination head's state (HEAD_SLICES 0:68) of states x, in NumPy (float64): x[:58], the wrist's velocities
+    and gravity in the wrist frame, the wrist's height."""
+    x = np.asarray(x, np.float64)
+    s = R.unpack(x)
+    RWt = np.swapaxes(s["RW"], -1, -2)
+    return np.concatenate((x[:, :58], np.einsum("nij,nj->ni", RWt, s["vW"]), np.einsum("nij,nj->ni", RWt, s["wW"]),
+                           np.einsum("nij,j->ni", RWt, [0.0, 0.0, -1.0]), s["pW"][:, 2:]), -1)  # fmt: skip
+
+
 class _Spy:
     """The world model, keeping the inputs it was given."""
 
@@ -95,13 +117,15 @@ def _synthetic_start(task, rng, n) -> dict:
 
 # ------------------------------------------------------------------ tests
 def test_shapes():
-    """Actor 141 -> 26; world model 168 -> 64 + 26; termination head 76 + 262 = 338; critic 262. The world model's
-    inputs tile WM_SLICES: the state's joints and wrist-frame object channels, the wrist's velocities and gravity in
-    the wrist frame, xi, the pulse, the raw local geometry and the executed action. The context is critic_obs; the
-    head's input on a recorded transition is x1 under the environment's next memory."""
-    assert (DL.OBS_DIM, DL.ACT_DIM, DL.CRITIC_DIM, DL.WM_IN_DIM, DL.HEAD_DIM) == (141, 26, 262, 168, 338)
-    spans = sorted(DL.WM_SLICES.values())
-    assert spans[0][0] == 0 and spans[-1][1] == 168 and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+    """Actor 141 -> 26; world model 168 -> 64 + 26; termination head 68 + 262 = 330 (ruling T7-a); critic 262. The
+    world model's inputs tile WM_SLICES: the state's joints and wrist-frame object channels, the wrist's velocities and
+    gravity in the wrist frame, xi, the pulse, the raw local geometry and the executed action. The context is
+    critic_obs; the head's input on a recorded transition is the invariant state of x1 and its height, then critic_obs
+    of x1 under the environment's next memory."""
+    assert (DL.OBS_DIM, DL.ACT_DIM, DL.CRITIC_DIM, DL.WM_IN_DIM, DL.HEAD_DIM) == (141, 26, 262, 168, 330)
+    for slices, dim in ((DL.WM_SLICES, 168), (DL.HEAD_SLICES, 330)):
+        spans = sorted(slices.values())
+        assert spans[0][0] == 0 and spans[-1][1] == dim and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
     assert DL.ERROR_FLOOR.shape == (64,) and DL.ERROR_FLOOR.dtype == np.float32
     np.testing.assert_array_equal(DL.ERROR_FLOOR[:52], dn.ERROR_FLOOR)
     np.testing.assert_array_equal(DL.ERROR_FLOOR[52:], np.float32([0.001] * 3 + [0.005] * 3 + [0.02] * 3 + [0.05] * 3))
@@ -112,7 +136,7 @@ def test_shapes():
     assert L.actor.norm.mean.shape == (141,) and L.actor.net.layers[-1].weight.shape[0] == 26
     assert L.wm.norm.mean.shape == (168,) and L.wm.net.layers[-1].weight.shape[0] == 64 + 26
     assert L.wm.delta_norm.mean.shape == (64,) and L.wm.error_std().shape == (64,)
-    assert L.fail.norm.mean.shape == (338,) and L.critic.norm.mean.shape == (262,)
+    assert L.fail.norm.mean.shape == (330,) and L.critic.norm.mean.shape == (262,)
     recs = _pinned_records(env, 3)
     rec, rec1 = recs[1], recs[2]
     assert not rec["done"].any()
@@ -138,10 +162,11 @@ def test_shapes():
     assert x1p.shape == (n, 76) and logit.shape == (n, 26)
     np.testing.assert_array_equal(np.array(L.context(x, mem, xi, pts)), np.array(env.task.critic_obs(x, mem, xi, pts)))
     head = L.true_features(x1, m, a, u, c, xi)
-    assert head.shape == (n, 338)
-    np.testing.assert_array_equal(np.array(head[:, :76]), rec["x1"])
+    assert head.shape == (n, 330)
+    np.testing.assert_allclose(_np64(head[:, :68]), _head_state(rec["x1"]), atol=1e-5)
+    np.testing.assert_array_equal(np.array(head[:, :67]), np.array(L.wm_inputs(x1, xi, pulse, u, pts)[:, :67]))
     env_next = T.unflatten_memory(mx.array(rec1["m"]))  # the environment's memory after the step
-    np.testing.assert_allclose(np.array(head[:, 76:]), np.array(env.task.critic_obs(x1, env_next, xi, pts)), atol=1e-5)
+    np.testing.assert_allclose(np.array(head[:, 68:]), np.array(env.task.critic_obs(x1, env_next, xi, pts)), atol=1e-5)
     assert L.act(mx.array(rec["hist"])).shape == (n, 26)
 
 
@@ -253,8 +278,8 @@ def test_imagined_step_matches_simulator():
     _, (_, rs, conts, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
     env_next = T.unflatten_memory(mx.array(rec1["m"]))
     x1, xi1 = mx.array(rec["x1"]), mx.array(rec["xi"])
-    np.testing.assert_array_equal(np.array(heads[0][:, :76]), rec["x1"])
-    np.testing.assert_allclose(np.array(heads[0][:, 76:])[keep],
+    np.testing.assert_allclose(_np64(heads[0][:, :68]), _head_state(rec["x1"]), atol=1e-5)
+    np.testing.assert_allclose(np.array(heads[0][:, 68:])[keep],
                                np.array(env.task.critic_obs(x1, env_next, xi1, pts))[keep], atol=1e-5)  # fmt: skip
     np.testing.assert_allclose(np.array(conts[0])[keep], 0.9, atol=1e-4)
     np.testing.assert_allclose(np.array(rs[0])[keep], r[keep] + 0.1 * R.R_DROP, atol=1e-3)
@@ -370,10 +395,10 @@ def test_imagined_pulses():
         assert abs(z.std() - 1) < 0.15 and abs(z.mean()) < 0.25, (z.mean(), z.std())
 
 
-def _replay(env, L, steps=12):
-    """`steps` steps of random actions in a replay (the environment's record), the learner's normalizers fed as
-    collected (the training worlds, a batch with an invalid row skipped); returns the replay, a batch of world-model
-    windows and a batch of imagination starts (as the trainer gives them)."""
+def _replay(env, L, steps=12, also=()):
+    """`steps` steps of random actions in a replay (the environment's record), the learner's normalizers (and those of
+    the learners `also`) fed as collected (the training worlds, a batch with an invalid row skipped); returns the
+    replay, a batch of world-model windows and a batch of imagination starts (as the trainer gives them)."""
     N = env.N
     buf = DexReplay(steps, N, env.replay_fields(), seed=0)
     rows = buf.train_envs
@@ -381,7 +406,8 @@ def _replay(env, L, steps=12):
     for _ in range(steps):
         rec, _ = env.step(rng.uniform(-1, 1, (N, 26)).astype(np.float32))
         buf.add(rec)
-        L.update_norms(*(mx.array(rec[k][rows]) for k in NORM_KEYS), mx.array(bool(rec["valid"][rows].all())))
+        for learner in (L, *also):
+            learner.update_norms(*(mx.array(rec[k][rows]) for k in NORM_KEYS), mx.array(bool(rec["valid"][rows].all())))
     w = buf.sample(32, L.cfg.wm_window, keys=WM_KEYS)
     wm = {k: mx.array(v) for k, v in w.items() if k != "env"}
     wm["terminated"] = wm["terminated"].astype(mx.float32)
@@ -408,18 +434,21 @@ def test_window_recursion():
     """World-model windows: each step's input carries the window's xi (its first step's), the step's recorded pulse and
     executed action, the chained state (x <- the predicted x1) and its clean geometry. A world model that predicts the
     recorded steps has no state loss, and its termination-head features (the memory restarted from each step's record,
-    advanced by the predicted contacts) are the true ones under the next memory ("next"); the "recorded" variant's
-    true features are x1 under the step's recorded memory."""
+    advanced by the predicted contacts) are the true ones. Ruling T7-b: the true branch is the recorded x1 under the
+    environment's next memory (true_features) whatever LearnerCfg.head_true_memory says (its shared default is
+    "recorded"), not under the step's recorded memory."""
     env = _env(16)
-    for variant in ("next", "recorded"):
-        L = _learner(env.task, head_true_memory=variant)
+    for cfg_value in ("recorded", "next"):
+        L = _learner(env.task, head_true_memory=cfg_value)
+        assert L.cfg.head_true_memory == "next"
         _, wm, _ = _replay(env, L, steps=8)
         L.wm = world = _ReplayWorld(wm)
         loss, (pred, true) = L._wm_loss(wm, None)
-        assert pred.shape == true.shape == (32, 4, 338)
+        assert pred.shape == true.shape == (32, 4, 330)
         assert float(loss) < 1e-6
         pts = _points(env.task, T.unflatten_memory(wm["m"][:, 0]))
         sl = DL.WM_SLICES
+        stale = 0.0
         for j in range(L.cfg.wm_window):
             inp = np.array(world.inputs[j])
             x = wm["x"][:, 0] if j == 0 else wm["x1"][:, j - 1]
@@ -430,12 +459,91 @@ def test_window_recursion():
             np.testing.assert_array_equal(inp[:, slice(*sl["xi"])], np.array(wm["xi"][:, 0]))
             np.testing.assert_array_equal(inp[:, slice(*sl["pulse"])], np.array(wm["pulse"][:, j]))
             np.testing.assert_array_equal(inp[:, slice(*sl["u"])], np.array(wm["u"][:, j]))
-            if variant == "next":
-                np.testing.assert_allclose(np.array(pred[:, j]), np.array(true[:, j]), atol=1e-5, err_msg=f"step {j}")
-            else:
-                x1r, mem = wm["x1"][:, j], T.unflatten_memory(wm["m"][:, j])
-                want = np.concatenate((np.array(x1r), np.array(env.task.critic_obs(x1r, mem, wm["xi"][:, 0], pts))), -1)
-                np.testing.assert_allclose(np.array(true[:, j]), want, atol=1e-6)
+            np.testing.assert_allclose(np.array(pred[:, j]), np.array(true[:, j]), atol=1e-5, err_msg=f"step {j}")
+            x1r, m = wm["x1"][:, j], wm["m"][:, j]
+            want = L.true_features(x1r, m, wm["action"][:, j], wm["u"][:, j], wm["contact"][:, j], wm["xi"][:, 0])
+            live = np.array(wm["mask"][:, j]) > 0  # a step after a reset (masked) keeps the window's first object
+            np.testing.assert_allclose(np.array(true[:, j])[live], np.array(want)[live], atol=1e-6)
+            recorded = env.task.critic_obs(x1r, T.unflatten_memory(m), wm["xi"][:, 0], pts)
+            stale = max(stale, float(np.abs(np.array(true[:, j, 68:] - recorded)[live]).max()))
+        assert stale > 1e-3  # the recorded (pre-step) memory would differ (a1, a2, the command, the age)
+
+
+def test_non_finite_records():
+    """Windows whose masked steps hold non-finite records (a broken world's x1 after its episode ended; a window that
+    starts at an invalid record) give the same finite loss and the same world-model and head update as with finite
+    records there: masked steps contribute exactly 0. A non-finite record on a counted step makes the gradients
+    non-finite: the world model's and the head's optimizer steps are skipped, networks and optimizer states unchanged."""
+    env = _env(16)
+    L1, L2 = _learner(env.task), _learner(env.task)
+    _, wm, _ = _replay(env, L1, steps=8, also=(L2,))
+    mask = np.array(wm["mask"])
+    mask[0, 2:] = 0.0  # window 0: its episode ends at its second step
+    mask[1, :] = 0.0  # window 1: its first record is invalid
+    clean = dict(wm, mask=mx.array(mask))
+    x, x1 = np.array(wm["x"]), np.array(wm["x1"])
+    x1[0, 2:] = np.nan
+    x[1, 0], x1[1] = np.nan, np.inf
+    broken = dict(clean, x=mx.array(x), x1=mx.array(x1))
+    loss_clean, loss_broken = float(L1._wm_loss(clean, None)[0]), float(L1._wm_loss(broken, None)[0])
+    assert np.isfinite(loss_broken) and loss_broken == pytest.approx(loss_clean, rel=1e-6)
+    before = {k: np.array(v) for k, v in tree_flatten(L1.state)}
+    out = (*L1.wm_update(clean, 1e-3), *L2.wm_update(broken, 1e-3))
+    mx.eval(out, L1.state, L2.state)
+    assert all(np.isfinite(float(v)) for v in out), out
+    s1, s2 = ({k: np.array(v) for k, v in tree_flatten(L.state)} for L in (L1, L2))
+    for k in s1:
+        assert np.isfinite(s2[k]).all(), k
+        np.testing.assert_allclose(s2[k], s1[k], rtol=0, atol=1e-7, err_msg=k)
+    for part in ("1.net", "2.net"):  # the world model and the head took their step
+        assert any(not np.array_equal(before[k], s2[k]) for k in before if k.startswith(part)), part
+
+    x1 = np.array(wm["x1"])
+    x1[int(np.flatnonzero(mask[:, 0] > 0)[0]), 0] = np.nan  # a counted step
+    loss, head_loss = L2.wm_update(dict(clean, x1=mx.array(x1)), 1e-3)
+    mx.eval(loss, head_loss, L2.state)
+    assert not np.isfinite(float(loss)) and not np.isfinite(float(head_loss))
+    after = {k: np.array(v) for k, v in tree_flatten(L2.state)}
+    for k in s2:
+        if k.split(".")[0] in ("1", "2", "5", "6"):  # world model, head, their optimizers
+            np.testing.assert_array_equal(after[k], s2[k], err_msg=k)
+        assert np.isfinite(after[k]).all(), k
+
+
+def test_head_input_invariant():
+    """Ruling T7-a. Turning the whole scene about world z (the wrist's pose and velocities, the object's world pose and
+    velocities, G*) and shifting it horizontally leaves the termination head's input unchanged (1e-5); a vertical
+    shift changes only the wrist's height; a turn about any other axis also changes gravity."""
+    task = _task()
+    L = _learner(task)
+    rng = np.random.default_rng(4)  # test_yaw_invariance's scenes
+    n = 16
+    s, mem = _scene(rng, n), _mem(rng, n)
+    xi = mx.array(rng.uniform(0, 1, (n, T.XI_DIM)).astype(np.float32))
+    a = mx.array(rng.uniform(-1, 1, (n, 26)).astype(np.float32))
+    u = task.executed(a, mx.array(mem["cmd"].astype(np.float32)))
+    contact = mx.array((rng.random((n, 26)) < 0.3).astype(np.float32))
+
+    def head(s_, mem_):
+        return _np64(L.true_features(mx.array(_pack(s_)), T.flatten_memory(_mx(mem_)), a, u, contact, xi))
+
+    def moved(Q, shift):
+        s2, mem2 = _rotated(s, mem, Q)
+        return dict(s2, pW=s2["pW"] + shift, p_obj=s2["p_obj"] + shift), dict(mem2, G_p=mem2["G_p"] + shift)
+
+    ref = head(s, mem)
+    assert ref.shape == (n, 330) and np.isfinite(ref).all()
+    np.testing.assert_allclose(ref[:, 67], s["pW"][:, 2], atol=1e-6)
+    for yaw in (0.3, math.pi / 2, math.pi, -2.0):
+        got = head(*moved(_rodrigues([0, 0, 1], yaw), np.array([0.4, -0.2, 0.0])))
+        np.testing.assert_allclose(got, ref, atol=1e-5, err_msg=f"yaw {yaw}")
+    got = head(*moved(np.eye(3), np.array([0.0, 0.0, 0.25])))
+    h = DL.HEAD_SLICES["height"][0]
+    np.testing.assert_allclose(got[:, h], ref[:, h] + 0.25, atol=1e-6)
+    np.testing.assert_allclose(np.delete(got, h, 1), np.delete(ref, h, 1), atol=1e-5)
+    g0, g1 = DL.HEAD_SLICES["gravity"]
+    got = head(*moved(_rodrigues([1, 1, 1], 2.5), np.zeros(3)))
+    assert np.abs(got[:, g0:g1] - ref[:, g0:g1]).max() > 0.1
 
 
 def test_one_update_is_finite():

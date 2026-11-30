@@ -95,7 +95,7 @@ def test_other_precisions_leave_every_mlp_global():
 def test_world_model_layouts():
     """The sizes are parameters (DexGO's world model and head) and the defaults are dex.mdp's: a world model with a
     64-value state change (reward.integrate) returns (B, 76) states and 26 contact logits and starts at integrate(x, 0);
-    FailureHead(262, state_dim=76) takes 338 inputs; kin_prior (the kinematic integral of dex.mdp's 52-value change)
+    FailureHead(262, state_dim=68) takes 330 inputs; kin_prior (the kinematic integral of dex.mdp's 52-value change)
     with another state change raises, and so does an error floor of the wrong size."""
     import pytest
 
@@ -103,6 +103,7 @@ def test_world_model_layouts():
     from supermimic_mlx.dex import mdp
     from supermimic_mlx.dex.dexgo import reward as R
     from supermimic_mlx.dex.dexgo.learner import ERROR_FLOOR as DEXGO_FLOOR
+    from supermimic_mlx.dex.dexgo.learner import HEAD_STATE_DIM
 
     mx.random.seed(0)
     rng = np.random.default_rng(0)
@@ -122,9 +123,10 @@ def test_world_model_layouts():
     assert wm.delta_norm.mean.shape == (64,) and wm.error_std().shape == (64,)
     np.testing.assert_array_equal(np.array(wm.error_floor), DEXGO_FLOOR)
     assert _non_weights(wm) == []
-    head = FailureHead(262, state_dim=76)
-    assert head.norm.mean.shape == (338,) and head.net.layers[0].weight.shape == (256, 338)
-    assert head(mx.zeros((B, 338))).shape == (B,)
+    assert HEAD_STATE_DIM == 68
+    head = FailureHead(262, state_dim=HEAD_STATE_DIM)
+    assert head.norm.mean.shape == (330,) and head.net.layers[0].weight.shape == (256, 330)
+    assert head(mx.zeros((B, 330))).shape == (B,)
     with pytest.raises(ValueError, match="kin_prior"):
         WorldModel(168, 26, (16, 16), (0.05, 6), delta_dim=64, error_floor=DEXGO_FLOOR, integrate_fn=R.integrate)
     with pytest.raises(ValueError, match="kin_prior"):
