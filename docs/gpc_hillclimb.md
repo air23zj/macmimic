@@ -116,6 +116,13 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
   stalled in page-ins for ~50 min (numpy indexing of paged-out replay) and then thrashed against each other. H2 was
   stopped at it 400 (to resume from `ckpt_000400`); H3 recovered. Rule: at most two GPC trainings at once on this Mac,
   none next to a distillation run.
+- **H3 H1 + `--pi_ema 0.995`** (`logs/gpc/gt_h3_s0`; shared the Mac with H2, the distillation and Stage 2, so its
+  4.19 h is not a timing; solo, 3000 iterations take ~1.3 h as H1): first checkpoints with no failed clip (it 2200:
+  0.571; 2300, 2400, 2700, 2800), **best with none failed 0.582 at it 2800**, 0.588 at it 2900 with 2 failed.
+  `tok_ppl` 1687 (passes). Training return 0.612 at it 3000. **Worked, modestly** (+0.015 and clean checkpoints);
+  kept. Still below the bar (0.634) and rising ~0.01 per 500 iterations.
+- H2 was restarted from scratch at 17:05 (a stopped run keeps no resumable state; the stalled copy is in the
+  scratchpad's `aborted/`).
 - **Ruling (Stage 2 teacher):** no GPC tracker reaches the spec's 0.82 gate (the reference ends at 0.634, our RL
   variants at ~0.57). Stage 2's reference and hill-climb use the Stage 1 reference's best checkpoint
   (`logs/gpc/ref_s0/ckpt_005800`: 0.634, no failed clip, `tok_ppl` 1978), the same teacher for both, so their
@@ -139,6 +146,21 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
    `tok_ppl`, `extreme_frac` and Stage 2 quality as well as tracking; an RL fine-tune may be needed to close the gap.
 
 ## Stage 2: the prior
+
+### 2026-11-29: the `supergpc_prior` reference (`logs/gpc_prior/ref_s1`)
+
+- Seed 1, teacher `logs/gpc/ref_s0/ckpt_005800` (ruling above), `--ckpt_every 250`, 6000 iterations; shares the Mac
+  with Stage 1 runs (Stage 2 collects, then trains, so its progress per iteration does not depend on load; its time
+  is iterations to the bar x its solo seconds per iteration). 0.04-0.06 it/s shared; the smoke run measured 17.5 s
+  per iteration under the user's load.
+- Quality protocol at it 1000 (5.55 h shared): free/upright/full survival **0.967**, push 2.4 m/s fall-or-stuck
+  **0.035**: **passes the bar** (>= 0.90, <= 0.10). Held-out cross-entropy 5.11 vs 1.08 on training clips. Motion
+  spread is small: free 10 s pose APD 0.079 m, root APD 0.24 m. One quality evaluation takes ~15 min (6 threads,
+  shared).
+- **Ruling (Stage 2 guard):** the bar measures only staying up, which a prior that mostly stands passes. A faster
+  prior is accepted only if its free 10 s pose APD is at least 80 % of the reference's at the reference's first
+  passing checkpoint (as Stage 1's code-richness rule guards against collapsed codes). Cost if wrong: a fast prior
+  rejected for a diversity it never needed.
 
 ### Hypotheses (to test after the `supergpc_prior` reference)
 
