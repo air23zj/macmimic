@@ -41,13 +41,15 @@ workspace centre (gravity pulls the object away from the palm):
     4. lift the wrist 5 cm and tilt it 20 deg about two axes over 1 s (the wrist target, a mocap body, set every two
        physics steps): the tilt ramps up about world x, sweeps once round a 20 deg cone (so the tilt about world x and
        about world y each reach +-20 deg) and ramps back down; then hold 0.2 s;
-    5. accept if, at every sample (every two physics steps) of the settle, the shake and the hold after it, the object
-       stayed within 1 cm and 10 deg of its reference pose in the wrist frame, and the contact rule holds at the stored
-       grasp and at the end: pinch, the thumb's distal phalanx (tip or link 4) and at least one other finger's, and no
-       palm contact; enveloping, the palm and at least three fingers (any link of a finger counts).
-The max deviation from the release pose over the whole 1.8 s settle-shake-hold window, not its end state, decides: an
-object that swings or slips after the release (an end-heavy object pinched far from its centre of mass turning towards
-hanging) fails as soon as it has moved 1 cm or turned 10 deg, before or after the stored grasp.
+    5. accept if (a) the stored grasp is within 2 cm and 20 deg of the release pose (the object may seat into the hand,
+       not swing or slip away), (b) at every sample (every two physics steps) of the shake and the hold after it the
+       object stayed within 1 cm and 10 deg of the stored grasp, both in the wrist frame, and (c) the contact rule holds
+       at the stored grasp and at the end: pinch, the thumb's distal phalanx (tip or link 4) and at least one other
+       finger's, and no palm contact; enveloping, the palm and at least three fingers (any link of a finger counts).
+Ruling T4-i: enveloping grasps seat a median 12-16 deg / 12-15 mm onto the finger cage after the release and then hold,
+a stable grasp at the stored pose; an end-heavy object pinched far from its centre of mass swings 57-134 deg towards
+hanging and fails (a); a slow slip that continues past the settle fails (b), which takes the max deviation over the
+whole 1.2 s shake-and-hold window, not its end state.
 
 Library files: one npz per object, <dir>/<oid:03d>.npz, a directory per split.
 """
@@ -78,7 +80,8 @@ CLOSE_STEPS, HOLD_STEPS, SETTLE_STEPS, SHAKE_STEPS, POST_STEPS = 60, 12, 72, 120
 CTRL_EVERY = 2  # physics steps between finger / wrist target updates
 LIFT = 0.05  # m
 TILT = np.deg2rad(20.0)
-POS_TOL, ROT_TOL = 0.01, np.deg2rad(10.0)
+POS_TOL, ROT_TOL = 0.01, np.deg2rad(10.0)  # shake and hold, from the stored grasp
+SETTLE_POS_TOL, SETTLE_ROT_TOL = 0.02, np.deg2rad(20.0)  # the stored grasp from the release pose (ruling T4-i)
 
 # palm down: hand x = world x, hand y (the palm normal) = world -z, hand z (the wrist side) = world y
 WRIST_QUAT = nprot.mat_to_quat(np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]))
@@ -374,17 +377,24 @@ def _object_index(env: E.DexGoEnv, p: ObjectParams) -> int:
 
 
 def run_check(env: E.DexGoEnv, p: ObjectParams, cands: list[Candidate]) -> dict[str, np.ndarray]:
-    """The check of every candidate (in chunks of env.N worlds). Returns per candidate: accepted; max_disp (m) and
-    max_rot (rad), the largest deviation of the object's pose in the wrist frame from its pose at the release, over the
-    settle, the shake and the hold after it; settle_disp / settle_rot, that deviation at the stored (settled) grasp;
-    shake_disp / shake_rot (diagnostic), the largest deviation from the stored grasp over the shake and hold; rule_grasp / rule_end (the contact rule at the stored grasp and at the end); and the stored grasp: object_in_wrist
-    (7), finger_q (20), finger_cmd (20)."""
+    """The check of every candidate (in chunks of env.N worlds). Returns per candidate: accepted; settle_disp (m) /
+    settle_rot (rad), the stored (settled) grasp's deviation from the object's pose at the release; shake_disp /
+    shake_rot, the largest deviation from the stored grasp over the shake and the hold after it; max_disp / max_rot
+    (diagnostic), the largest deviation from the release pose over the settle, shake and hold; rule_grasp / rule_end
+    (the contact rule at the stored grasp and at the end); and the stored grasp: object_in_wrist (7), finger_q (20),
+    finger_cmd (20). Poses are the object's in the wrist frame."""
     if env.randomize:
         raise ValueError("the grasp check needs a DexGoEnv with randomize=False")
     oi, n = _object_index(env, p), len(cands)
-    out = {"accepted": np.zeros(n, bool), "max_disp": np.zeros(n), "max_rot": np.zeros(n), "settle_disp": np.zeros(n),
-           "settle_rot": np.zeros(n), "shake_disp": np.zeros(n), "shake_rot": np.zeros(n), "rule_grasp": np.zeros(n, bool), "rule_end": np.zeros(n, bool), "object_in_wrist": np.zeros((n, 7)),
-           "finger_q": np.zeros((n, E.NF)), "finger_cmd": np.zeros((n, E.NF))}  # fmt: skip
+    out = {k: np.zeros(n) for k in ("max_disp", "max_rot", "settle_disp", "settle_rot", "shake_disp", "shake_rot")}
+    out.update(
+        accepted=np.zeros(n, bool),
+        rule_grasp=np.zeros(n, bool),
+        rule_end=np.zeros(n, bool),
+        object_in_wrist=np.zeros((n, 7)),
+        finger_q=np.zeros((n, E.NF)),
+        finger_cmd=np.zeros((n, E.NF)),
+    )
     for lo in range(0, n, env.N):
         chunk = cands[lo : lo + env.N]
         res = _check_chunk(env, oi, chunk)
@@ -458,7 +468,8 @@ def _check_chunk(env: E.DexGoEnv, oi: int, chunk: list[Candidate]) -> dict[str, 
         np.maximum(shake_rot, _angle(quat, quat0), out=shake_rot)
     end_rule = _rules(kinds, env.state()["contact"])
     result.update(max_disp=max_disp, max_rot=max_rot, shake_disp=shake_disp, shake_rot=shake_rot, rule_end=end_rule,
-                  accepted=(max_disp <= POS_TOL) & (max_rot <= ROT_TOL) & grasp_rule & end_rule)  # fmt: skip
+                  accepted=(settle_disp <= SETTLE_POS_TOL) & (settle_rot <= SETTLE_ROT_TOL) & (shake_disp <= POS_TOL)
+                  & (shake_rot <= ROT_TOL) & grasp_rule & end_rule)  # fmt: skip
     return result
 
 

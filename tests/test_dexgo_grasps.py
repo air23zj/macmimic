@@ -91,28 +91,43 @@ def test_check_accepts_and_rejects():
     assert np.all(r["max_disp"] > 0.1)  # it fell
 
 
+def _rule(r):
+    """The documented acceptance (ruling T4-i) from run_check's measurements."""
+    return ((r["settle_disp"] <= G.SETTLE_POS_TOL) & (r["settle_rot"] <= G.SETTLE_ROT_TOL) & (r["shake_disp"] <= G.POS_TOL)
+            & (r["shake_rot"] <= G.ROT_TOL) & r["rule_grasp"] & r["rule_end"])  # fmt: skip
+
+
 def test_end_heavy_pinch():
     """Review Focus 1: a 30 cm, 0.30 kg rod with its CoM at 0.75 of its length. Pinched across 10.5 cm from its CoM
-    (axial -0.03) it swings towards hanging as soon as it is released: the settle alone turns it far more than 10 deg
-    from its release pose (and some of these settled poses still pass the contact rule), so every azimuth is rejected;
-    so are pinches 17.5 and 24 cm from its CoM. The window (settle, shake, hold) covers the settle: max_rot >=
-    settle_rot, and acceptance is the documented rule. Train object 1 (30.6 cm, CoM 0.68) pinched at -0.03, azimuth 120
-    (accepted when only the shake counted) turns 30+ deg in its settle and is rejected. A light hexagonal rod pinched at
-    its centre on its flats is accepted (the check does not reject every pinch)."""
+    (axial -0.03) it swings towards hanging as soon as it is released: the settle bound (2 cm / 20 deg from the release
+    pose) rejects every azimuth, though some of these settled poses still pass the contact rule; pinches 17.5 and 24 cm
+    from its CoM are rejected too. Train object 1 (30.6 cm, CoM 0.68) pinched at -0.03, azimuth 120 (accepted when only
+    the shake counted) turns 30+ deg in its settle and the settle bound rejects it. A light hexagonal rod pinched at its
+    centre on its flats is accepted (the check does not reject every pinch)."""
     env = E.DexGoEnv(24, [HEAVY, TRAIN1, HEX], seed=0, nthread=1, randomize=False)
     for axial in (-0.03, -0.10, -0.14):
         r = G.run_check(env, HEAVY, _at(HEAVY, "pinch_across", axial))
         assert not r["accepted"].any(), axial
-        assert np.all(r["max_rot"] > G.ROT_TOL), axial
+        assert np.array_equal(r["accepted"], _rule(r))
         assert np.all(r["max_rot"] >= r["settle_rot"]) and np.all(r["max_disp"] >= r["settle_disp"])
-        rule = (r["max_disp"] <= G.POS_TOL) & (r["max_rot"] <= G.ROT_TOL) & r["rule_grasp"] & r["rule_end"]
-        assert np.array_equal(r["accepted"], rule)
         if axial == -0.03:
-            assert np.all(r["settle_rot"] > G.ROT_TOL) and r["rule_grasp"].any()
+            assert np.all(r["settle_rot"] > G.SETTLE_ROT_TOL) and r["rule_grasp"].any()
     r = G.run_check(env, TRAIN1, _at(TRAIN1, "pinch_across", -0.03, (120.0,)))
-    assert r["settle_rot"][0] > np.deg2rad(30.0) and not r["accepted"][0]
+    assert r["settle_rot"][0] > max(G.SETTLE_ROT_TOL, np.deg2rad(30.0)) and not r["accepted"][0]
     r = G.run_check(env, HEX, _at(HEX, "pinch_across", 0.0, (60.0, 180.0, 240.0, 300.0)))  # ~5 mm, 2-4 deg
-    assert r["accepted"].all(), (r["max_disp"], np.degrees(r["max_rot"]))
+    assert r["accepted"].all(), (r["settle_disp"], np.degrees(r["settle_rot"]), np.degrees(r["shake_rot"]))
+
+
+def test_envelop_seats_then_holds():
+    """Ruling T4-i: an enveloping grasp of the light round rod 2 cm off centre seats onto the finger cage after the
+    release, 12-15 deg and ~1 cm (beyond the 1 cm / 10 deg shake bound, within the 2 cm / 20 deg settle bound), then
+    holds through the shake within ~2 deg / 1 mm of that stored pose: accepted."""
+    env = E.DexGoEnv(3, [LIGHT], seed=0, nthread=1, randomize=False)
+    r = G.run_check(env, LIGHT, _at(LIGHT, "envelop_wrap", 0.02, (0.0, 90.0, 165.0)))
+    assert np.all(r["settle_rot"] > G.ROT_TOL) and np.all(r["settle_rot"] <= np.deg2rad(16.0))
+    assert np.all(r["settle_disp"] <= 0.015)
+    assert np.all(r["shake_rot"] <= np.deg2rad(4.0)) and np.all(r["shake_disp"] <= 0.003)
+    assert r["accepted"].all() and np.array_equal(r["accepted"], _rule(r))
 
 
 def _grasp(oid, kind, axial, quat, q, cmd=None):
