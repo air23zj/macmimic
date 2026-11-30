@@ -9,6 +9,7 @@ import math
 import mlx.core as mx
 import mujoco
 import numpy as np
+import pytest
 
 from supermimic_mlx import nprot
 from supermimic_mlx.dex import kinematics
@@ -207,6 +208,15 @@ def test_layouts():
     np.testing.assert_array_equal(_np(fresh["C_R"]), np.broadcast_to(np.eye(3), (3, 3, 3)))
     assert (_np(fresh["sigma"]) > 0).all() and _np(fresh["age"]).sum() == 0 and _np(fresh["a1"]).sum() == 0
     assert T.flatten_memory(fresh).shape == (3, T.MEM_DIM)
+    # every key is its own array: writing one in place (MLX item assignment) leaves the others as they were
+    before = {k: _np(v) for k, v in fresh.items()}
+    for k in T.MEM_DIMS:
+        m = T.reset_memory(3)
+        m[k][1] = 7.0
+        assert (_np(m[k])[1] == 7.0).all(), k
+        for other in T.MEM_DIMS:
+            if other != k:
+                np.testing.assert_array_equal(_np(m[other]), before[other], err_msg=f"writing {k} changed {other}")
 
     # context: DexGoEnv.context() then the 7 shape features
     assert T.XI_DIM == len(E.CONTEXT_FIELDS) + 7 == 12
@@ -373,6 +383,46 @@ def test_local_geometry_bruteforce():
     np.testing.assert_allclose(grads[1], grads[0], rtol=1e-3, atol=1e-3 * np.abs(grads[0]).max())
 
 
+def test_geometry_points_forms():
+    """geometry() takes each world's own points (task.points[obj], leading dims equal to the joints' or 1) or one
+    object's (n_points, 3). The whole table task.points is refused, also with as many worlds as objects (where its
+    shape is the per-world one), as are shapes that do not line up; actor_obs inherits the check."""
+    task = _task()
+    rng = np.random.default_rng(8)
+    n_obj = len(OBJ)
+
+    def pose(*lead):
+        n = math.prod(lead)
+        q = rng.uniform(*_lo_hi(), (n, 20)).reshape(lead + (20,))
+        pC = rng.uniform([-0.04, -0.04, 0.05], [0.04, 0.04, 0.12], (n, 3)).reshape(lead + (3,))
+        return [mx.array(a.astype(np.float32)) for a in (q, pC, _rand_rot(rng, n).reshape(lead + (3, 3)))]
+
+    q, pC, RC = pose(n_obj)  # as many worlds as objects
+    one = task.points[1]
+    per_world = task.points[mx.array(np.full(n_obj, 1, np.int32))]
+    ref = _np(task.geometry(q, pC, RC, per_world))
+    np.testing.assert_array_equal(_np(task.geometry(q, pC, RC, one)), ref)
+    np.testing.assert_array_equal(_np(task.geometry(q, pC, RC, one[None])), ref)
+    for bad in (task.points, mx.zeros((n_obj, 512, 4)), mx.zeros((2, n_obj, 512, 3)), mx.zeros((n_obj + 1, 512, 3)),
+                mx.zeros((512,))):
+        with pytest.raises(ValueError):
+            task.geometry(q, pC, RC, bad)
+    q5, pC5, RC5 = pose(5)
+    with pytest.raises(ValueError):
+        task.geometry(q5, pC5, RC5, task.points)
+    x, mem, _, _ = _case(rng, n_obj)
+    with pytest.raises(ValueError):
+        task.actor_obs(x, mem, task.points)
+    # windows (B, k): one object per world, broadcast over the steps
+    qw, pCw, RCw = pose(n_obj, 4)
+    obj = mx.array(np.arange(n_obj, dtype=np.int32))
+    win = _np(task.geometry(qw, pCw, RCw, task.points[obj][:, None]))
+    assert win.shape == (n_obj, 4, 20, 3)
+    for j in range(4):
+        step = _np(task.geometry(qw[:, j], pCw[:, j], RCw[:, j], task.points[obj]))
+        np.testing.assert_allclose(win[:, j], step, atol=1e-6)
+
+
 # ------------------------------------------------------------------ world-frame invariance (Review Focus 1)
 def _rotated(s: dict, mem: dict, Q: np.ndarray) -> tuple[dict, dict]:
     """The scene and goal turned by Q about the world origin: wrist pose and velocities, the object's world pose and
@@ -475,7 +525,7 @@ def test_advance():
     lo, hi = _lo_hi()
     cmd = np.where(np.arange(n)[:, None] % 2 == 0, lo, hi)
     cmd[4:6] = (lo + hi) / 2  # interior: a plain increment
-    cmd[6] = lo + 0.01  # 1 cm short of the lower limit: clipped there
+    cmd[6] = lo + 0.01  # 0.01 rad above the lower limit: a full step down is clipped there
     a_q = np.where(np.arange(n)[:, None] % 2 == 0, -1.0, 1.0)
     a_q[4:6] = 0.5
     a_q[6] = -1.0

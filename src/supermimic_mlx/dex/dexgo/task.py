@@ -127,9 +127,11 @@ def unflatten_memory(x: mx.array) -> dict:
 
 def reset_memory(n: int) -> dict:
     """n fresh memories: zeros, identity goal rotations and a placeholder width (finite errors and kernel); the caller
-    sets each world's goal, width, task, object, anchor and command."""
+    sets each world's goal, width, task, object, anchor and command. Every key gets its own array, so writing one in
+    place (MLX item assignment) leaves the others alone."""
     mem = {k: mx.zeros((n,) + s) for k, s in MEM_DIMS.items()}
-    mem["G_R"] = mem["C_R"] = mx.broadcast_to(mx.eye(3), (n, 3, 3))
+    for k in ("G_R", "C_R"):
+        mem[k] = mx.tile(mx.eye(3), (n, 1, 1))
     mem["sigma"] = mx.full((n,), SIGMA_RESET)
     return mem
 
@@ -174,12 +176,16 @@ class DexGoTask:
         return P + mv3(Rb, self.link_ipos)
 
     def geometry(self, q: mx.array, pC: mx.array, RC: mx.array, points: mx.array) -> mx.array:
-        """(..., 20, 3): from each link's inertial centre to its nearest surface point, in the wrist frame. points:
-        the object's surface points in its own frame, (..., n_points, 3) or (n_points, 3); pC, RC its wrist-frame pose.
-        The nearest point is chosen without a gradient (in the object frame: argmin over i of |p_i|^2 - 2 l . p_i, l
-        the link there); the gradient flows through the chosen point (pC, RC) and the link (q)."""
+        """(..., 20, 3): from each link's inertial centre to its nearest surface point, in the wrist frame. pC, RC: the
+        object's wrist-frame pose. points: its surface points in its own frame, each world's own, task.points[obj]
+        (leading dims those of q or 1, e.g. (B, 1, n_points, 3) for windows (B, k)), or one object's (n_points, 3).
+        The whole table task.points raises ValueError: with as many worlds as objects it has the per-world shape and
+        would silently pair world i with object i. The nearest point is chosen without a gradient (in the object
+        frame: argmin over i of |p_i|^2 - 2 l . p_i, l the link there); the gradient flows through the chosen point
+        (pC, RC) and the link (q)."""
         L = self.link_points(q)
         lead = L.shape[:-2]
+        self._check_points(points, lead)
         pts = mx.broadcast_to(points, lead + tuple(points.shape[-2:]))
         rel = mx.stop_gradient(mv3(T(RC)[..., None, :, :], L - pC[..., None, :]))  # the links in the object frame
         ps = mx.stop_gradient(pts)
@@ -187,6 +193,15 @@ class DexGoTask:
         idx = mx.argmin(score, -1)  # (..., 20)
         near = mx.take_along_axis(pts, idx[..., None], axis=-2)  # (..., 20, 3), object frame
         return pC[..., None, :] + mv3(RC[..., None, :, :], near) - L
+
+    def _check_points(self, points: mx.array, lead: tuple) -> None:
+        if points is self.points:
+            raise ValueError("geometry takes each world's own points, task.points[obj], not the whole table")
+        shape = tuple(points.shape)
+        if len(shape) < 2 or shape[-1] != 3 or (len(shape) > 2 and (len(shape) != len(lead) + 2 or any(
+                p not in (1, n) for p, n in zip(shape[:-2], lead)))):  # fmt: skip
+            raise ValueError(f"points {shape}: expected one object's (n_points, 3) or each world's "
+                             f"{tuple(lead) + ('n_points', 3)} (leading dims equal or 1)")  # fmt: skip
 
     # -------------------------------------------------------------- observations
     @staticmethod
@@ -203,10 +218,10 @@ class DexGoTask:
 
     def actor_obs(self, x: mx.array, mem: dict, points: mx.array, key: mx.array | None = None,
                   geo: mx.array | None = None) -> mx.array:  # fmt: skip
-        """The policy observation (..., 141), OBS_SLICES. points: the world's object surface points (geometry());
-        key: draws the U(+-0.02) finger noise on q before every slice derived from q, None: noise-free. geo: the clean
-        geometry(q, pC, RC, points) of x when the caller has it (one kinematics pass per state serves the world model,
-        the critic and the head); used only without a key, since the noisy joints move the links."""
+        """The policy observation (..., 141), OBS_SLICES. points: each world's surface points, task.points[obj] (see
+        geometry()); key: draws the U(+-0.02) finger noise on q before every slice derived from q, None: noise-free.
+        geo: the clean geometry(q, pC, RC, points) of x when the caller has it (one kinematics pass per state serves
+        the world model, the critic and the head); used only without a key, since the noisy joints move the links."""
         u = rw.unpack(x)
         q = u["q"]
         if key is not None:
@@ -266,7 +281,9 @@ class DexGoTask:
         """The memory after a step with the action, its finger command cmd1 and the contacts reported with the
         post-step state (0/1 flags, bools or probabilities): cmd = cmd1, a2 = a1, a1 = action, contact, no_contact =
         (nc + 1) prod(1 - contact) (with flags: 0 after any contact, else nc + 1), age + 1. The goal fields
-        (GOAL_FIELDS) are untouched."""
+        (GOAL_FIELDS) are untouched. The result shares arrays with mem (the goal fields; its a2 is mem's a1) and with
+        the arguments (cmd1, action): to change a key, give it a new array rather than writing into it in place (MLX
+        item assignment changes the array every alias holds), or copy it first."""
         c = contact.astype(mem["no_contact"].dtype)
         out = dict(mem)
         out.update(cmd=cmd1, a2=mem["a1"], a1=action, contact=c,
