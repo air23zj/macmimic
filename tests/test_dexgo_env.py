@@ -351,6 +351,24 @@ def test_pulse_acts_for_one_step():
     assert seen > 0
 
 
+def test_no_stale_pulse_after_randomize_off():
+    """Turning randomize off stops pulses at the next step, on every world, reset or not: the pulse drawn while
+    randomizing does not persist (the falling object accelerates at g alone)."""
+    env = E.DexGoEnv(8, OBJ, seed=2, nthread=1, randomize=True)
+    _reset(env, np.arange(8), (1.0, 0.0, 0.0, 0.0), object_ids=np.arange(8) % 4)
+    for _ in range(20):
+        s = env.step(np.zeros((8, 26)))
+        if np.any(s["pulse"] != 0.0):
+            break
+    assert np.any(s["pulse"] != 0.0)
+    env.randomize = False
+    s0 = s
+    s = env.step(np.zeros((8, 26)))
+    assert np.all(s["pulse"] == 0.0)
+    dv = s["object_vel"][:, :3] - s0["object_vel"][:, :3]
+    assert np.abs(dv - np.array([0.0, 0.0, -9.81]) * 0.05).max() < 1e-6
+
+
 def test_seed_determinism():
     def run(seed):
         env = E.DexGoEnv(8, OBJ, seed=seed, nthread=2, randomize=True)

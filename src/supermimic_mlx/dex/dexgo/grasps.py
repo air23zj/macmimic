@@ -51,12 +51,17 @@ a stable grasp at the stored pose; an end-heavy object pinched far from its cent
 hanging and fails (a); a slow slip that continues past the settle fails (b), which takes the max deviation over the
 whole 1.2 s shake-and-hold window, not its end state.
 
-Library files: one npz per object, <dir>/<oid:03d>.npz, a directory per split.
+Library files: one npz per object, <dir>/<oid:03d>.npz, a directory per split; each carries its split and object
+fingerprint (load_library checks them against given objects) and, per grasp, the nominal axial / azimuth and the
+measured axial_meas / roll_meas (grasp_coords).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import functools
+import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -125,7 +130,9 @@ class Candidate:
 @dataclass(frozen=True, eq=False)
 class Grasp:
     """A checked grasp: the settled object pose in the wrist frame (C*) and finger joints (q*); finger_cmd, the finger
-    position targets that held it (q* plus the PD squeeze)."""
+    position targets that held it (q* plus the PD squeeze). axial / azimuth are the candidate's nominal grid values
+    (the sign of axial says which way round the object is held: end_side); axial_meas / roll_meas are measured from
+    object_in_wrist (grasp_coords): the settle and the seeded tilt move the grasp along and round the object."""
 
     oid: int
     type: str  # "pinch" | "envelop"
@@ -135,6 +142,8 @@ class Grasp:
     object_in_wrist: np.ndarray  # (7,)
     finger_q: np.ndarray  # (20,)
     finger_cmd: np.ndarray | None = None  # (20,)
+    axial_meas: float | None = None  # m
+    roll_meas: float | None = None  # deg, in [0, 360)
 
 
 def _q(thumb, index, middle, ring, little) -> np.ndarray:
@@ -482,20 +491,80 @@ def _rules(kinds: np.ndarray, contact: np.ndarray) -> np.ndarray:
     return out
 
 
+def grasps_from(cands: list[Candidate], result: dict[str, np.ndarray]) -> list[Grasp]:
+    """The accepted candidates of a run_check result as grasps (their settled state before the shake), with their
+    measured coordinates."""
+    out = []
+    for i, c in enumerate(cands):
+        if result["accepted"][i]:
+            oiw = result["object_in_wrist"][i].copy()
+            axial, roll = grasp_coords(c.family, oiw)
+            out.append(Grasp(c.oid, PRESHAPES[c.family].type, c.family, c.axial, c.azimuth, oiw,
+                             result["finger_q"][i].copy(), result["finger_cmd"][i].copy(), axial, roll))  # fmt: skip
+    return out
+
+
 def check(env: E.DexGoEnv, p: ObjectParams, cands: list[Candidate]) -> list[Grasp]:
     """The accepted candidates as grasps (their settled state before the shake)."""
-    r = run_check(env, p, cands)
-    return [
-        Grasp(c.oid, PRESHAPES[c.family].type, c.family, c.axial, c.azimuth, r["object_in_wrist"][i].copy(),
-              r["finger_q"][i].copy(), r["finger_cmd"][i].copy())
-        for i, c in enumerate(cands) if r["accepted"][i]
-    ]  # fmt: skip
+    return grasps_from(cands, run_check(env, p, cands))
+
+
+# ------------------------------------------------------------------ measured grasp coordinates
+@functools.cache
+def _reference_point(family: str) -> np.ndarray:
+    """The family's grasp point in the wrist frame: enveloping, pre.point on the palm mesh's bounding-box face;
+    pinches, the thumb / finger midpoint halfway along the closing path."""
+    pre = PRESHAPES[family]
+    if pre.type == "envelop":
+        n, off, _, _, _ = _palm_face()
+        g = pre.point.copy()
+        g[1] = (off - n[0] * g[0] - n[2] * g[2]) / n[1]
+        return g
+    thumb, fingers = _closing_path(family)
+    k = len(thumb) // 2
+    return 0.5 * (thumb[k] + fingers[k])
+
+
+def grasp_coords(family: str, object_in_wrist: np.ndarray) -> tuple[float, float]:
+    """(axial m, roll deg in [0, 360)) of a grasp, measured from its object pose in the wrist frame: axial, where the
+    object's long axis crosses the plane through the family's grasp point across the family's axis (hand x), in the
+    object's frame; roll, the azimuth of the side of the object facing the family's ref direction (the palm), as
+    candidates() defines the azimuth. A candidate with no tilt measures its own axial (to the mm the placement moves
+    the axis point off that plane) and azimuth."""
+    pre = PRESHAPES[family]
+    oiw = np.asarray(object_in_wrist, np.float64)
+    R = nprot.quat_to_mat(oiw[3:] / np.linalg.norm(oiw[3:]))
+    t, ez = oiw[:3], R[:, 2]
+    a = pre.axis / np.linalg.norm(pre.axis)
+    axial = float((_reference_point(family) - t) @ a / (ez @ a))
+    u = R.T @ pre.ref
+    roll = float(np.degrees(np.arctan2(u[1], u[0])) % 360.0)
+    return axial, roll
+
+
+def object_fingerprint(p: ObjectParams) -> str:
+    """A short hash of every ObjectParams field: library files carry it so a grasp is never paired with the wrong
+    object (train and test oids overlap)."""
+    return hashlib.sha256(json.dumps(dataclasses.asdict(p), sort_keys=True).encode()).hexdigest()[:16]
 
 
 # ------------------------------------------------------------------ library
-def save_library(path: str | Path, grasps: list[Grasp]) -> None:
-    """Write grasps of one split as exactly the library in <path>: one npz per object (<path>/<oid:03d>.npz); object
-    files already there are removed first, so the directory never mixes in objects from an earlier run."""
+def _measured(g: Grasp) -> tuple[float, float]:
+    return (g.axial_meas, g.roll_meas) if g.axial_meas is not None else grasp_coords(g.family, g.object_in_wrist)
+
+
+def save_library(path: str | Path, grasps: list[Grasp], objects: list[ObjectParams]) -> None:
+    """Write grasps of one split as exactly the library in <path>: one npz per object (<path>/<oid:03d>.npz) with its
+    split and object fingerprint, the nominal axial / azimuth and the measured axial_meas / roll_meas; object files
+    already there are removed first, so the directory never mixes in objects from an earlier run. objects: the split's
+    objects (every grasp's oid among them)."""
+    splits = {o.split for o in objects}
+    if len(splits) != 1:
+        raise ValueError(f"save_library takes the objects of one split, got splits {sorted(splits)}")
+    by_obj = {o.oid: o for o in objects}
+    missing = sorted({g.oid for g in grasps} - set(by_obj))
+    if missing:
+        raise ValueError(f"grasps of oids {missing} have no object among the given ones")
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     for f in path.glob("[0-9][0-9][0-9].npz"):
@@ -505,25 +574,45 @@ def save_library(path: str | Path, grasps: list[Grasp]) -> None:
         by_oid.setdefault(g.oid, []).append(g)
     for oid, gs in by_oid.items():
         cmd = [g.finger_cmd if g.finger_cmd is not None else np.full(20, np.nan) for g in gs]
-        np.savez(path / f"{oid:03d}.npz", type=np.array([g.type for g in gs]), family=np.array([g.family for g in gs]),
+        meas = np.array([_measured(g) for g in gs])
+        np.savez(path / f"{oid:03d}.npz", split=np.array(by_obj[oid].split), oid=np.array(oid),
+                 fingerprint=np.array(object_fingerprint(by_obj[oid])),
+                 type=np.array([g.type for g in gs]), family=np.array([g.family for g in gs]),
                  axial=np.array([g.axial for g in gs]), azimuth=np.array([g.azimuth for g in gs]),
+                 axial_meas=meas[:, 0], roll_meas=meas[:, 1],
                  object_in_wrist=np.stack([g.object_in_wrist for g in gs]),
                  finger_q=np.stack([g.finger_q for g in gs]), finger_cmd=np.stack(cmd))  # fmt: skip
 
 
-def load_library(path: str | Path) -> dict[int, list[Grasp]]:
-    """{oid: grasps} from a directory written by save_library."""
+def load_library(path: str | Path, objects: list[ObjectParams] | None = None) -> dict[int, list[Grasp]]:
+    """{oid: grasps} from a directory written by save_library. With objects, every file's split and object
+    fingerprint must match the object of that (split, oid) among them, or ValueError (a train file against test
+    objects, an object whose parameters changed, a file without identity). Files without measured coordinates get
+    them computed (grasp_coords)."""
+    by_key = {(o.split, o.oid): o for o in (objects or [])}
     out = {}
     for f in sorted(Path(path).glob("[0-9][0-9][0-9].npz")):
         z = np.load(f)
         oid = int(f.stem)
-        cmd = z["finger_cmd"] if "finger_cmd" in z else np.full((len(z["axial"]), 20), np.nan)
-        out[oid] = [
-            Grasp(oid, str(z["type"][i]), str(z["family"][i]), float(z["axial"][i]), float(z["azimuth"][i]),
-                  z["object_in_wrist"][i].copy(), z["finger_q"][i].copy(),
-                  None if np.isnan(cmd[i]).all() else cmd[i].copy())
-            for i in range(len(z["axial"]))
-        ]  # fmt: skip
+        if objects is not None:
+            if "split" not in z or "fingerprint" not in z:
+                raise ValueError(f"{f}: no split / object fingerprint to check against the given objects")
+            key = (str(z["split"]), oid)
+            if key not in by_key:
+                raise ValueError(f"{f}: object {key} is not among the given objects")
+            if str(z["fingerprint"]) != object_fingerprint(by_key[key]):
+                raise ValueError(f"{f}: object {key} differs from the one the library was generated for")
+        n = len(z["axial"])
+        cmd = z["finger_cmd"] if "finger_cmd" in z else np.full((n, 20), np.nan)
+        gs = []
+        for i in range(n):
+            fam, oiw = str(z["family"][i]), z["object_in_wrist"][i].copy()
+            stored = "axial_meas" in z
+            meas = (float(z["axial_meas"][i]), float(z["roll_meas"][i])) if stored else grasp_coords(fam, oiw)
+            c = None if np.isnan(cmd[i]).all() else cmd[i].copy()
+            gs.append(Grasp(oid, str(z["type"][i]), fam, float(z["axial"][i]), float(z["azimuth"][i]), oiw,
+                            z["finger_q"][i].copy(), c, *meas))  # fmt: skip
+        out[oid] = gs
     return out
 
 
@@ -533,40 +622,64 @@ def end_side(axial: float | np.ndarray) -> np.ndarray:
     return np.where(np.asarray(axial) >= 0.0, 1, -1)
 
 
-def _pairs(library: dict[int, list[Grasp]], max_axial: float, same_end: bool) -> dict[str, float]:
-    rot, fin, nearest = [], [], []
+FINGERS = ("thumb", "index", "middle", "ring", "little")
+ROLL_BINS = ((0.0, 15.0), (15.0, 45.0), (45.0, 90.0), (90.0, 180.0))  # |roll difference|, deg
+
+
+def _coords(g: Grasp) -> tuple[float, float]:
+    """Measured (axial, roll) where stored, else the nominal grid values."""
+    return (g.axial_meas, g.roll_meas) if g.axial_meas is not None else (g.axial, g.azimuth)
+
+
+def _pairs(library: dict[int, list[Grasp]], max_axial: float, same_end: bool) -> dict:
+    rot, fin, per_finger, droll, nearest = [], [], [], [], []
     for gs in library.values():
         P = [g for g in gs if g.type == "pinch"]
         V = [g for g in gs if g.type == "envelop"]
         if not P or not V:
             continue
-        ap, av = np.array([g.axial for g in P]), np.array([g.axial for g in V])
-        near = np.abs(ap[:, None] - av[None, :]) <= max_axial + 1e-9
+        cp, cv = np.array([_coords(g) for g in P]), np.array([_coords(g) for g in V])
+        near = np.abs(cp[:, None, 0] - cv[None, :, 0]) <= max_axial + 1e-9
         if same_end:
-            near &= end_side(ap)[:, None] == end_side(av)[None, :]
+            near &= end_side([g.axial for g in P])[:, None] == end_side([g.axial for g in V])[None, :]
         if not near.any():
             continue
         qp, qv = np.stack([g.object_in_wrist[3:] for g in P]), np.stack([g.object_in_wrist[3:] for g in V])
         qp, qv = qp / np.linalg.norm(qp, axis=1, keepdims=True), qv / np.linalg.norm(qv, axis=1, keepdims=True)
         r = np.degrees(2.0 * np.arccos(np.clip(np.abs(qp @ qv.T), 0.0, 1.0)))
         fp, fv = np.stack([g.finger_q for g in P]), np.stack([g.finger_q for g in V])
-        f = np.degrees(np.abs(fp[:, None, :] - fv[None, :, :]).mean(-1))
+        d = np.degrees(np.abs(fp[:, None, :] - fv[None, :, :]))  # (P, V, 20)
+        dr = np.abs((cp[:, None, 1] - cv[None, :, 1] + 180.0) % 360.0 - 180.0)
         rot.append(r[near])
-        fin.append(f[near])
+        fin.append(d.mean(-1)[near])
+        per_finger.append(d.reshape(*d.shape[:2], 5, 4).mean(-1)[near])
+        droll.append(dr[near])
         nearest.append(np.where(near, r, np.inf).min(1)[near.any(1)])
     if not rot:
         return {"pairs": 0}
-    rot, fin, nearest = np.concatenate(rot), np.concatenate(fin), np.concatenate(nearest)
+    rot, fin, droll, nearest = map(np.concatenate, (rot, fin, droll, nearest))
+    per_finger = np.concatenate(per_finger)
+    by_roll = {}
+    for lo, hi in ROLL_BINS:
+        sel = (droll >= lo) & ((droll < hi) if hi < 180.0 else (droll <= hi))
+        mean = float(rot[sel].mean()) if sel.any() else None
+        by_roll[f"{lo:.0f}-{hi:.0f}"] = {"pairs": int(sel.sum()), "rotation_mean": mean}
     return {"pairs": int(len(rot)), "rotation_mean": float(rot.mean()), "rotation_max": float(rot.max()),
             "finger_mean": float(fin.mean()), "finger_max": float(fin.max()),
-            "rotation_nearest_mean": float(nearest.mean())}  # fmt: skip
+            "rotation_nearest_mean": float(nearest.mean()),
+            "finger_mean_per_finger": dict(zip(FINGERS, per_finger.mean(0).tolist())),
+            "rotation_by_roll_difference": by_roll}  # fmt: skip
 
 
 def pair_stats(library: dict[int, list[Grasp]], max_axial: float = PAIR_AXIAL) -> dict:
-    """Grasp-type-change difficulty over the (pinch, envelop) pairs of each object near the same end: grasp points at
-    most max_axial apart and on the same side of the object's centre (end_side), so both hold the object the same way
-    round. Object-to-hand rotation (deg, the angle between their object_in_wrist orientations) and finger change (deg,
-    the mean |difference| over the 20 finger joints), mean and max over the pairs; rotation_nearest_mean: the mean over
-    pinch grasps of the smallest rotation to any partner (the easiest change from each pinch). "any_end": the same
-    statistics without the same-end condition (pairs straddling the centre are held end-reversed, ~180 deg apart)."""
+    """Grasp-type-change difficulty over the (pinch, envelop) pairs of each object near the same end: grasp points
+    (measured axial, grasp_coords; the nominal value where none is stored) at most max_axial apart and on the same side
+    of the object's centre (end_side of the nominal axial), so both hold the object the same way round. Object-to-hand
+    rotation (deg, the angle between their object_in_wrist orientations) and finger change (deg, the mean |difference|
+    over the 20 finger joints), mean and max over the pairs; rotation_nearest_mean: the mean over pinch grasps of the
+    smallest rotation to any partner (the easiest change from each pinch); finger_mean_per_finger: the mean change of
+    each finger's four joints; rotation_by_roll_difference: pair count and mean rotation binned by the |difference| of
+    the two grasps' rolls about the long axis (both families hold the long axis along hand x, so the rotation of a pair
+    is mostly that roll difference). "any_end": the same statistics without the same-end condition (pairs straddling
+    the centre are held end-reversed, ~180 deg apart)."""
     return {**_pairs(library, max_axial, True), "any_end": _pairs(library, max_axial, False)}

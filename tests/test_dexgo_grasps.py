@@ -130,9 +130,11 @@ def test_envelop_seats_then_holds():
     assert r["accepted"].all() and np.array_equal(r["accepted"], _rule(r))
 
 
-def _grasp(oid, kind, axial, quat, q, cmd=None):
+def _grasp(oid, kind, axial, quat, q, cmd=None, roll=None, axial_meas=None):
+    """A synthetic grasp; measured coordinates only when roll is given (else pair_stats uses the nominal ones)."""
     return G.Grasp(oid, kind, "pinch_across" if kind == "pinch" else "envelop_wrap", axial, 15.0,
-                   np.r_[0.01, 0.02, 0.03, quat], np.full(20, q, np.float64), cmd)  # fmt: skip
+                   np.r_[0.01, 0.02, 0.03, quat], np.full(20, q, np.float64), cmd,
+                   None if roll is None else (axial if axial_meas is None else axial_meas), roll)  # fmt: skip
 
 
 def _axis_quat(axis, deg):
@@ -140,37 +142,87 @@ def _axis_quat(axis, deg):
     return np.r_[np.cos(a / 2), np.sin(a / 2) * np.asarray(axis, np.float64) / np.linalg.norm(axis)]
 
 
+def test_grasp_coords():
+    """Measured coordinates: an untilted candidate measures its own axial (to the 1-2 mm its placement moves the axis
+    point off the family's reference plane) and exactly its azimuth; the same pose rolled a further 20 deg about the
+    object's long axis and slid 1.2 cm along it reports exactly that extra roll and shift."""
+    for fam, pre in G.PRESHAPES.items():
+        for axial, az in ((0.03, 30.0), (-0.05, 300.0), (0.0, 0.0)):
+            R = G.object_rotation(pre, axial, az, np.zeros(3))
+            pos = (G._envelop_pose if pre.type == "envelop" else G._pinch_pose)(pre, ROD20, axial, R)
+            a0, r0 = G.grasp_coords(fam, np.r_[pos, nprot.mat_to_quat(R)])
+            assert abs(a0 - axial) < 0.002, (fam, axial, a0)
+            assert abs((r0 - az + 180.0) % 360.0 - 180.0) < 1e-9
+            R2 = R @ G._rotz(-np.deg2rad(20.0))  # roll about the object's own axis: azimuth + 20 deg
+            pos2 = pos - 0.012 * R[:, 2]  # the object 1.2 cm back along its axis: the grasp 1.2 cm further along it
+            a1, r1 = G.grasp_coords(fam, np.r_[pos2, nprot.mat_to_quat(R2)])
+            assert a1 == pytest.approx(a0 + 0.012, abs=1e-9)
+            assert (r1 - r0 - 20.0 + 180.0) % 360.0 - 180.0 == pytest.approx(0.0, abs=1e-9)
+    # the seeded tilt about hand x is itself a roll: tilted candidates measure their azimuth +- 5 deg
+    c = G.candidates(ROD20, "envelop_wrap")
+    d = np.array([(G.grasp_coords(x.family, x.object_in_wrist)[1] - x.azimuth + 180.0) % 360.0 - 180.0 for x in c])
+    assert np.abs(d).max() <= 5.0 + 1e-6 and np.abs(d).max() > 3.0
+
+
 def test_library_roundtrip(tmp_path):
+    """save_library writes split, object fingerprint, nominal and measured coordinates; load_library returns them,
+    checks the files' identity against given objects (a train file read against test objects raises, as does a changed
+    object or a file without identity) and computes measured coordinates for files that lack them; a second save is the
+    whole library."""
+    objs = [dataclasses.replace(ROD20, oid=3, split="train"), dataclasses.replace(LIGHT, oid=7, split="train")]
     rng = np.random.default_rng(0)
     grasps = []
     for oid in (3, 7):
         for i in range(5):
             q = rng.normal(size=4)
-            grasps.append(G.Grasp(oid, G.TYPES[i % 2], list(G.PRESHAPES)[i % len(G.PRESHAPES)], float(rng.uniform(-0.1, 0.1)),
-                                  float(15 * i), np.r_[rng.normal(size=3), q / np.linalg.norm(q)], rng.normal(size=20),
-                                  None if i == 4 else rng.normal(size=20)))  # fmt: skip
-    G.save_library(tmp_path / "train", grasps)
-    lib = G.load_library(tmp_path / "train")
-    assert sorted(lib) == [3, 7]
-    for oid in (3, 7):
-        want = [g for g in grasps if g.oid == oid]
-        assert len(lib[oid]) == len(want)
-        for a, b in zip(lib[oid], want):
-            assert (a.oid, a.type, a.family, a.axial, a.azimuth) == (b.oid, b.type, b.family, b.axial, b.azimuth)
-            assert np.array_equal(a.object_in_wrist, b.object_in_wrist) and np.array_equal(a.finger_q, b.finger_q)
-            assert (a.finger_cmd is None) == (b.finger_cmd is None)
-            if b.finger_cmd is not None:
-                assert np.array_equal(a.finger_cmd, b.finger_cmd)
+            fam = list(G.PRESHAPES)[i % len(G.PRESHAPES)]
+            grasps.append(G.Grasp(oid, G.TYPES[i % 2], fam, float(rng.uniform(-0.1, 0.1)), float(15 * i),
+                                  np.r_[rng.normal(size=3), q / np.linalg.norm(q)], rng.normal(size=20),
+                                  None if i == 4 else rng.normal(size=20), float(rng.uniform(-0.1, 0.1)),
+                                  float(rng.uniform(0, 360))))  # fmt: skip
+    G.save_library(tmp_path / "train", grasps, objs)
+    for lib in (G.load_library(tmp_path / "train"), G.load_library(tmp_path / "train", objs + [HEX])):
+        assert sorted(lib) == [3, 7]
+        for oid in (3, 7):
+            want = [g for g in grasps if g.oid == oid]
+            assert len(lib[oid]) == len(want)
+            for a, b in zip(lib[oid], want):
+                assert (a.oid, a.type, a.family, a.axial, a.azimuth) == (b.oid, b.type, b.family, b.axial, b.azimuth)
+                assert (a.axial_meas, a.roll_meas) == (b.axial_meas, b.roll_meas)
+                assert np.array_equal(a.object_in_wrist, b.object_in_wrist) and np.array_equal(a.finger_q, b.finger_q)
+                assert (a.finger_cmd is None) == (b.finger_cmd is None)
+                if b.finger_cmd is not None:
+                    assert np.array_equal(a.finger_cmd, b.finger_cmd)
+    z = np.load(tmp_path / "train" / "003.npz")
+    assert str(z["split"]) == "train" and str(z["fingerprint"]) == G.object_fingerprint(objs[0])
+    test_objs = [dataclasses.replace(o, split="test") for o in objs]
+    with pytest.raises(ValueError, match="not among"):
+        G.load_library(tmp_path / "train", test_objs)  # same oids, the other split
+    with pytest.raises(ValueError, match="differs"):
+        G.load_library(tmp_path / "train", [dataclasses.replace(objs[0], mass=0.21), objs[1]])
+    with pytest.raises(ValueError, match="one split"):
+        G.save_library(tmp_path / "mixed", grasps, objs + test_objs)
+    # an older file without identity or measured coordinates: loads, measures, and fails an identity check
+    old = tmp_path / "old"
+    old.mkdir()
+    g = G.candidates(ROD20, "envelop_wrap")[5]
+    np.savez(old / "003.npz", type=np.array(["envelop"]), family=np.array(["envelop_wrap"]),
+             axial=np.array([g.axial]), azimuth=np.array([g.azimuth]), object_in_wrist=g.object_in_wrist[None],
+             finger_q=np.zeros((1, 20)))  # fmt: skip
+    (h,) = G.load_library(old)[3]
+    assert (h.axial_meas, h.roll_meas) == G.grasp_coords("envelop_wrap", g.object_in_wrist)
+    with pytest.raises(ValueError, match="no split"):
+        G.load_library(old, objs)
     # a second save is the whole library: object 3's file from the first one is gone
-    G.save_library(tmp_path / "train", [g for g in grasps if g.oid == 7])
+    G.save_library(tmp_path / "train", [g for g in grasps if g.oid == 7], objs)
     assert sorted(G.load_library(tmp_path / "train")) == [7]
 
 
 def test_pair_stats():
-    """Pairs are pinch / envelop grasps of an object at most 3 cm apart along the axis and, for the gate, on the same side
-    of its centre (held the same way round; axial 0 counts as the +z side): rotation (deg) between their object poses in
-    the wrist frame, finger change = mean |dq| over the 20 joints (deg). "any_end" drops the same-side condition: a
-    pinch at 0.0 and an envelop at -0.01 straddle the centre and pair only there."""
+    """Pairs are pinch / envelop grasps of an object at most 3 cm apart along the axis and, for the gate, on the same
+    side of its centre (held the same way round; axial 0 counts as the +z side): rotation (deg) between their object
+    poses in the wrist frame, finger change = mean |dq| over the 20 joints (deg), also per finger. "any_end" drops the
+    same-side condition: a pinch at 0.0 and an envelop at -0.01 straddle the centre and pair only there."""
     ident = np.array([1.0, 0.0, 0.0, 0.0])
     lib = {
         0: [_grasp(0, "pinch", 0.0, ident, 0.0),
@@ -185,7 +237,9 @@ def test_pair_stats():
     assert s["pairs"] == 2
     assert s["rotation_mean"] == pytest.approx(60.0) and s["rotation_max"] == pytest.approx(90.0)
     assert s["finger_mean"] == pytest.approx(np.degrees(0.25)) and s["finger_max"] == pytest.approx(np.degrees(0.5))
+    assert s["finger_mean_per_finger"] == pytest.approx(dict.fromkeys(G.FINGERS, np.degrees(0.25)))
     assert s["rotation_nearest_mean"] == pytest.approx(60.0)
+    assert s["rotation_by_roll_difference"]["0-15"] == {"pairs": 2, "rotation_mean": pytest.approx(60.0)}  # azimuth 15
     a = s["any_end"]
     assert a["pairs"] == 3
     assert a["rotation_mean"] == pytest.approx((90.0 + 170.0 + 30.0) / 3) and a["rotation_max"] == pytest.approx(170.0)
@@ -193,3 +247,23 @@ def test_pair_stats():
     assert a["rotation_nearest_mean"] == pytest.approx((90.0 + 30.0) / 2)
     assert np.array_equal(G.end_side([-0.01, 0.0, 0.01]), [-1, 1, 1])
     assert G.pair_stats({1: lib[1]}) == {"pairs": 0, "any_end": {"pairs": 0}}
+
+
+def test_pair_stats_measured_coords():
+    """With measured coordinates stored, pairs use them: a grasp whose nominal axial is 1 cm from its partner but whose
+    measured axial moved 4 cm away no longer pairs; rotation is binned by the |difference| of the measured rolls; the
+    finger change is per finger (only the thumb moved here)."""
+    ident = np.array([1.0, 0.0, 0.0, 0.0])
+    p = _grasp(0, "pinch", 0.02, ident, 0.0, roll=10.0)
+    q_v = np.zeros(20)
+    q_v[:4] = 0.4
+    near = G.Grasp(0, "envelop", "envelop_wrap", 0.03, 15.0, np.r_[0.0, 0.0, 0.0, _axis_quat([0, 0, 1], 100.0)], q_v,
+                   None, 0.03, 100.0)  # fmt: skip
+    far = G.Grasp(0, "envelop", "envelop_wrap", 0.03, 15.0, np.r_[0.0, 0.0, 0.0, _axis_quat([0, 0, 1], 20.0)], q_v,
+                  None, 0.07, 20.0)  # nominally 1 cm away, measured 5 cm  # fmt: skip
+    s = G.pair_stats({0: [p, near, far]})
+    assert s["pairs"] == 1 and s["rotation_mean"] == pytest.approx(100.0)
+    bins = s["rotation_by_roll_difference"]
+    assert bins["45-90"]["pairs"] == 0 and bins["90-180"] == {"pairs": 1, "rotation_mean": pytest.approx(100.0)}
+    assert s["finger_mean_per_finger"]["thumb"] == pytest.approx(np.degrees(0.4))
+    assert s["finger_mean_per_finger"]["index"] == 0.0

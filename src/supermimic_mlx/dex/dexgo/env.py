@@ -234,6 +234,8 @@ class DexGoEnv:
             on = self.rng.random(self.N) < PULSE_PROB
             std = PULSE_STD_PER_KG * self._ctx[:, 0]
             self.pulse = self.rng.standard_normal((self.N, 3)) * (std * on)[:, None]
+        else:  # no pulses: also none left over from steps taken while randomize was on
+            self.pulse = np.zeros((self.N, 3))
         self.xfrc[:, ix.object_body, :3] = self.pulse
         self.batch.step(nstep=self.decimation)
         self.xfrc[:, ix.object_body, :3] = 0.0  # the pulse ends with the step (also for direct batch.step calls)
