@@ -212,6 +212,7 @@ def test_relocation():
     dist, ang, z = [], [], []
     for _ in range(4000):
         p, R = s.relocate(G0_p, G0_R, "L", rng)
+        assert np.linalg.norm(p - CENTRE) <= GO.L_MAX_FROM_CENTRE
         dist.append(np.linalg.norm(p - G0_p))
         ang.append(np.degrees(GO.rotation_angle(G0_R, R)))
         z.append(p[2])
@@ -220,13 +221,43 @@ def test_relocation():
     assert dist.max() <= 0.6 + 1e-12 and ang.max() <= 120 + 1e-6
     assert abs(dist.mean() - 0.30) <= 0.02 and abs(ang.mean() - 60) <= 3
     assert z.min() >= GO.MIN_OBJECT_Z
-    # from below the floor every direction fails: after 100 tries u_z is flipped up
-    p, _ = s.relocate(np.array([0.0, 0.0, -1.0]), G0_R, "TL", rng)
-    assert p[2] >= -1.0
+    # from outside the bounds every direction may fail: after 100 tries the point is pulled towards the centre
+    for far in ([0.0, 0.0, -1.0], [3.0, 0.0, 1.0], [0.0, 0.9, 0.2]):
+        p, _ = s.relocate(np.array(far), G0_R, "TL", rng)
+        assert p[2] >= GO.MIN_OBJECT_Z and np.linalg.norm(p - CENTRE) <= GO.L_MAX_FROM_CENTRE, far
     for task in GO.TASKS:
         if "L" not in task:
             p, R = s.relocate(G0_p, G0_R, task, rng)
             assert p.tobytes() == G0_p.tobytes() and R.tobytes() == G0_R.tobytes()
+
+
+def test_chained_relocation_bounded():
+    """Ruling T4P2-e: 40 chained L goals from the centre (each from the previous G*) stay within 0.8 m of the
+    workspace centre and above z 0.35 m, the step still U(0, 0.6) m, the walk not collapsed onto the centre."""
+    s, rng = _sampler(), np.random.default_rng(18)
+    steps, far = [], []
+    for _ in range(100):
+        e = s.episode(0, "L", rng)
+        p, R = e.G_p, e.G_R
+        for _ in range(40):
+            q, R = s.relocate(p, R, "L", rng)
+            assert q[2] >= GO.MIN_OBJECT_Z and np.linalg.norm(q - CENTRE) <= GO.L_MAX_FROM_CENTRE
+            steps.append(np.linalg.norm(q - p))
+            far.append(np.linalg.norm(q - CENTRE))
+            p = q
+    assert abs(np.mean(steps) - 0.30) <= 0.02 and max(steps) <= 0.6 + 1e-12
+    assert np.percentile(far, 90) > 0.6
+
+
+def test_tables_read_only():
+    """has_target() and reach() hand out views of the precomputed tables: an in-place write raises."""
+    s = _sampler()
+    ok, r = s.has_target(0, "T"), s.reach(0, "T")
+    with pytest.raises(ValueError):
+        ok &= False
+    with pytest.raises(ValueError):
+        r[0] = 1.0
+    assert s.has_target(0, "T").any() and s.reach(0, "T").max() > 0
 
 
 def test_same_end_side():

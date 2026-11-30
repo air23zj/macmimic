@@ -33,8 +33,11 @@ reach, the farthest eligible target, so that long slides are not starved. What g
 library's axial coverage (goal_report shows it).
 
 Relocation (L): G* = (p0 + d u, exp(theta k) R0), d ~ U(0, 0.6 m), u uniform on the sphere, theta ~ U(0, 120 deg), k a
-uniform axis; u is redrawn while the object centre would end below MIN_OBJECT_Z (at most 100 tries, then u_z is
-flipped to |u_z|). Without L, G* = G0 exactly.
+uniform axis; u is redrawn while the object centre would end below MIN_OBJECT_Z or more than L_MAX_FROM_CENTRE from the
+workspace centre (ruling T4P2-e: chained L goals would otherwise random-walk away, 36 % beyond 1.5 m after 20, and an
+episode past 3 m is discarded as unstable). The direction towards the centre always satisfies both from a p0 that
+does, so d stays U(0, 0.6); after RELOCATE_TRIES draws (or from a p0 outside the bounds) the point is pulled towards
+the centre until it satisfies them. Without L, G* = G0 exactly.
 
 Run as ``python -m supermimic_mlx.dex.dexgo.goals --library data/dexgo/grasps --split train --samples 200`` for the
 goal report: the realized ranges per task (T, R, L against the paper's; for G the object-to-hand rotation and finger
@@ -68,6 +71,7 @@ G_AXIAL = PAIR_AXIAL  # m (0.03), |d axial| of G without T: "near the same end"
 L_DIST = (0.0, 0.6)  # m
 L_ANGLE = (0.0, 120.0)  # deg
 MIN_OBJECT_Z = 0.35  # m, the lowest object centre an L target may have
+L_MAX_FROM_CENTRE = 0.8  # m, the farthest an L target's object centre may be from the workspace centre (T4P2-e)
 TIE = 0.25  # score margin of the uniform draw among the best targets
 EPS = 1e-6
 SCORE_AXIAL = 0.01  # m, the score's axial scale (one grid step)
@@ -111,6 +115,26 @@ def _unit_vector(rng: np.random.Generator) -> np.ndarray:
 def rotation_angle(Ra: np.ndarray, Rb: np.ndarray) -> np.ndarray:
     """Angle (rad) between rotations (..., 3, 3), from the quaternion (stable near 0 and pi)."""
     return np.linalg.norm(nprot.so3_log(np.swapaxes(Ra, -1, -2) @ Rb), axis=-1)
+
+
+_CENTRE = np.asarray(sc.WORKSPACE_CENTRE, np.float64)
+
+
+def _in_bounds(p: np.ndarray) -> bool:
+    """An L target's object centre: at or above MIN_OBJECT_Z and within L_MAX_FROM_CENTRE of the workspace centre."""
+    return bool(p[2] >= MIN_OBJECT_Z and np.linalg.norm(p - _CENTRE) <= L_MAX_FROM_CENTRE)
+
+
+def _towards_centre(p: np.ndarray) -> np.ndarray:
+    """p pulled along the line to the workspace centre just far enough to be in bounds (the centre itself is)."""
+    v = p - _CENTRE
+    s = 1.0
+    n = np.linalg.norm(v)
+    if n > L_MAX_FROM_CENTRE:
+        s = L_MAX_FROM_CENTRE / n
+    if v[2] * s < MIN_OBJECT_Z - _CENTRE[2]:  # below the floor bound: v[2] < 0 here
+        s = (MIN_OBJECT_Z - _CENTRE[2]) / v[2]
+    return _CENTRE + (1.0 - 1e-9) * s * v
 
 
 @dataclass(frozen=True, eq=False)
@@ -196,13 +220,15 @@ _RTG = [(r, t, g) for r in (False, True) for t in (False, True) for g in (False,
 
 
 class GoalSampler:
-    """Goals for the 15 tasks from a grasp library ({oid: grasps}, as grasps.load_library returns it) for the given
-    objects (obj below is the index into objects). Draws only goals the object's library makes feasible (ruling T5-a):
-    start() and target() raise ValueError where there is none, feasible() and has_target() tell beforehand."""
+    """Goals for the 15 tasks from a grasp library ({oid: grasps}) for the given objects (obj below is the index into
+    objects). The library must be loaded with grasps.load_library(path, objects), which checks every file's split and
+    object fingerprint against these objects (train and test oids overlap: a library is keyed by oid alone), or built
+    for exactly these objects (tests). Draws only goals the object's library makes feasible (ruling T5-a): start() and
+    target() raise ValueError where there is none, feasible() and has_target() tell beforehand. has_target() and
+    reach() return read-only views of the precomputed tables."""
 
     def __init__(self, library: dict[int, list[Grasp]], objects: list[ObjectParams]):
         self.objects = list(objects)
-        self.library = library
         self._libs = [_arrays(library.get(p.oid, [])) for p in self.objects]
         self._has, self._reach = zip(*[self._targets(o) for o in self._libs]) if self._libs else ((), ())
 
@@ -224,6 +250,8 @@ class GoalSampler:
             R, T, G, _ = flags(i)
             if R or T or G:
                 out[i], far[i] = has[(R, T, G)], reach[(R, T, G)]
+        out.setflags(write=False)  # callers get views: an in-place write must not corrupt the tables
+        far.setflags(write=False)
         return out, far
 
     # -------------------------------------------------------------- queries
@@ -304,20 +332,21 @@ class GoalSampler:
 
     def relocate(self, G_p: np.ndarray, G_R: np.ndarray, task: int | str,
                  rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
-        """G* from G0 = (G_p, G_R): moved and turned for a task with L, else G0 exactly (copies)."""
+        """G* from G0 = (G_p, G_R): moved and turned for a task with L, else G0 exactly (copies). The new object
+        centre lies at or above MIN_OBJECT_Z and within L_MAX_FROM_CENTRE of the workspace centre."""
         G_p, G_R = np.array(G_p, np.float64), np.array(G_R, np.float64)
         if not flags(task)[3]:
             return G_p, G_R
         d = rng.uniform(*L_DIST)
         for _ in range(RELOCATE_TRIES):
-            u = _unit_vector(rng)
-            if G_p[2] + d * u[2] >= MIN_OBJECT_Z:
+            p = G_p + d * _unit_vector(rng)
+            if _in_bounds(p):
                 break
         else:
-            u[2] = abs(u[2])
+            p = _towards_centre(p)
         theta = np.deg2rad(rng.uniform(*L_ANGLE))
         k = _unit_vector(rng)
-        return G_p + d * u, nprot.so3_exp(theta * k) @ G_R
+        return p, nprot.so3_exp(theta * k) @ G_R
 
     def next_goal(self, obj: int, start: int, G_p: np.ndarray, G_R: np.ndarray, task: int | str,
                   rng: np.random.Generator) -> tuple[int, np.ndarray, np.ndarray]:  # fmt: skip
@@ -337,7 +366,7 @@ class GoalSampler:
         q = random_rotation(rng)
         Rw = nprot.quat_to_mat(q)
         o = self._libs[obj]
-        G0_p = np.asarray(sc.WORKSPACE_CENTRE, np.float64) + Rw @ o.C_p[start]
+        G0_p = _CENTRE + Rw @ o.C_p[start]
         G0_R = Rw @ o.C_R[start]
         target, G_p, G_R, s_ax, s_az = self._next(obj, start, G0_p, G0_R, task, rng)
         spec = EpisodeSpec(obj, task, start, q, target, G_p, G_R)
@@ -404,7 +433,7 @@ def goal_report(sampler: GoalSampler, samples: int, rng: np.random.Generator) ->
             short = np.abs(c["s_ax"]) - np.abs(c["dax"])
             rec["T"] = {"offset_cm": _stats(np.abs(c["s_ax"]), 100.0), "shortfall_cm": _stats(short, 100.0),
                         "short_1cm": float((short > SCORE_AXIAL + EPS).mean()),
-                        "at_least_5cm": float((np.abs(c["dax"]) >= 0.05).mean())}  # fmt: skip
+                        "at_least_5cm": float((np.abs(c["dax"]) >= 0.05 - EPS).mean())}  # fmt: skip
         if R:
             short = np.abs(c["s_az"]) - np.abs(c["daz"])
             rec["R"] = {"offset_deg": _stats(np.abs(c["s_az"])), "shortfall_deg": _stats(short),
