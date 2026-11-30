@@ -1,0 +1,258 @@
+"""DexGO scene (supermimic_mlx.dex.dexgo.scene): model layout, per-world object swap against dedicated models, swap
+after a reset, per-world mass properties and mesh centring, the wrist weld and the object hold."""
+
+import mujoco
+import numpy as np
+from mujoco.batch import Batch
+
+from supermimic_mlx.dex.dexgo import scene as sc
+from supermimic_mlx.dex.dexgo.objects import com, mesh_vertices, primitive
+from supermimic_mlx.dex.dexgo.objects import test_objects as _test_objects
+from supermimic_mlx.dex.dexgo.objects import train_objects as _train_objects
+
+TRAIN, TEST = _train_objects(), _test_objects()
+PRIM = next(p for p in TRAIN if primitive(p) is not None and p.section == "round")
+BOX = next(p for p in TRAIN if primitive(p) is not None and p.section == "square")
+TAPER = next(p for p in TRAIN if p.taper != 1.0 and p.section == "hex")
+BULGE = next(p for p in TEST if p.bulge != 1.0 and p.section == "round")
+TRAIN_TWIN = TRAIN[BULGE.oid]  # a train mesh with BULGE's oid: meshes are keyed by (split, oid)
+OBJECTS = [PRIM, TAPER, BULGE, BOX, TRAIN_TWIN]
+START = np.array([0.05, -0.03, 0.25, *(np.array([0.9, 0.3, -0.2, 0.1]) / np.linalg.norm([0.9, 0.3, -0.2, 0.1]))])
+
+
+def _field(b, name):
+    """A model field's per-world values (the shared model's where no world differs)."""
+    v = b.expanded(name)
+    return np.broadcast_to(getattr(b.model, name), (b.nsim, *getattr(b.model, name).shape)) if v is None else v
+
+
+def _quat_mat(q):
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, np.asarray(q, np.float64))
+    return R.reshape(3, 3)
+
+
+def test_model_layout():
+    m, ix = sc.build_model(OBJECTS)
+    assert m.opt.timestep == 1.0 / 120.0 and sc.DECIMATION == 6
+    assert m.opt.integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST and m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    assert np.allclose(m.opt.gravity, (0.0, 0.0, -9.81))
+    assert not m.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_GRAVITY
+    # 26 actuated DoF: the 6 wrist dofs (mocap weld) + 20 position-actuated fingers; then the object's 6
+    assert len(ix.wrist_dof) + len(ix.finger_dof) == 26 and m.nu == 20 and m.nv == 32 and m.nq == 34
+    assert np.array_equal(np.concatenate([ix.wrist_qpos, ix.finger_qpos, ix.object_qpos]), np.arange(34))
+    assert np.array_equal(np.concatenate([ix.wrist_dof, ix.finger_dof, ix.object_dof]), np.arange(32))
+    for name, body in (("wrist", ix.wrist_body), ("object", ix.object_body)):
+        j = m.joint(name)
+        assert j.type[0] == mujoco.mjtJoint.mjJNT_FREE and j.bodyid[0] == body
+    assert np.array_equal(m.jnt_dofadr[m.actuator_trnid[ix.finger_act, 0]], ix.finger_dof)
+    assert [m.joint(int(j)).name for j in m.actuator_trnid[ix.finger_act, 0]] == list(sc.FINGER_JOINTS)
+    assert np.allclose(m.actuator_gainprm[ix.finger_act, 0], 6.0)
+    assert np.allclose(m.actuator_biasprm[ix.finger_act, 1:3], (-6.0, -0.14))
+    assert np.allclose(m.actuator_forcerange[ix.finger_act], (-2.0, 2.0))
+    assert np.allclose(m.jnt_actfrcrange[m.actuator_trnid[ix.finger_act, 0]], (-2.0, 2.0))
+    assert np.array_equal(m.actuator_ctrlrange[ix.finger_act], m.jnt_range[m.actuator_trnid[ix.finger_act, 0]])
+    # the wrist: welded to the mocap target; massless, inertial frame at its origin (sane constraint scaling)
+    w = m.equality("wrist_weld")
+    assert w.type[0] == mujoco.mjtEq.mjEQ_WELD and m.eq_active0[w.id]
+    assert (w.obj1id[0], w.obj2id[0]) == (ix.wrist_body, m.body("wrist_target").id)
+    assert m.body_mocapid[m.body("wrist_target").id] == ix.mocap_id == 0
+    assert m.body_mass[ix.wrist_body] == 0.0 and np.all(m.body_ipos[ix.wrist_body] == 0.0)
+    assert m.body_invweight0[ix.wrist_body, 0] < 10.0
+    # one object body with one collision geom, colliding with the hand and the floor
+    assert m.body_geomnum[ix.object_body] == 1 and m.geom_bodyid[ix.object_geom] == ix.object_body
+    g = ix.object_geom
+    collides = (m.geom_contype != 0) | (m.geom_conaffinity != 0)
+    hand = [i for i in np.flatnonzero(collides) if m.geom_bodyid[i] not in (0, ix.object_body)]
+    assert len(hand) == 21  # palm + 4 per finger (links 2-4, tip)
+    for other in [m.geom("floor").id, *hand]:
+        assert (m.geom_contype[g] & m.geom_conaffinity[other]) or (m.geom_contype[other] & m.geom_conaffinity[g])
+    assert m.geom_priority[g] > m.geom_priority[hand].max()
+    hold = m.equality("object_hold")
+    assert ix.object_hold_eq == hold.id and not m.eq_active0[hold.id] and hold.obj2id[0] == ix.object_body
+    # 26 contact sensors with the object: found + net force each
+    assert m.nsensor == 26 and np.all(m.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT)
+    keys = [f"tip{f}" for f in range(1, 6)] + [f"link{f}_{j}" for f in range(1, 6) for j in range(1, 5)] + ["palm"]
+    assert list(ix.contact_sensor_adr) == keys
+    assert [(s.start, s.stop) for s in ix.contact_sensor_adr.values()] == [(4 * i, 4 * i + 4) for i in range(26)]
+    assert np.all(m.sensor_refid == ix.object_body) and np.all(m.sensor_dim == 4)
+    assert set(ix.mesh_ids) == {(p.split, p.oid) for p in OBJECTS if mesh_vertices(p) is not None}
+    assert mesh_vertices(TRAIN_TWIN) is not None and len({(p.split, p.oid) for p in OBJECTS}) == len(OBJECTS)
+    assert ix.mesh_ids[(BULGE.split, BULGE.oid)] != ix.mesh_ids[(TRAIN_TWIN.split, TRAIN_TWIN.oid)]
+
+
+def _fall(m, ix, nworld, assign, worlds):
+    b = Batch(m, nworld, nthread=1)
+    sc.assign_objects(b, m, ix, np.asarray(worlds), assign)
+    qpos, ncon = b.bind("qpos"), b.bind("ncon")
+    qpos[:, ix.object_qpos] = START
+    b.step(nstep=64)
+    return b, qpos.copy(), ncon.copy()
+
+
+def _dedicated_fall(p):
+    md, ixd = sc.build_model([p])
+    d = mujoco.MjData(md)
+    d.qpos[ixd.object_qpos] = START
+    for _ in range(64):
+        mujoco.mj_step(md, d)
+    return d.qpos[ixd.object_qpos].copy(), d.ncon
+
+
+def test_assign_parity():
+    objects = [PRIM, TAPER, BULGE]  # one primitive, two meshes
+    m, ix = sc.build_model(objects)
+    assign = [TAPER, BULGE, PRIM, TAPER]  # world 2: back to the compiled object
+    _, qpos, ncon = _fall(m, ix, 4, assign, [0, 1, 2, 3])
+    for w, p in enumerate(assign):
+        ref_q, ref_ncon = _dedicated_fall(p)
+        assert ref_ncon > 0 and ref_q[2] < 0.1  # it reached the floor
+        assert np.abs(qpos[w, ix.object_qpos[:3]] - ref_q[:3]).max() < 1e-6, p
+        assert np.abs(qpos[w, ix.object_qpos[3:]] - ref_q[3:]).max() < 1e-6, p
+        assert ncon[w] == ref_ncon, p
+
+
+def test_swap_after_reset():
+    plain = [p for p in TRAIN + TEST if p.taper == 1.0 and p.bulge == 1.0]
+    small = min((p for p in plain if primitive(p) is not None), key=lambda p: p.thickness)
+    big = max((p for p in plain if primitive(p) is None), key=lambda p: p.thickness)  # a plain hex mesh
+    assert big.thickness - small.thickness > 0.015
+    m, ix = sc.build_model([small, big])
+    b = Batch(m, 2, nthread=1)
+    sc.assign_objects(b, m, ix, np.array([0, 1]), [small, small])
+    qpos = b.bind("qpos")
+    b.step(nstep=60)
+    sc.assign_objects(b, m, ix, np.array([0]), [big])
+    b.reset(np.array([0]))
+    assert np.allclose(qpos[0, ix.object_qpos], (*sc.OBJECT_POS0, *sc.OBJECT_QUAT0))
+    b.step(nstep=150)
+    assert abs(qpos[0, ix.object_qpos[2]] - big.thickness / 2) < 1e-3
+    assert abs(qpos[1, ix.object_qpos[2]] - small.thickness / 2) < 1e-3
+    # no stale bounding volume: world 0's bounds are those a model compiled with the big object has
+    md, ixd = sc.build_model([big])
+    gd, bd = ixd.object_geom, md.body_bvhadr[ixd.object_body]
+    for name in ("geom_type", "geom_size", "geom_aabb", "geom_rbound", "geom_pos", "geom_quat", "geom_sameframe"):
+        assert np.allclose(_field(b, name)[0, ix.object_geom], getattr(md, name)[gd], rtol=0, atol=1e-12), name
+    assert np.allclose(_field(b, "bvh_aabb")[0, m.body_bvhadr[ix.object_body]], md.bvh_aabb[bd], rtol=0, atol=1e-12)
+
+
+def test_per_world_mass_and_com():
+    m, ix = sc.build_model(OBJECTS)
+    assign = [BULGE, BOX, TAPER, PRIM, TRAIN_TWIN]
+    b = Batch(m, 6, nthread=1)  # world 5 keeps the compiled object (PRIM)
+    xipos, xpos = b.bind("xipos"), b.bind("xpos")
+    sc.assign_objects(b, m, ix, np.arange(5), assign)
+    b.forward()
+    ob, g = ix.object_body, ix.object_geom
+    mass, inertia, ipos = b.expanded("body_mass"), b.expanded("body_inertia"), b.expanded("body_ipos")
+    for w, p in enumerate([*assign, PRIM]):
+        md, ixd = sc.build_model([p])
+        assert mass[w, ob] == p.mass and np.array_equal(ipos[w, ob], com(p))
+        assert np.allclose(inertia[w, ob], md.body_inertia[ixd.object_body], rtol=1e-12)
+        assert np.allclose(md.body_iquat[ixd.object_body], (1, 0, 0, 0))
+        assert b.expanded("geom_friction")[w, g, 0] == p.friction
+        # the dynamics use the CoM: xipos = xpos + R com
+        R = _quat_mat(b.bind("qpos")[w, ix.object_qpos[3:]])
+        assert np.allclose(xipos[w, ob], xpos[w, ob] + R @ com(p), atol=1e-12)
+        verts = mesh_vertices(p)
+        if verts is None:
+            assert b.expanded("geom_dataid")[w, g] == -1 and np.allclose(b.expanded("geom_pos")[w, g], 0.0)
+            continue
+        # the mesh, as compiled (recentred on its own inertial frame), placed by the geom pose: the object's vertices
+        mid = b.expanded("geom_dataid")[w, g]
+        assert mid == ix.mesh_ids[(p.split, p.oid)]
+        v = m.mesh_vert[m.mesh_vertadr[mid] : m.mesh_vertadr[mid] + m.mesh_vertnum[mid]].astype(np.float64)
+        placed = v @ _quat_mat(b.expanded("geom_quat")[w, g]).T + b.expanded("geom_pos")[w, g]
+        assert np.abs(placed - verts).max() < 1e-6
+    # a uniform-density primitive has the textbook inertia, scaled to the object's mass
+    r, hl = primitive(PRIM)[1]
+    assert np.allclose(inertia[3, ob], PRIM.mass * np.array([(3 * r**2 + 4 * hl**2) / 12] * 2 + [r**2 / 2]))
+
+
+BOUND_FIELDS = ("geom_type", "geom_size", "geom_aabb", "geom_pos", "geom_quat", "geom_rbound")
+
+
+def _bounds(fields, m, ix):
+    """The object geom's fields named in BOUND_FIELDS, then its body's bounding volume, from (nworld, ...) fields."""
+    return [fields(n)[:, ix.object_geom] for n in BOUND_FIELDS] + [fields("bvh_aabb")[:, m.body_bvhadr[ix.object_body]]]
+
+
+def test_per_world_bounds():
+    """Every world's geom and bounding volumes equal a model compiled with its object; a plain Batch.set_const (as a
+    later randomization might call) leaves mesh objects a conservative radius, which set_const makes exact again."""
+    m, ix = sc.build_model(OBJECTS)
+    assign = [BULGE, BOX, TAPER, PRIM, TRAIN_TWIN]
+    b = Batch(m, 6, nthread=1)  # world 5 keeps the compiled object with the conservative radius
+    sc.assign_objects(b, m, ix, np.arange(5), assign)
+    ref = []
+    for p in assign:
+        md, ixd = sc.build_model([p])
+        ref.append([f[0] for f in _bounds(lambda n, md=md: getattr(md, n)[None], md, ixd)])
+    largest = max(ix.object_fields[(p.split, p.oid)].geom_rbound for p in OBJECTS)
+    assert _field(b, "geom_rbound")[5, ix.object_geom] == largest
+
+    def check(exact):
+        got = _bounds(lambda n: _field(b, n), m, ix)
+        for w, p in enumerate(assign):
+            for name, a, r in zip((*BOUND_FIELDS, "bvh_aabb"), got, ref[w]):
+                if name == "geom_rbound" and not exact and primitive(p) is None:
+                    assert a[w] == largest, p
+                else:
+                    assert np.allclose(a[w], r, rtol=0, atol=1e-12), (name, p)
+
+    check(exact=True)
+    b.set_const()
+    check(exact=False)
+    sc.set_const(b, ix, np.arange(5))
+    check(exact=True)
+
+
+def test_object_hold():
+    m, ix = sc.build_model([TAPER])
+    b = Batch(m, 2, nthread=1)
+    qpos = b.bind("qpos")
+    held = START + np.array([0.0, 0.0, 0.2, 0, 0, 0, 0])
+    qpos[:, ix.object_qpos] = held
+    sc.hold_objects(b, ix, np.array([0]))
+    b.step(nstep=60)
+    assert np.abs(qpos[0, ix.object_qpos] - held).max() < 1e-3  # held in place
+    assert qpos[1, ix.object_qpos[2]] < 0.1  # the other world's object fell to the floor
+    sc.set_const(b, ix)  # the per-world hold pose survives mj_setConst
+    b.step(nstep=30)
+    assert np.abs(qpos[0, ix.object_qpos] - held).max() < 1e-3
+    sc.hold_objects(b, ix, np.array([0]), active=False)
+    b.step(nstep=60)
+    assert qpos[0, ix.object_qpos[2]] < 0.1
+
+
+def test_wrist_weld_tracks_step():
+    """A 3 cm / 0.06 rad wrist target step (target re-anchored on the measured pose each 6-step control step) is
+    tracked to within 10 % in one control step, without overshoot over the next three."""
+    m, ix = sc.build_model([PRIM])
+    for kind in ("pos", "rot"):
+        for axis in np.eye(3):
+            d = mujoco.MjData(m)
+            mujoco.mj_forward(m, d)
+            p0, q0 = d.qpos[ix.wrist_qpos[:3]].copy(), d.qpos[ix.wrist_qpos[3:]].copy()
+            reached = []
+            for k in range(4):
+                p, q = d.qpos[ix.wrist_qpos[:3]].copy(), d.qpos[ix.wrist_qpos[3:]].copy()
+                d.mocap_pos[0], d.mocap_quat[0] = p, q / np.linalg.norm(q)
+                if k == 0 and kind == "pos":
+                    d.mocap_pos[0] = p + 0.03 * axis
+                elif k == 0:
+                    dq = np.zeros(4)
+                    mujoco.mju_axisAngle2Quat(dq, axis, 0.06)
+                    mujoco.mju_mulQuat(d.mocap_quat[0], dq, q / np.linalg.norm(q))
+                for _ in range(sc.DECIMATION):
+                    mujoco.mj_step(m, d)
+                    if kind == "pos":
+                        reached.append(axis @ (d.qpos[ix.wrist_qpos[:3]] - p0) / 0.03)
+                    else:
+                        qi, rel, v = np.zeros(4), np.zeros(4), np.zeros(3)
+                        mujoco.mju_negQuat(qi, q0)
+                        mujoco.mju_mulQuat(rel, d.qpos[ix.wrist_qpos[3:]], qi)
+                        mujoco.mju_quat2Vel(v, rel, 1.0)
+                        reached.append(axis @ v / 0.06)
+            assert 0.9 <= reached[sc.DECIMATION - 1] <= 1.1, (kind, axis)
+            assert max(reached[sc.DECIMATION :]) <= 1.0, (kind, axis)
