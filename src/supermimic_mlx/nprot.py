@@ -56,3 +56,15 @@ def so3_exp(v: np.ndarray) -> np.ndarray:
     b = np.where(small, 0.5 - theta2 / 24, (1 - np.cos(theta)) / (theta2 + 1e-12))
     K = skew(v)
     return np.eye(3) + a[..., None] * K + b[..., None] * (K @ K)
+
+
+def so3_log(R: np.ndarray) -> np.ndarray:
+    """Matrix (..., 3, 3) -> rotation vector (..., 3) via the quaternion, as rotations.so3_log (stable near 0 and pi:
+    the angle is 2 atan2(|v|, w) of the best-conditioned quaternion, never an arccos of the trace)."""
+    q = mat_to_quat(R)  # w >= 0
+    v = q[..., 1:]
+    sin_half = np.sqrt((v * v).sum(-1, keepdims=True))
+    half = np.arctan2(sin_half, q[..., :1])
+    small = sin_half < 1e-6
+    scale = np.where(small, 2.0 / np.maximum(q[..., :1], 1e-6), 2.0 * half / np.where(small, 1.0, sin_half))
+    return v * scale
