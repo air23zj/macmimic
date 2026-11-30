@@ -21,13 +21,14 @@ Errors (the paper's E_t): eps = d / s with s_p = 1 cm, s_r = 10 deg; psi(e) = e 
 kappa (1 + log(e / kappa)), kappa 5 (position) and 1.5 (rotation); P = mean_j ([|q_j - q*_j| - 5 deg]_+ / 10 deg)^2;
 E = ||(psi(eps_pH), psi(eps_rH), eps_pC, eps_rC, P)||_2.
 
-Reward (per control step, not times dt): r = r_kernel + r_cover + r_torque + r_smooth + r_drop with
+Reward (per control step, not times dt): r = r_kernel + r_cover + r_torque + r_smooth + r_drop (REWARD_TERMS) with
     r_kernel = exp(-E^2 / (2 sigma^2)), r_cover = 0.075 c (c the mean fingertip contact), r_torque = -0.01 ||tau||^2,
     r_smooth = -7e-4 ||a - 2 a1 + a2||^2, r_drop = -30 drop (a 0/1 flag in the simulator, a probability in imagination).
 
 Drop (my call, plan Call 2): the object centre more than 15 cm (wrist frame) from the segment [anchor, C*_p], the anchor
 being its position when the current goal started, or 10 steps without any contact. Imagination's soft version replaces
-both comparisons with sigmoids and the counter with (nc + 1) prod(1 - p) over the contact probabilities p.
+both comparisons with sigmoids (temperatures 5 mm and 0.25 steps) and the counter with (nc + 1) prod(1 - p) over the
+contact probabilities p.
 
 Success (evaluation, held SUCCESS_STEPS steps): the object's world pose within the tolerances of G*, its wrist-frame
 pose within them of C*, P within its limit, at least 2 fingers in contact, the object slower than 2 cm/s and
@@ -70,6 +71,7 @@ Q_DEAD = math.radians(5)
 Q_SCALE = math.radians(10)
 
 # reward
+REWARD_TERMS = ("kernel", "cover", "torque", "smooth", "drop")  # the additive terms: r is their sum
 W_COVER = 0.075
 W_TORQUE = 0.01
 W_SMOOTH = 7e-4
@@ -79,7 +81,7 @@ R_DROP = -30.0
 DROP_DIST = 0.15  # m from the [anchor, C*_p] segment, in the wrist frame
 DROP_NO_CONTACT = 10  # steps without any contact
 SOFT_DIST_TEMP = 0.005  # m (my call)
-SOFT_NC_TEMP = 0.5  # steps (my call)
+SOFT_NC_TEMP = 0.25  # steps (ruling T2-b): d ~ 0.12 at 9 steps without contact, ~ 0.88 at 10
 
 # success
 SUCCESS_STEPS = 5
@@ -91,7 +93,8 @@ EVAL_MAX_W = 0.4  # rad/s
 # contact channels (scene.SENSOR_BODIES' order): the five tips first; a finger's channels are its tip and its links
 _SENSOR_KEYS = list(sc.SENSOR_BODIES)
 NUM_TIPS = 5
-assert _SENSOR_KEYS[:NUM_TIPS] == [f"tip{f}" for f in range(1, 6)], _SENSOR_KEYS
+if _SENSOR_KEYS[:NUM_TIPS] != [f"tip{f}" for f in range(1, 6)]:
+    raise ValueError(f"scene.SENSOR_BODIES must start with tip1..tip5, got {_SENSOR_KEYS[:NUM_TIPS]}")
 FINGER_CHANNELS = np.array([[_SENSOR_KEYS.index(k) for k in (f"tip{f}", *(f"link{f}_{j}" for j in range(1, 5)))]
                             for f in range(1, 6)])  # fmt: skip
 
@@ -276,10 +279,10 @@ def kernel_error(e: dict) -> mx.array:
 
 
 # ------------------------------------------------------------------ reward
-def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop) -> tuple[np.ndarray, dict]:
-    """Step reward (N,) float64 at the post-step state x1: the kernel width sigma, this step's action and the two before
-    (a1, a2), the 26 contact flags, the finger torques (20) and the drop flag. terms: kernel, cover, torque, smooth,
-    drop (summing to r), and E (E_t)."""
+def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop) -> tuple[np.ndarray, dict, np.ndarray]:
+    """Step reward at the post-step state x1: the kernel width sigma, this step's action and the two before (a1, a2),
+    the 26 contact flags, the finger torques (20) and the drop flag. Returns (r, terms, E), float64 (N,): terms holds
+    the REWARD_TERMS, whose sum is r; E is E_t (for the curriculum's checks, not a reward term)."""
     E = kernel_error_np(errors_np(x1, goal))
     sigma = np.asarray(sigma, np.float64)
     a, a1, a2, tau = (np.asarray(v, np.float64) for v in (action, a1, a2, tau))
@@ -289,13 +292,12 @@ def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop) -> tupl
              "torque": -W_TORQUE * (tau * tau).sum(-1),
              "smooth": -W_SMOOTH * (jerk * jerk).sum(-1),
              "drop": R_DROP * np.asarray(drop, np.float64)}  # fmt: skip
-    r = terms["kernel"] + terms["cover"] + terms["torque"] + terms["smooth"] + terms["drop"]
-    return r, terms | {"E": E}
+    return sum(terms[k] for k in REWARD_TERMS), terms, E
 
 
 def reward(x1: mx.array, mem: dict, action: mx.array, contact: mx.array, tau: mx.array, drop: mx.array):
     """MLX reward_np: sigma, a1 and a2 from mem; contact (..., 26) flags or probabilities, drop a flag or probability.
-    Returns (r, terms)."""
+    Returns (r, terms, E)."""
     E = kernel_error(errors(x1, mem))
     sigma = mem["sigma"]
     jerk = action - 2 * mem["a1"] + mem["a2"]
@@ -304,15 +306,16 @@ def reward(x1: mx.array, mem: dict, action: mx.array, contact: mx.array, tau: mx
              "torque": -W_TORQUE * (tau * tau).sum(-1),
              "smooth": -W_SMOOTH * (jerk * jerk).sum(-1),
              "drop": R_DROP * drop.astype(x1.dtype)}  # fmt: skip
-    r = terms["kernel"] + terms["cover"] + terms["torque"] + terms["smooth"] + terms["drop"]
-    return r, terms | {"E": E}
+    return sum(terms[k] for k in REWARD_TERMS), terms, E
 
 
 # ------------------------------------------------------------------ drop rule
 def seg_distance(p, a, b):
-    """Distance from points p to the segments [a, b] (..., 3): NumPy arrays (float64) or MLX arrays (exact, with finite
-    gradients on the segment and for a == b)."""
-    if any(isinstance(v, mx.array) for v in (p, a, b)):
+    """Distance from points p to the segments [a, b] (..., 3). With any MLX argument: MLX (the others converted to its
+    dtype), exact, with finite gradients on the segment and for a == b; else NumPy, float64."""
+    ref = next((v for v in (p, a, b) if isinstance(v, mx.array)), None)
+    if ref is not None:
+        p, a, b = (v if isinstance(v, mx.array) else mx.array(np.asarray(v), dtype=ref.dtype) for v in (p, a, b))
         ab, ap = b - a, p - a
         t = mx.clip(sum_last(ap * ab) / mx.maximum(sum_last(ab * ab), 1e-12), 0.0, 1.0)
         return _norm(ap - t[..., None] * ab)
@@ -336,10 +339,10 @@ def drop_np(x1, anchor, C_p, nc1) -> np.ndarray:
 
 def soft_drop(x1: mx.array, mem: dict, p: mx.array) -> tuple[mx.array, mx.array]:
     """Imagination's drop probability d and counter nc1 = (nc + 1) prod(1 - p) from the contact probabilities
-    p (..., 26): d = 1 - (1 - sigmoid((dist - 0.15) / 0.005)) (1 - sigmoid((nc1 - 9.5) / 0.5)), dist the object's
+    p (..., 26): d = 1 - (1 - sigmoid((dist - 0.15) / 0.005)) (1 - sigmoid((nc1 - 9.5) / 0.25)), dist the object's
     seg_distance to [anchor, C_p]; anchor, C_p and no_contact from mem."""
     nc1 = (mem["no_contact"] + 1) * mx.prod(1 - p, -1)
-    dist = seg_distance(x1[..., 40:43], mem["anchor"], mem["C_p"])
+    dist = seg_distance(unpack(x1)["pC"], mem["anchor"], mem["C_p"])
     keep_dist = 1 - mx.sigmoid((dist - DROP_DIST) / SOFT_DIST_TEMP)
     keep_nc = 1 - mx.sigmoid((nc1 - (DROP_NO_CONTACT - 0.5)) / SOFT_NC_TEMP)
     return 1 - keep_dist * keep_nc, nc1

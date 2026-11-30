@@ -303,8 +303,10 @@ def test_error_hand_cases():
 
 def test_reward_terms():
     """E = sigma gives a kernel of exp(-0.5); tips 1-3 in contact with some link-only contacts: 0.075 x 0.6; all torques
-    at 0.5 N m: -0.05; a = 1, a1 = 0, a2 = 1: -7e-4 x 104; drop = 1 adds -30. NumPy and MLX."""
+    at 0.5 N m: -0.05; a = 1, a1 = 0, a2 = 1: -7e-4 x 104; drop = 1 adds -30. terms are the REWARD_TERMS and sum to r;
+    E_t comes separately. NumPy and MLX."""
     assert (R.W_COVER, R.W_TORQUE, R.W_SMOOTH, R.R_DROP) == (0.075, 0.01, 7e-4, -30.0)
+    assert R.REWARD_TERMS == ("kernel", "cover", "torque", "smooth", "drop")
     rng = np.random.default_rng(5)
     goal = _goal(rng)
     H_p, H_R = R.hand_target_np(goal)
@@ -312,19 +314,21 @@ def test_reward_terms():
     contact = np.zeros((1, 26))
     contact[0, [CH["tip1"], CH["tip2"], CH["tip3"], CH["link4_2"], CH["link5_3"], CH["palm"]]] = 1
     tau, action, a1, a2 = np.full((1, 20), 0.5), np.ones((1, 26)), np.zeros((1, 26)), np.ones((1, 26))
-    want = {"kernel": math.exp(-0.5), "cover": 0.075 * 0.6, "torque": -0.05, "smooth": -7e-4 * 104, "E": 2.0}
+    want = {"kernel": math.exp(-0.5), "cover": 0.075 * 0.6, "torque": -0.05, "smooth": -7e-4 * 104}
     mem = _mx(goal) | {"sigma": mx.array([2.0]), "a1": mx.array(a1, mx.float32), "a2": mx.array(a2, mx.float32)}
     for drop in (0.0, 1.0):
-        r, t = R.reward_np(x1, goal, 2.0, action, a1, a2, contact, tau, np.array([drop]))
-        rm, tm = R.reward(mx.array(x1.astype(np.float32)), mem, mx.array(action, mx.float32),
-                          mx.array(contact, mx.float32), mx.array(tau, mx.float32), mx.array([drop]))  # fmt: skip
+        r, t, E = R.reward_np(x1, goal, 2.0, action, a1, a2, contact, tau, np.array([drop]))
+        rm, tm, Em = R.reward(mx.array(x1.astype(np.float32)), mem, mx.array(action, mx.float32),
+                              mx.array(contact, mx.float32), mx.array(tau, mx.float32), mx.array([drop]))  # fmt: skip
         w = want | {"drop": -30.0 * drop}
-        assert set(t) == set(w) == set(tm)
+        assert tuple(t) == tuple(tm) == R.REWARD_TERMS
         for k, v in w.items():
             assert abs(t[k][0] - v) < 1e-9, (k, t[k], v)
             assert abs(_np(tm[k])[0] - v) < 1e-4, (k, tm[k], v)
-        total = sum(v for k, v in w.items() if k != "E")
+        assert abs(E[0] - 2.0) < 1e-9 and abs(_np(Em)[0] - 2.0) < 1e-4
+        total = sum(w.values())
         assert abs(r[0] - total) < 1e-9 and abs(_np(rm)[0] - total) < 1e-4
+        assert sum(t[k] for k in R.REWARD_TERMS)[0] == r[0]
     r0 = R.reward_np(x1, goal, 2.0, action, a1, a2, contact, tau, np.array([False]))[0]
     r1 = R.reward_np(x1, goal, 2.0, action, a1, a2, contact, tau, np.array([True]))[0]
     assert abs(r1[0] - r0[0] + 30.0) < 1e-9
@@ -381,16 +385,21 @@ def test_reward_parity():
     contact = (rng.random((n, 26)) < 0.3).astype(np.float64)
     tau = np.clip(rng.normal(0, 0.8, (n, 20)), -2, 2)
     drop = (rng.random(n) < 0.3).astype(np.float64)
-    r, t = R.reward_np(x1, goal, sigma, action, a1, a2, contact, tau, drop)
-    assert r.shape == (n,) and r.dtype == np.float64
+    r, t, E = R.reward_np(x1, goal, sigma, action, a1, a2, contact, tau, drop)
+    assert r.shape == E.shape == (n,) and r.dtype == np.float64
+    assert tuple(t) == R.REWARD_TERMS
+    np.testing.assert_allclose(sum(t[k] for k in R.REWARD_TERMS), r, rtol=0, atol=1e-12)
     f32 = lambda a: mx.array(np.asarray(a, np.float32))  # noqa: E731
     mem = _mx(goal) | {"sigma": f32(sigma), "a1": f32(a1), "a2": f32(a2)}
     args = (f32(action), f32(contact), f32(tau), f32(drop))
-    rm, tm = R.reward(f32(x1), mem, *args)
+    rm, tm, Em = R.reward(f32(x1), mem, *args)
+    assert tuple(tm) == R.REWARD_TERMS
+    np.testing.assert_allclose(_np(sum(tm[k] for k in R.REWARD_TERMS)), _np(rm), rtol=0, atol=1e-6)
     assert t["kernel"].min() < 0.05 and t["kernel"].max() > 0.5  # the kernel spans its range
     np.testing.assert_allclose(_np(rm), r, atol=1e-4, rtol=1e-4)
     for k in t:
         np.testing.assert_allclose(_np(tm[k]), t[k], atol=1e-4, rtol=1e-4, err_msg=k)
+    np.testing.assert_allclose(_np(Em), E, atol=1e-4, rtol=1e-4)
     # finite gradients with respect to the state and the contact and drop probabilities, also at exactly zero errors
     xz, gz = _exact_goal_state(4)
     ez = R.errors(f32(xz), _mx(gz))
@@ -415,8 +424,9 @@ def test_drop_rule():
     anchor with the object at the target or at the segment's midpoint: no drop (a type change that moves the object
     more than 15 cm in the wrist frame is no drop); 9 steps without contact: no drop, the 10th: drop, any contact resets
     the count. The soft rule: 0.5 at exactly 15 cm and at nc1 = 9.5, < 0.05 and > 0.95 three temperatures either side;
-    with 0/1 contacts its nc1 equals no_contact_np."""
-    assert (R.DROP_DIST, R.DROP_NO_CONTACT, R.SOFT_DIST_TEMP, R.SOFT_NC_TEMP) == (0.15, 10, 0.005, 0.5)
+    sigmoid(-+2) (0.12, 0.88) at 9 and 10 steps without contact (ruling T2-b: temperature 0.25 steps); with 0/1 contacts
+    its nc1 equals no_contact_np."""
+    assert (R.DROP_DIST, R.DROP_NO_CONTACT, R.SOFT_DIST_TEMP, R.SOFT_NC_TEMP) == (0.15, 10, 0.005, 0.25)
     a = np.array([0.02, 0.0, 0.08])
     ex, ey = np.array([1.0, 0, 0]), np.array([0, 1.0, 0])
     nc0 = np.zeros(1)
@@ -441,6 +451,11 @@ def test_drop_rule():
     s1[:8] = s0[:8]
     dm = R.seg_distance(*(mx.array(v, mx.float32) for v in (p, s0, s1)))
     np.testing.assert_allclose(_np(dm), R.seg_distance(p, s0, s1), atol=1e-6)
+    # mixed arguments: MLX, the NumPy ones converted to the MLX argument's dtype
+    for i in range(3):
+        dmix = R.seg_distance(*(mx.array(v, mx.float32) if j == i else v for j, v in enumerate((p, s0, s1))))
+        assert isinstance(dmix, mx.array) and dmix.dtype == mx.float32
+        np.testing.assert_allclose(_np(dmix), _np(dm), atol=1e-7)
     # the no-contact counter
     none = np.zeros((1, 26))
     nc = nc0
@@ -468,8 +483,10 @@ def test_drop_rule():
     assert soft(a + (0.15 - 3 * 0.005) * u, 0)[0] < 0.05
     assert soft(a + (0.15 + 3 * 0.005) * u, 0)[0] > 0.95
     assert abs(soft(a, 8.5)[0] - 0.5) < 1e-4 and abs(soft(a, 8.5)[1] - 9.5) < 1e-6
-    assert soft(a, 7.0)[0] < 0.05  # nc1 = 8.0
-    assert soft(a, 10.0)[0] > 0.95  # nc1 = 11.0
+    assert soft(a, 7.75)[0] < 0.05  # nc1 = 8.75
+    assert soft(a, 9.25)[0] > 0.95  # nc1 = 10.25
+    assert abs(soft(a, 8.0)[0] - 1 / (1 + math.exp(2))) < 1e-4  # 9 steps without contact: 0.12 (the hard rule: none)
+    assert abs(soft(a, 9.0)[0] - 1 / (1 + math.exp(-2))) < 1e-4  # 10 steps: 0.88 (the hard rule: a drop)
     assert soft(C_p, 0, C_p=C_p)[0] < 1e-6 and soft(a + 0.1 * ex, 0, C_p=C_p)[0] < 1e-6  # the segment, soft too
     nc = rng.integers(0, 13, 256).astype(np.float64)
     contact = (rng.random((256, 26)) < 0.05).astype(np.float64)
