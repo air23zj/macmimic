@@ -592,7 +592,8 @@ def load_library(path: str | Path, objects: list[ObjectParams] | None = None) ->
     by_key = {(o.split, o.oid): o for o in (objects or [])}
     out = {}
     for f in sorted(Path(path).glob("[0-9][0-9][0-9].npz")):
-        z = np.load(f)
+        with np.load(f) as npz:  # each array read once: indexing the lazy NpzFile per grasp re-reads it every time
+            z = {k: npz[k] for k in npz.files}
         oid = int(f.stem)
         if objects is not None:
             if "split" not in z or "fingerprint" not in z:
@@ -604,10 +605,10 @@ def load_library(path: str | Path, objects: list[ObjectParams] | None = None) ->
                 raise ValueError(f"{f}: object {key} differs from the one the library was generated for")
         n = len(z["axial"])
         cmd = z["finger_cmd"] if "finger_cmd" in z else np.full((n, 20), np.nan)
+        stored = "axial_meas" in z
         gs = []
         for i in range(n):
             fam, oiw = str(z["family"][i]), z["object_in_wrist"][i].copy()
-            stored = "axial_meas" in z
             meas = (float(z["axial_meas"][i]), float(z["roll_meas"][i])) if stored else grasp_coords(fam, oiw)
             c = None if np.isnan(cmd[i]).all() else cmd[i].copy()
             gs.append(Grasp(oid, str(z["type"][i]), fam, float(z["axial"][i]), float(z["azimuth"][i]), oiw,

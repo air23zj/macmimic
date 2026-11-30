@@ -3,6 +3,8 @@ enveloping grasp held and the open hand not; an end-heavy object pinched towards
 in the shake, a light rod pinched at its centre accepted), the library files and the pinch / envelop pair statistics."""
 
 import dataclasses
+import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -216,6 +218,87 @@ def test_library_roundtrip(tmp_path):
     # a second save is the whole library: object 3's file from the first one is gone
     G.save_library(tmp_path / "train", [g for g in grasps if g.oid == 7], objs)
     assert sorted(G.load_library(tmp_path / "train")) == [7]
+
+
+def _lazy_load_library(path, objects=None):
+    """The loader before ruling T4P2-c, verbatim apart from its name: it indexes the lazy NpzFile per grasp (re-reading
+    every array for every grasp, ~13 s on the training library)."""
+    by_key = {(o.split, o.oid): o for o in (objects or [])}
+    out = {}
+    for f in sorted(Path(path).glob("[0-9][0-9][0-9].npz")):
+        z = np.load(f)
+        oid = int(f.stem)
+        if objects is not None:
+            if "split" not in z or "fingerprint" not in z:
+                raise ValueError(f"{f}: no split / object fingerprint to check against the given objects")
+            key = (str(z["split"]), oid)
+            if key not in by_key:
+                raise ValueError(f"{f}: object {key} is not among the given objects")
+            if str(z["fingerprint"]) != G.object_fingerprint(by_key[key]):
+                raise ValueError(f"{f}: object {key} differs from the one the library was generated for")
+        n = len(z["axial"])
+        cmd = z["finger_cmd"] if "finger_cmd" in z else np.full((n, 20), np.nan)
+        gs = []
+        for i in range(n):
+            fam, oiw = str(z["family"][i]), z["object_in_wrist"][i].copy()
+            stored = "axial_meas" in z
+            meas = (float(z["axial_meas"][i]), float(z["roll_meas"][i])) if stored else G.grasp_coords(fam, oiw)
+            c = None if np.isnan(cmd[i]).all() else cmd[i].copy()
+            gs.append(G.Grasp(oid, str(z["type"][i]), fam, float(z["axial"][i]), float(z["azimuth"][i]), oiw,
+                              z["finger_q"][i].copy(), c, *meas))  # fmt: skip
+        out[oid] = gs
+    return out
+
+
+def _same_library(a: dict, b: dict) -> None:
+    assert list(a) == list(b)
+    for oid in a:
+        assert len(a[oid]) == len(b[oid])
+        for x, y in zip(a[oid], b[oid]):
+            for f in dataclasses.fields(G.Grasp):
+                u, v = getattr(x, f.name), getattr(y, f.name)
+                if isinstance(u, np.ndarray) or isinstance(v, np.ndarray):
+                    assert u.dtype == v.dtype and np.array_equal(u, v), (oid, f.name)
+                else:
+                    assert type(u) is type(v) and u == v, (oid, f.name)
+
+
+REAL_TRAIN = Path(__file__).resolve().parents[1] / "data" / "dexgo" / "grasps" / "train"
+
+
+def test_load_library_matches_lazy_loader(tmp_path):
+    """Ruling T4P2-c: load_library reads each file's arrays once and returns exactly what the per-grasp lazy loader
+    did, with and without objects, on a saved library (a grasp without finger commands among them), a file without
+    identity or measured coordinates, and real library files where they are present (read-only, copied)."""
+    objs = [dataclasses.replace(ROD20, oid=3, split="train"), dataclasses.replace(LIGHT, oid=7, split="train")]
+    rng = np.random.default_rng(1)
+    grasps = []
+    for oid in (3, 7):
+        for i in range(6):
+            q = rng.normal(size=4)
+            fam = list(G.PRESHAPES)[i % len(G.PRESHAPES)]
+            grasps.append(G.Grasp(oid, G.PRESHAPES[fam].type, fam, float(rng.uniform(-0.1, 0.1)), float(15 * i),
+                                  np.r_[rng.normal(size=3), q / np.linalg.norm(q)], rng.normal(size=20),
+                                  None if i == 4 else rng.normal(size=20), float(rng.uniform(-0.1, 0.1)),
+                                  float(rng.uniform(0, 360))))  # fmt: skip
+    G.save_library(tmp_path / "train", grasps, objs)
+    _same_library(G.load_library(tmp_path / "train"), _lazy_load_library(tmp_path / "train"))
+    _same_library(G.load_library(tmp_path / "train", objs), _lazy_load_library(tmp_path / "train", objs))
+    old = tmp_path / "old"
+    old.mkdir()
+    g = G.candidates(ROD20, "envelop_wrap")[5]
+    np.savez(old / "003.npz", type=np.array(["envelop"]), family=np.array(["envelop_wrap"]),
+             axial=np.array([g.axial]), azimuth=np.array([g.azimuth]), object_in_wrist=g.object_in_wrist[None],
+             finger_q=np.zeros((1, 20)))  # fmt: skip
+    _same_library(G.load_library(old), _lazy_load_library(old))
+    with pytest.raises(ValueError, match="no split"):
+        G.load_library(old, objs)
+    if REAL_TRAIN.exists():
+        real = tmp_path / "real"
+        real.mkdir()
+        for oid in (13, 16, 36, 116):
+            shutil.copy(REAL_TRAIN / f"{oid:03d}.npz", real)
+        _same_library(G.load_library(real, train_objects()), _lazy_load_library(real, train_objects()))
 
 
 def test_pair_stats():

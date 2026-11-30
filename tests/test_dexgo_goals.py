@@ -3,6 +3,7 @@ per component and in combination (against a brute force), the realized T / R / G
 T4-d), relocation, the start's end side kept (Review Focus 3), the uniform start orientation, feasibility on a one-type
 library (ruling T5-a), seeding, a written library read back, and draws on the real library where it is present."""
 
+import dataclasses
 import functools
 import shutil
 from collections import Counter
@@ -128,6 +129,55 @@ def test_g_partner_is_random():
     assert counts[nearest] <= 3 * n / len(elig)
 
 
+def test_t_direction_and_offset():
+    """Ruling T4P2-a (i, ii): T's direction is drawn among those with an eligible target only (never the other way's
+    nearest target), its offset is U(1 cm, min(10 cm, that way's farthest target)) and the target is the one nearest
+    to it; alone or with R or G."""
+    s, rng = _sampler(), np.random.default_rng(16)
+    for task in ("T", "RT", "TG"):
+        start = _find(s, 0, "pinch", 0.0, 0.0)  # at the centre: the start's end side lies all one way
+        draws = [s._pick(0, start, task, rng) for _ in range(1000 if task == "T" else 200)]
+        dax = np.array([s.grasp(0, t).axial_meas for t, _, _ in draws]) - s.grasp(0, start).axial_meas
+        s_ax = np.array([x for _, x, _ in draws])
+        assert (dax > 0).all() and (s_ax >= 0.01 - TOL).all() and (s_ax <= 0.10 + TOL).all(), task
+        assert np.abs(dax - s_ax).max() <= 0.0075, task  # the grid's nearest, within the score's tie margin
+        if task == "T":  # realized U(1, 10) cm
+            assert 0.045 <= np.median(dax) <= 0.065 and np.percentile(dax, 90) >= 0.085
+    end = _find(s, 0, "pinch", 0.14, 0.0)
+    assert all(s.grasp(0, s.target(0, end, "T", rng)).axial_meas < 0.14 for _ in range(200))
+    mid = _find(s, 0, "pinch", 0.10, 0.0)  # 4 cm to its side's end, 10 cm back towards the centre
+    draws = [s._pick(0, mid, "T", rng) for _ in range(1000)]
+    up = np.array([x > 0 for _, x, _ in draws])
+    assert 0.4 <= up.mean() <= 0.6
+    assert max(x for _, x, _ in draws if x > 0) <= 0.04 + TOL and min(x for _, x, _ in draws) < -0.08
+    # with R, only the targets the drawn way are scored: an azimuth match the other way cannot pull the slide back
+    pick = [g for g in _lib()[ROD.oid] if g.type == "pinch" and (g.axial, g.azimuth) in ((0.05, 0.0), (0.07, 30.0),
+                                                                                         (0.03, 150.0))]  # fmt: skip
+    s3, st = GO.GoalSampler({ROD.oid: pick}, [ROD]), [g.axial for g in pick].index(0.05)
+    draws = [s3._pick(0, st, "RT", rng) for _ in range(400)]
+    assert all(np.sign(pick[t].axial - 0.05) == np.sign(x) for t, x, _ in draws)
+    assert 0.3 <= np.mean([x > 0 for _, x, _ in draws]) <= 0.7
+
+
+def test_t_start_weighted_by_reach():
+    """Ruling T4P2-a (iii): a T task's start is drawn with probability proportional to its reach, the farthest eligible
+    target (brute force here); other tasks draw starts uniformly."""
+    short = dataclasses.replace(ROD, oid=8, length=0.12)  # pinch points 0, +-1 .. +-5 cm: reaches 2-5 cm
+    s = GO.GoalSampler(grid_library([short], families=("pinch_across",), az_step=120.0), [short])
+    n = s.num_grasps(0)
+    reach = np.array([max([d for d, ok in zip(_deltas(s, 0, i, np.arange(n))[2],
+                                              _table_holds("T", *_deltas(s, 0, i, np.arange(n)))) if ok] or [0.0])
+                      for i in range(n)])  # fmt: skip
+    np.testing.assert_array_equal(s.reach(0, "T"), reach)
+    assert reach.min() == pytest.approx(0.02) and reach.max() == pytest.approx(0.05)
+    rng = np.random.default_rng(17)
+    k = 30000
+    freq = np.bincount([s.start(0, "T", rng) for _ in range(k)], minlength=n) / k
+    assert np.abs(freq / (reach / reach.sum()) - 1.0).max() <= 0.15
+    freq = np.bincount([s.start(0, "R", rng) for _ in range(k)], minlength=n) / k
+    assert np.abs(freq * n - 1.0).max() <= 0.15
+
+
 # ------------------------------------------------------------------ combinations and the table
 def test_combinations():
     s = _sampler()
@@ -152,6 +202,8 @@ def test_combinations():
             want = np.flatnonzero(_table_holds(task, *d)).tolist() if task != "L" else [start]
             assert s.eligible(0, start, task).tolist() == want, (task, start)
             assert s.has_target(0, task)[start] == bool(want)
+            if task != "L":
+                assert s.reach(0, task)[start] == (d[2][want].max() if want else 0.0)
 
 
 def test_relocation():
@@ -278,6 +330,7 @@ def test_goal_report():
         assert r["feasible"] == 1 and r["same_end"] == 1.0
         assert r["type_change"] == (1.0 if "G" in name else 0.0)
     assert rep["tasks"]["L"]["axial_cm"]["max"] == 0.0 and "L" in rep["tasks"]["RTGL"]
+    assert all(r["T"]["short_1cm"] == 0.0 for name, r in rep["tasks"].items() if "T" in name)
     assert sum(b["goals"] for b in rep["tasks"]["G"]["G_by_roll_difference"].values()) == 50
     assert "RTGL" in GO.format_report(rep)
 

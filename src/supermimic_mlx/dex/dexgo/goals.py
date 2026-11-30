@@ -23,11 +23,14 @@ L alone keeps the grasp: its only eligible target is the start itself. G draws a
 type near the same end (ruling T4-d), never the nearest one in rotation (~15 deg away): both families hold the long
 axis along hand x, so a G pair is a type change plus an in-hand roll by the difference of the two grasps' rolls.
 
-Target choice: draw the components' offsets (T: +-U(1, 10) cm along the axis; R: +-U(0, 150) deg about it), score
-every eligible grasp d = (T ? ((d axial - s_ax) / 1 cm)^2 : 0) + (R ? (circ(d azimuth - s_az) / 15 deg)^2 : 0) and
-draw uniformly among those within TIE of the best; G or L alone is thus a uniform draw. Near the object's centre or an
-end the drawn T offset can run off the start's side: the nearest eligible target is then shorter (goal_report shows by
-how much).
+Target choice: draw the components' offsets, score every eligible grasp d = (T ? ((d axial - s_ax) / 1 cm)^2 : 0) +
+(R ? (circ(d azimuth - s_az) / 15 deg)^2 : 0) and draw uniformly among those within TIE of the best; G or L alone is
+thus a uniform draw. R: s_az = +-U(0, 150) deg. T (ruling T4P2-a; the paper's U(1, 10) cm, which a start's own end side
+of the library often cannot reach, so the sampler must not fall back to short slides): the direction along the axis
+uniformly among those with an eligible target, s_ax = U(1 cm, min(10 cm, the farthest eligible target that way)), only
+the targets that way scored; and a T task's start is drawn (within its type) with probability proportional to its
+reach, the farthest eligible target, so that long slides are not starved. What gap to U(1, 10) cm remains is the
+library's axial coverage (goal_report shows it).
 
 Relocation (L): G* = (p0 + d u, exp(theta k) R0), d ~ U(0, 0.6 m), u uniform on the sphere, theta ~ U(0, 120 deg), k a
 uniform axis; u is redrawn while the object centre would end below MIN_OBJECT_Z (at most 100 tries, then u_z is
@@ -168,6 +171,7 @@ def _components(o: _Lib, rows: np.ndarray) -> dict[str, np.ndarray]:
     dax = np.abs(o.axial[None, :] - o.axial[rows, None])
     daz = np.abs(circ(o.roll[None, :] - o.roll[rows, None]))
     return {
+        "dax": dax,
         "side": o.side[None, :] == o.side[rows, None],
         "same_type": o.kind[None, :] == o.kind[rows, None],
         "ax_T": (dax >= T_RANGE[0] - EPS) & (dax <= T_RANGE[1] + EPS),
@@ -200,23 +204,27 @@ class GoalSampler:
         self.objects = list(objects)
         self.library = library
         self._libs = [_arrays(library.get(p.oid, [])) for p in self.objects]
-        self._has = [self._has_targets(o) for o in self._libs]  # (15, n) per object
+        self._has, self._reach = zip(*[self._targets(o) for o in self._libs]) if self._libs else ((), ())
 
     @staticmethod
-    def _has_targets(o: _Lib) -> np.ndarray:
-        """(15, n) bool: each start grasp has at least one eligible target for the task."""
-        by_rtg = {k: np.zeros(o.n, bool) for k in _RTG}
+    def _targets(o: _Lib) -> tuple[np.ndarray, np.ndarray]:
+        """(15, n) bool, each start grasp has at least one eligible target for the task; (15, n) m, the farthest
+        |d axial| among them (0 where there is none)."""
+        has = {k: np.zeros(o.n, bool) for k in _RTG}
+        reach = {k: np.zeros(o.n) for k in _RTG}
         for lo in range(0, o.n, _CHUNK):
             rows = np.arange(lo, min(o.n, lo + _CHUNK))
             c = _components(o, rows)
             for k in _RTG:
-                by_rtg[k][rows] = _combine(c, *k).any(1)
-        out = np.ones((len(TASKS), o.n), bool)  # L alone: the start itself
+                m = _combine(c, *k)
+                has[k][rows] = m.any(1)
+                reach[k][rows] = np.where(m, c["dax"], 0.0).max(1, initial=0.0)
+        out, far = np.ones((len(TASKS), o.n), bool), np.zeros((len(TASKS), o.n))  # L alone: the start itself
         for i in range(len(TASKS)):
             R, T, G, _ = flags(i)
             if R or T or G:
-                out[i] = by_rtg[(R, T, G)]
-        return out
+                out[i], far[i] = has[(R, T, G)], reach[(R, T, G)]
+        return out, far
 
     # -------------------------------------------------------------- queries
     def grasp(self, obj: int, i: int) -> Grasp:
@@ -237,13 +245,19 @@ class GoalSampler:
         """(n,) bool over the object's grasps: the task has an eligible target from that start (precomputed)."""
         return self._has[obj][task_index(task)]
 
+    def reach(self, obj: int, task: int | str) -> np.ndarray:
+        """(n,) m over the object's grasps: the farthest |d axial| among the task's eligible targets from that start
+        (0 where there is none; T tasks weight their starts by it)."""
+        return self._reach[obj][task_index(task)]
+
     def feasible(self, obj: int, task: int | str) -> bool:
         return bool(self._has[obj][task_index(task)].any())
 
     # -------------------------------------------------------------- draws
     def start(self, obj: int, task: int | str, rng: np.random.Generator) -> int:
-        """A start grasp: a type uniformly among those with a start that has an eligible target, then a start
-        uniformly among that type's."""
+        """A start grasp: a type uniformly among those with a start that has an eligible target, then a start among
+        that type's: uniformly, or for a task with T with probability proportional to its reach (ruling T4P2-a: long
+        slides are not starved)."""
         o, ok = self._libs[obj], self.has_target(obj, task)
         kinds = [k for k in range(len(TYPES)) if (ok & (o.kind == k)).any()]
         if not kinds:
@@ -251,10 +265,15 @@ class GoalSampler:
                              f"{self.objects[obj].oid}): no start grasp has an eligible target")  # fmt: skip
         k = kinds[int(rng.integers(len(kinds)))]
         starts = np.flatnonzero(ok & (o.kind == k))
+        if flags(task)[1]:
+            w = self.reach(obj, task)[starts]
+            return int(rng.choice(starts, p=w / w.sum()))
         return int(starts[rng.integers(len(starts))])
 
     def _pick(self, obj: int, start: int, task: int | str, rng: np.random.Generator) -> tuple[int, float, float]:
-        """(target, s_ax m, s_az deg): the target and the drawn offsets (NaN for an absent component)."""
+        """(target, s_ax m, s_az deg): the target and the drawn offsets (NaN for an absent component). T (ruling
+        T4P2-a): the direction along the axis uniformly among those with an eligible target, the offset U(1 cm,
+        min(10 cm, that direction's farthest eligible target)), the targets in that direction only."""
         R, T, _, _ = flags(task)
         e = self.eligible(obj, start, task)
         if len(e) == 0:
@@ -264,8 +283,14 @@ class GoalSampler:
         d = np.zeros(len(e))
         s_ax = s_az = float("nan")
         if T:
-            s_ax = (1.0 if rng.random() < 0.5 else -1.0) * rng.uniform(*T_RANGE)
-            d += ((o.axial[e] - o.axial[start] - s_ax) / SCORE_AXIAL) ** 2
+            dax = o.axial[e] - o.axial[start]  # eligible: |dax| >= 1 cm, so every target has a direction
+            dirs = [sg for sg in (1.0, -1.0) if (sg * dax > 0).any()]
+            sg = dirs[int(rng.integers(len(dirs)))]
+            keep = sg * dax > 0
+            e, d, dax = e[keep], d[keep], dax[keep]
+            hi = min(T_RANGE[1], float((sg * dax).max()))
+            s_ax = sg * rng.uniform(T_RANGE[0], max(T_RANGE[0], hi))
+            d += ((dax - s_ax) / SCORE_AXIAL) ** 2
         if R:
             s_az = (1.0 if rng.random() < 0.5 else -1.0) * rng.uniform(*R_SAMPLE)
             d += (circ(o.roll[e] - o.roll[start] - s_az) / SCORE_AZIMUTH) ** 2
@@ -338,8 +363,9 @@ def goal_report(sampler: GoalSampler, samples: int, rng: np.random.Generator) ->
     training resets draw it). Per task: the objects infeasible (oids); |d axial| (cm) and |d azimuth| (deg) between
     the start and target grasps (measured coordinates); the type-change and same-end shares; the object-to-hand
     rotation (deg) and the finger change (deg, mean |dq| over the 20 joints, T4-h) between them; the object's shift in
-    the hand (cm). T tasks: the drawn offset against the realized one (shortfall, cm; capped, the share more than a
-    grid step short: the start's side ran out). R tasks: the same in deg. L tasks: G*'s distance (m) and angle (deg)
+    the hand (cm). T tasks: the drawn offset against the realized one (shortfall, cm; short_1cm, the share landing
+    more than 1 cm short of the drawn offset), the share of realized |d axial| >= 5 cm (U(1, 10) cm: 0.56). R tasks:
+    the drawn offset and shortfall in deg (short_15deg: more than 15 deg short). L tasks: G*'s distance (m) and angle (deg)
     from G0 and its lowest z. G tasks: rotation and finger change binned by the pair's |roll difference|
     (grasps.ROLL_BINS)."""
     out: dict = {"samples": samples, "objects": len(sampler.objects), "tasks": {}}
@@ -377,12 +403,12 @@ def goal_report(sampler: GoalSampler, samples: int, rng: np.random.Generator) ->
         if T:
             short = np.abs(c["s_ax"]) - np.abs(c["dax"])
             rec["T"] = {"offset_cm": _stats(np.abs(c["s_ax"]), 100.0), "shortfall_cm": _stats(short, 100.0),
-                        "capped": float((short > SCORE_AXIAL + EPS).mean()),
-                        "below_5cm": float((np.abs(c["dax"]) < 0.05).mean())}  # fmt: skip
+                        "short_1cm": float((short > SCORE_AXIAL + EPS).mean()),
+                        "at_least_5cm": float((np.abs(c["dax"]) >= 0.05).mean())}  # fmt: skip
         if R:
             short = np.abs(c["s_az"]) - np.abs(c["daz"])
             rec["R"] = {"offset_deg": _stats(np.abs(c["s_az"])), "shortfall_deg": _stats(short),
-                        "capped": float((short > SCORE_AZIMUTH + EPS).mean())}  # fmt: skip
+                        "short_15deg": float((short > SCORE_AZIMUTH + EPS).mean())}  # fmt: skip
         if L:
             rec["L"] = {"distance_m": _stats(c["dist"]), "angle_deg": _stats(np.degrees(c["angle"])),
                         "z_min": float(c["z"].min())}  # fmt: skip
@@ -406,19 +432,30 @@ def format_report(rep: dict) -> str:
     """The goal report as a table."""
     lines = [f"goal report: {rep['samples']} goals per task, {rep['objects']} objects",
              f"{'task':5} {'feas':>5} {'|dax| cm min/med/max':>21} {'|daz| deg min/med/max':>22} {'G%':>4} "
-             f"{'rot deg mean/max':>17} {'finger mean/max':>16} {'T short cm / capped':>20} "
+             f"{'rot deg mean/max':>17} {'finger mean/max':>16} {'T short cm / >1cm':>20} "
              f"{'L m mean/max, deg mean/max, zmin':>34}"]  # fmt: skip
     for name, r in rep["tasks"].items():
         if "axial_cm" not in r:
             lines.append(f"{name:5} {r['feasible']:5d}  (no feasible object)")
             continue
-        t = f"{r['T']['shortfall_cm']['mean']:.2f} / {100 * r['T']['capped']:.0f}%" if "T" in r else "-"
+        t = f"{r['T']['shortfall_cm']['mean']:.2f} / {100 * r['T']['short_1cm']:.0f}%" if "T" in r else "-"
         L = r.get("L")
         lt = (f"{L['distance_m']['mean']:.2f}/{L['distance_m']['max']:.2f}, {L['angle_deg']['mean']:.0f}/"
               f"{L['angle_deg']['max']:.0f}, {L['z_min']:.2f}") if L else "-"  # fmt: skip
         lines.append(f"{name:5} {r['feasible']:5d} {_fmt(r['axial_cm']):>21} {_fmt(r['azimuth_deg']):>22} "
                      f"{100 * r['type_change']:4.0f} {_fmt(r['rotation_deg'], ('mean', 'max')):>17} "
                      f"{_fmt(r['finger_deg'], ('mean', 'max')):>16} {t:>20} {lt:>34}")  # fmt: skip
+    lines.append(
+        "T goals, realized |d axial| cm min / median / p90 / max (U(1, 10): 1 / 5.5 / 9.1 / 10), drawn offset "
+        "median, > 1 cm short, >= 5 cm (U(1, 10): 56 %)"
+    )
+    for name, r in rep["tasks"].items():
+        if "T" in r:
+            t = r["T"]
+            lines.append(
+                f"  {name:5} {_fmt(r['axial_cm'], ('min', 'median', 'p90', 'max'))}  "
+                f"{t['offset_cm']['median']:.1f}  {100 * t['short_1cm']:.0f} %  {100 * t['at_least_5cm']:.0f} %"
+            )
     lines.append("G goals by |roll difference| (deg): goals, rotation mean")
     for name, r in rep["tasks"].items():
         if "G_by_roll_difference" in r:
