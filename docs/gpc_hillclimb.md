@@ -157,6 +157,16 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
   **0.035**: **passes the bar** (>= 0.90, <= 0.10). Held-out cross-entropy 5.11 vs 1.08 on training clips. Motion
   spread is small: free 10 s pose APD 0.079 m, root APD 0.24 m. One quality evaluation takes ~15 min (6 threads,
   shared).
+- Earlier checkpoints pass too (quality, shared wall time): it 250 (1.50 h) survival 0.910, fall-or-stuck 0.098;
+  it 500 (2.90 h) 0.957 / 0.088; it 750 (4.08 h) 0.979 / 0.051; it 1000 0.967 / 0.035. Pose APD falls as it trains
+  (0.147, 0.102, 0.074, 0.079 m) and the held-out / training cross-entropy gap widens (4.24 / 2.00 at it 250, 5.11 /
+  1.08 at it 1000): the prior grows more conservative as it fits the training clips.
+- **Ruling (Stage 2 bar), as for Stage 1:** the floor alone is cleared by the reference's first checkpoint, so it
+  cannot measure speed. The Stage 2 bar is the reference's best evaluated checkpoint over its run, chosen by the
+  largest survival minus fall-or-stuck rate; a run reaches the bar at its first checkpoint with survival >= and
+  fall-or-stuck <= that checkpoint's values. The reference's time is the training time of that checkpoint. Its
+  checkpoints are scored as they are written (`evaluate_prior --watch`). Cost if wrong: the bar is set by a
+  best-of-N pick (sampling error ~0.008 per rate), as Stage 1's was.
 - **Ruling (Stage 2 guard):** the bar measures only staying up, which a prior that mostly stands passes. A faster
   prior is accepted only if its free 10 s pose APD is at least 80 % of the reference's at the reference's first
   passing checkpoint (as Stage 1's code-richness rule guards against collapsed codes). Cost if wrong: a fast prior
