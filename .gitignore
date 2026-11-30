@@ -230,3 +230,6 @@ MUJOCO_LOG.TXT
 
 # macOS Finder metadata
 .DS_Store
+
+# git worktrees
+.worktrees/
