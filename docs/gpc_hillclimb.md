@@ -121,6 +121,13 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
   0.571; 2300, 2400, 2700, 2800), **best with none failed 0.582 at it 2800**, 0.588 at it 2900 with 2 failed.
   `tok_ppl` 1687 (passes). Training return 0.612 at it 3000. **Worked, modestly** (+0.015 and clean checkpoints);
   kept. Still below the bar (0.634) and rising ~0.01 per 500 iterations.
+- **H2 H1 + 2048-wide world model** (`logs/gpc/gt_h2_s0`, restarted; shared with Stage 2, 5.92 h, not a timing):
+  best with none failed **0.569 at it 2600**; `tok_ppl` 1168 (**fails** the 80 % rule); world-model loss at it 3000
+  0.208 vs H3's 0.133 (the 8x world-model step size was tuned for the 1024-wide model). **Did not work**: no return
+  gain, poorer codes, +cost. Rejected.
+- Per iteration the GPC tracker trails the reference by ~0.025-0.03 from it 1000 on (ref 0.485 / 0.599 / 0.606 at
+  it 1000 / 2000 / 3000, H3 0.476 / 0.572 / 0.579). Next: **H4** H3 + policy batch 2560 (the reference uses 4096;
+  policy-gradient variance is the likeliest per-iteration gap), `logs/gpc/gt_h4_s0`, shared with Stage 2.
 - H2 was restarted from scratch at 17:05 (a stopped run keeps no resumable state; the stalled copy is in the
   scratchpad's `aborted/`).
 - **Ruling (Stage 2 teacher):** no GPC tracker reaches the spec's 0.82 gate (the reference ends at 0.634, our RL
@@ -161,6 +168,8 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
   it 500 (2.90 h) 0.957 / 0.088; it 750 (4.08 h) 0.979 / 0.051; it 1000 0.967 / 0.035. Pose APD falls as it trains
   (0.147, 0.102, 0.074, 0.079 m) and the held-out / training cross-entropy gap widens (4.24 / 2.00 at it 250, 5.11 /
   1.08 at it 1000): the prior grows more conservative as it fits the training clips.
+- Quality, continued: it 1250 0.961 / 0.043; it 1500 0.922 / 0.057; it 1750 0.947 / 0.045. Best so far by survival
+  minus fall-or-stuck: it 1000 (0.932); a plateau with sampling noise from it 750 on.
 - **Ruling (Stage 2 bar), as for Stage 1:** the floor alone is cleared by the reference's first checkpoint, so it
   cannot measure speed. The Stage 2 bar is the reference's best evaluated checkpoint over its run, chosen by the
   largest survival minus fall-or-stuck rate; a run reaches the bar at its first checkpoint with survival >= and
