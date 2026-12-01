@@ -36,10 +36,13 @@ Reported with it (goal_findings: two Phase 1 findings, docs/dexgo_hillclimb.md):
     python -m supermimic_mlx.dex.dexgo.evaluate --all logs/dexgo/run
 
 --ckpt PATH writes PATH_dexgo_eval.json (the summaries, findings, skipped pairs and every episode's outcome) and
-PATH_dexgo_eval.md next to the checkpoint. --all RUN_DIR evaluates, in iteration order, every ckpt_* without a
-_dexgo_eval.json and keeps RUN_DIR/dexgo_eval.csv (one row per evaluated checkpoint, by iteration). It then prints the
-first checkpoint that meets all three targets with its training wall time: spec ruling 5's headline, which counts only
-full evaluations (--goals 16; a reduced evaluation that meets them is named as a candidate).
+PATH_dexgo_eval.md next to the checkpoint, the training objects included (--train_goals 4). --all RUN_DIR evaluates, in
+iteration order, every ckpt_* without a _dexgo_eval.json, on the test objects only unless --train_goals is given (the
+training-object pass is for chosen checkpoints, e.g. the final one), and keeps RUN_DIR/dexgo_eval.csv (one row per
+evaluated checkpoint, by iteration, with its --goals and --envs: rows are comparable only at the same --envs). It then
+prints the first checkpoint that meets all three targets with its training wall time: spec ruling 5's headline, which
+counts only full evaluations (--goals 16; a reduced evaluation that meets them is named as a candidate). A checkpoint
+whose meta has no finite wall_time is refused: it cannot carry a headline.
 """
 
 from __future__ import annotations
@@ -75,7 +78,7 @@ T_BINS = (("1-3", 0.0, 3.0), ("3-5", 3.0, 5.0), ("5-10", 5.0, math.inf))  # cm, 
 PAPER_T = {"min": 1.0, "p10": 1.9, "median": 5.5, "p90": 9.1, "max": 10.0, "at_least_5cm": 5 / 9}  # U(1, 10) cm
 CSV_NAME = "dexgo_eval.csv"
 CSV_COLS = ["iteration", "train_wall_h", *EVAL_TYPES, *GROUPS, *(f"{c}_relaxed" for c in (*EVAL_TYPES, *GROUPS)),
-            "drop_rate", "meets_target", "goals"]  # fmt: skip
+            "drop_rate", "meets_target", "goals", "envs"]  # fmt: skip
 EPS = 1e-9
 
 
@@ -142,6 +145,8 @@ def _rate(n: int, d: int) -> float | None:
 
 def _type_stats(outs: list[dict]) -> dict:
     n = len(outs)
+    if any(o["success_default"] + o["drop"] + o["unstable"] > 1 for o in outs):
+        raise ValueError("an outcome is more than one of default success, drop and unstable (they are exclusive)")
     nd, nr = sum(o["success_default"] for o in outs), sum(o["success_relaxed"] for o in outs)
     ndrop, nu = sum(o["drop"] for o in outs), sum(o["unstable"] for o in outs)
     steps = [o["steps"] for o in outs if o["success_default"]]
@@ -410,14 +415,18 @@ def _write(path: str, text: str) -> None:
 
 def evaluate_checkpoint(base: str, a) -> dict:
     """Evaluate the checkpoint `base` (ckpt_NNNNNN) with the CLI's options a; write base_dexgo_eval.md, then
-    base_dexgo_eval.json (its presence marks the checkpoint evaluated)."""
+    base_dexgo_eval.json (its presence marks the checkpoint evaluated). ValueError, before any evaluation, if the
+    checkpoint's meta has no finite wall_time (the headline is its training time)."""
     from ..networks import load_actor_checkpoint
 
     with open(base + ".json") as f:
         meta = json.load(f)
+    wall = meta.get("wall_time")
+    if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not math.isfinite(wall):
+        raise ValueError(f"{base}.json: wall_time is {wall!r}, not a finite number of training seconds")
+    wall = float(wall)
     res = evaluate_dexgo(load_actor_checkpoint(base), a.grasp_library, num_envs=a.envs, goals=a.goals,
                          train_goals=a.train_goals, seed=a.seed, verbose=True)  # fmt: skip
-    wall = float(meta.get("wall_time", math.nan))
     res["checkpoint"] = {"path": base, "iteration": meta.get("iteration"), "wall_time": wall,
                          "train_wall_h": wall / 3600.0, "sim_steps": meta.get("sim_steps"),
                          "saved_at": meta.get("saved_at")}  # fmt: skip
@@ -438,13 +447,15 @@ def csv_row(res: dict) -> dict:
     for c, suffix in (("success_default", ""), ("success_relaxed", "_relaxed")):
         row.update({f"{k}{suffix}": _num(t["types"].get(k, {}).get(c)) for k in EVAL_TYPES})
         row.update({f"{g}{suffix}": _num(t["groups"][g][c]) for g in GROUPS})
-    row.update(drop_rate=_num(t["drop_rate"]), meets_target=int(t["meets_target"]["all"]), goals=res["config"]["goals"])
+    row.update(drop_rate=_num(t["drop_rate"]), meets_target=int(t["meets_target"]["all"]), goals=res["config"]["goals"],
+               envs=res["config"]["num_envs"])  # fmt: skip
     return row
 
 
 def update_csv(run_dir: str) -> list[dict]:
     """RUN_DIR/dexgo_eval.csv: its rows, with each checkpoint's _dexgo_eval.json (the source where both exist) added,
-    sorted by iteration and written atomically. Returns the rows."""
+    sorted by iteration and written atomically in CSV_COLS (a row from an older layout keeps its values, a column it
+    lacks stays empty). Returns the rows."""
     path = os.path.join(run_dir, CSV_NAME)
     rows: dict[int, dict] = {}
     if os.path.exists(path):
@@ -468,10 +479,13 @@ def update_csv(run_dir: str) -> list[dict]:
 def headline(rows: list[dict]) -> str:
     """Spec ruling 5's headline from dexgo_eval.csv's rows: the first checkpoint whose full evaluation meets all three
     targets, with its training wall time."""
-    lines = [f"{'iteration':>9} {'train h':>8} {'same-type':>9} {'type chg':>9} {'full':>6} {'drops':>6} goals"]
+    lines = [f"{'iteration':>9} {'train h':>8} {'same-type':>9} {'type chg':>9} {'full':>6} {'drops':>6} goals envs"]
     for r in rows:
         lines.append(f"{r['iteration']:>9} {float(r['train_wall_h']):8.3f} {r['same_type']:>9} {r['type_change']:>9} "
-                     f"{r['full']:>6} {r['drop_rate']:>6} {r['goals']}")  # fmt: skip
+                     f"{r['full']:>6} {r['drop_rate']:>6} {r['goals']:>5} {r.get('envs') or '-'}")  # fmt: skip
+    envs = sorted({str(r.get("envs") or "-") for r in rows})
+    if len(envs) > 1:
+        lines.append(f"note: rows evaluated at different --envs ({', '.join(envs)}) are not strictly comparable")
     meets = [r for r in rows if str(r["meets_target"]) == "1"]
     full = [r for r in meets if int(r["goals"]) >= FULL_GOALS]
     targets = " / ".join(f"{TARGET[g]}" for g in GROUPS)
@@ -500,9 +514,12 @@ def main(argv: list[str] | None = None) -> None:
         "--envs", type=int, default=1024, help="at most this many worlds (episodes spread evenly over rounds)"
     )
     p.add_argument("--goals", type=int, default=FULL_GOALS, help="goals per (test object, type)")
-    p.add_argument("--train_goals", type=int, default=4, help="goals per (training object, type); 0 skips them")
+    p.add_argument("--train_goals", type=int, default=None, help="goals per (training object, type); 0 skips them "
+                   "(default: 4 with --ckpt, 0 with --all)")  # fmt: skip
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args(argv)
+    if a.train_goals is None:
+        a.train_goals = 4 if a.ckpt else 0
     if a.ckpt:
         base = _base(a.ckpt)
         res = evaluate_checkpoint(base, a)

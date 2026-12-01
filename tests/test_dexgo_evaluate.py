@@ -6,6 +6,7 @@ data/ reads), at most 16 worlds on one thread."""
 import csv
 import functools
 import json
+import math
 from collections import Counter
 
 import mlx.core as mx
@@ -105,6 +106,10 @@ def test_outcomes_do_not_depend_on_the_batch():
     assert len({o["steps"] for o in a}) > 1, (
         "fixture: every episode ended alike, which tests no spec-to-outcome mapping"
     )
+    assert any(o["drop"] for o in a) and any(o["steps"] == 30 and not o["drop"] for o in a)  # drops and time-outs
+    summ = EV.summarize(a, specs)
+    assert all(r["timeouts"] >= 0 for r in summ["types"].values())
+    assert sum(r["n_default"] + r["n_drop"] + r["unstable"] + r["timeouts"] for r in summ["types"].values()) == 16
 
 
 def test_episode_limit_and_counts(monkeypatch):
@@ -132,7 +137,7 @@ def test_episode_limit_and_counts(monkeypatch):
     for t, r in summ["types"].items():
         mine = [o for o, s in zip(out, specs) if GO.TASKS[s.task] == t]
         n = len(mine)
-        assert r["episodes"] == n == 2
+        assert r["episodes"] == n == 2 and r["timeouts"] >= 0
         assert r["n_default"] + r["n_drop"] + r["unstable"] + r["timeouts"] == n
         assert r["n_default"] == sum(o["success_default"] for o in mine)
         assert r["n_drop"] == sum(o["drop"] for o in mine) and r["unstable"] == sum(o["unstable"] for o in mine)
@@ -150,9 +155,23 @@ def _synthetic(rates: dict) -> tuple[list, list]:
     for t, (d, r) in rates.items():
         for k in range(10):
             specs.append(GO.EpisodeSpec(0, GO.TASKS.index(t), 0, np.array([1.0, 0, 0, 0]), 0, np.zeros(3), np.eye(3)))
-            outs.append({"success_default": k < d, "success_relaxed": k < r, "drop": k >= 8, "unstable": False,
-                         "steps": 40 if k < d else (12 if k >= 8 else 1200)})  # fmt: skip
+            drop = k >= max(d, 8)  # the last two episodes drop unless they succeeded (the outcomes are exclusive)
+            outs.append({"success_default": k < d, "success_relaxed": k < r, "drop": drop, "unstable": False,
+                         "steps": 40 if k < d else (12 if drop else 1200)})  # fmt: skip
     return outs, specs
+
+
+def test_outcome_categories_exclusive():
+    """Default success, drop, unstable and time-out partition the episodes: a drop on the last step is a drop, not a
+    time-out, so time-outs are never negative; an outcome claiming two of them is refused."""
+    base = {"success_default": False, "success_relaxed": False, "drop": False, "unstable": False, "steps": 1200}
+    outs = [base, {**base, "drop": True}, {**base, "unstable": True, "steps": 7},
+            {**base, "success_default": True, "success_relaxed": True, "steps": 50}]  # fmt: skip
+    specs = _synthetic({"RL": (0, 0)})[1][:4]
+    r = EV.summarize(outs, specs)["types"]["RL"]
+    assert (r["n_default"], r["n_drop"], r["unstable"], r["timeouts"]) == (1, 1, 1, 1)
+    with pytest.raises(ValueError, match="exclusive"):
+        EV.summarize([{**base, "drop": True, "unstable": True}], specs[:1])
 
 
 def _cells(md: str) -> list[list[str]]:
@@ -191,35 +210,47 @@ def test_table1_layout():
     assert sure["meets_target"]["all"]
 
 
-def _checkpoint(run, it: int, wall: float, seed: int) -> None:
+def _checkpoint(run, it: int, wall, seed: int) -> None:
+    """A random-actor checkpoint; wall None leaves wall_time out of its meta."""
     mx.random.seed(seed)
     actor = Actor(141, 26)
     meta = {"iteration": it, "wall_time": wall, "sim_steps": 64 * it, "saved_at": "2026-11-30 12:00:00",
             "args": {"task": "dexgo"}}  # fmt: skip
+    if wall is None:
+        del meta["wall_time"]
     save_tree(str(run / f"ckpt_{it:06d}"), {"pi": flat(actor.parameters()), "meta": meta})
 
 
 def test_all_mode_csv(tmp_path, monkeypatch):
-    """--all over a run with two random-actor checkpoints (goals 1, train_goals 0, episodes cut to 20 steps; a test
-    library with 2 of the 46 objects, the other 44 skipped for every type): each checkpoint gets its json and md, the
-    csv has two rows by iteration with train_wall_h from the meta; a second --all evaluates nothing new."""
+    """--all over a run with two random-actor checkpoints (goals 1, episodes cut to 20 steps; a test library with 2 of
+    the 46 objects, the other 44 skipped for every type) and a dexgo_eval.csv in the earlier layout (no envs column)
+    holding a row of a checkpoint no longer there: --all defaults to no training-object pass; each checkpoint gets its
+    json and md; the csv keeps the old row (envs empty) and adds two rows, by iteration, with train_wall_h from the
+    meta, the goals and the --envs; a second --all evaluates nothing new."""
     root = tmp_path / "grasps"
     write_library(root, "test", _lib())
     run = tmp_path / "run"
     run.mkdir()
     _checkpoint(run, 200, 1800.0, 1)
     _checkpoint(run, 100, 900.0, 0)
+    old_cols = EV.CSV_COLS[: EV.CSV_COLS.index("envs")]
+    old = {c: "" for c in old_cols} | {"iteration": "50", "train_wall_h": "0.100000", "same_type": "1.00",
+                                       "drop_rate": "90.00", "meets_target": "0", "goals": "16"}  # fmt: skip
+    with open(run / "dexgo_eval.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, old_cols)
+        w.writeheader()
+        w.writerow(old)
     calls = []
     real = EV.evaluate_dexgo
 
     def short(*a, **k):
-        calls.append(a)
+        calls.append(k)
         return real(*a, **k, max_steps=20)
 
     monkeypatch.setattr(EV, "evaluate_dexgo", short)
-    argv = ["--all", str(run), "--grasp_library", str(root), "--goals", "1", "--train_goals", "0", "--envs", "16"]
+    argv = ["--all", str(run), "--grasp_library", str(root), "--goals", "1", "--envs", "16"]
     EV.main(argv)
-    assert len(calls) == 2
+    assert len(calls) == 2 and all(k["train_goals"] == 0 for k in calls)
     for it in (100, 200):
         res = json.load(open(run / f"ckpt_{it:06d}_dexgo_eval.json"))
         assert res["checkpoint"]["iteration"] == it and res["train"] is None
@@ -230,11 +261,41 @@ def test_all_mode_csv(tmp_path, monkeypatch):
         assert "| ours, default |" in md and "roll difference" in md and "U(1, 10)" in md
     text = (run / "dexgo_eval.csv").read_text()
     rows = list(csv.DictReader(text.splitlines()))
-    assert [int(r["iteration"]) for r in rows] == [100, 200]
-    assert [float(r["train_wall_h"]) for r in rows] == pytest.approx([0.25, 0.5])
+    assert [int(r["iteration"]) for r in rows] == [50, 100, 200]
+    assert rows[0] == old | {"envs": ""}
+    assert [float(r["train_wall_h"]) for r in rows[1:]] == pytest.approx([0.25, 0.5])
     cols = ["iteration", "train_wall_h", *GO.EVAL_TYPES, *GO.GROUPS, *(f"{c}_relaxed" for c in (*GO.EVAL_TYPES,
-            *GO.GROUPS)), "drop_rate", "meets_target"]  # fmt: skip
-    assert list(rows[0])[: len(cols)] == cols
-    assert all(r["meets_target"] in ("0", "1") for r in rows)
+            *GO.GROUPS)), "drop_rate", "meets_target", "goals", "envs"]  # fmt: skip
+    assert list(rows[0]) == cols
+    assert all(r["meets_target"] in ("0", "1") and (r["goals"], r["envs"]) == ("1", "16") for r in rows[1:])
     EV.main(argv)
     assert len(calls) == 2 and (run / "dexgo_eval.csv").read_text() == text
+
+
+class _Stop(Exception):
+    pass
+
+
+def test_ckpt_mode_wall_time_and_defaults(tmp_path, monkeypatch):
+    """--ckpt refuses, before evaluating, a checkpoint whose meta has no finite wall_time (missing, NaN, a string): it
+    could not carry a headline; with a valid one it runs the training-object pass by default (train_goals 4)."""
+    calls = []
+
+    def stub(*a, **k):
+        calls.append(k)
+        raise _Stop
+
+    monkeypatch.setattr(EV, "evaluate_dexgo", stub)
+    for it, wall in ((1, None), (2, float("nan")), (3, "1.0")):
+        _checkpoint(tmp_path, it, wall, 0)
+        with pytest.raises(ValueError, match="wall_time"):
+            EV.main(["--ckpt", str(tmp_path / f"ckpt_{it:06d}")])
+    assert math.isnan(json.load(open(tmp_path / "ckpt_000002.json"))["wall_time"]) and not calls
+    assert not list(tmp_path.glob("*_dexgo_eval.*"))
+    _checkpoint(tmp_path, 4, 60.0, 0)
+    with pytest.raises(_Stop):
+        EV.main(["--ckpt", str(tmp_path / "ckpt_000004")])
+    assert calls[-1]["train_goals"] == 4
+    with pytest.raises(_Stop):
+        EV.main(["--ckpt", str(tmp_path / "ckpt_000004"), "--train_goals", "0"])
+    assert calls[-1]["train_goals"] == 0
