@@ -29,8 +29,9 @@ position and then MuJoCo's distance query); pinches put the object's axis where 
 of its width (the fingers' closing path is precomputed), offset towards the palm by half its half width so that the
 fingertips meet it below its equator (seen from the palm), not above it, where the squeeze would push it out.
 
-The check (check(), spec section 3), in worlds of a DexGoEnv built with randomize=False, the hand palm down at the
-workspace centre (gravity pulls the object away from the palm):
+The check (check(), spec section 3), in worlds of a DexGoEnv built with randomize=False and without noslip
+(noslip_iterations=CHECK_NOSLIP_ITERATIONS: the library was generated so, before the training scene took noslip, ruling
+P3-c), the hand palm down at the workspace centre (gravity pulls the object away from the palm):
     1. reset into the candidate with the fingers open; the object held in place (scene.hold_objects, a weld);
     2. close the fingers along the straight joint-space path from the open to the closed pre-shape over 0.5 s; each
        finger stops when it first touches the object, its command then a fixed share of the path past that point (the
@@ -87,6 +88,10 @@ LIFT = 0.05  # m
 TILT = np.deg2rad(20.0)
 POS_TOL, ROT_TOL = 0.01, np.deg2rad(10.0)  # shake and hold, from the stored grasp
 SETTLE_POS_TOL, SETTLE_ROT_TOL = 0.02, np.deg2rad(20.0)  # the stored grasp from the release pose (ruling T4-i)
+# The check's physics: the scene without noslip, as the library on disk was generated and rulings T4-a / T4-i measured.
+# With the training scene's noslip (scene.NOSLIP_ITERATIONS) the shake shakes the light rod's enveloping grasps more
+# (2 cm off centre: 20 of 24 azimuths accepted, not 24; the largest shake deviation 30 deg, not 3.7).
+CHECK_NOSLIP_ITERATIONS = 0
 
 # palm down: hand x = world x, hand y (the palm normal) = world -z, hand z (the wrist side) = world y
 WRIST_QUAT = nprot.mat_to_quat(np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]))
@@ -394,6 +399,9 @@ def run_check(env: E.DexGoEnv, p: ObjectParams, cands: list[Candidate]) -> dict[
     finger_cmd (20). Poses are the object's in the wrist frame."""
     if env.randomize:
         raise ValueError("the grasp check needs a DexGoEnv with randomize=False")
+    if env.model.opt.noslip_iterations != CHECK_NOSLIP_ITERATIONS:
+        raise ValueError(f"the grasp check needs a DexGoEnv with noslip_iterations={CHECK_NOSLIP_ITERATIONS} "
+                         "(CHECK_NOSLIP_ITERATIONS)")  # fmt: skip
     oi, n = _object_index(env, p), len(cands)
     out = {k: np.zeros(n) for k in ("max_disp", "max_rot", "settle_disp", "settle_rot", "shake_disp", "shake_rot")}
     out.update(

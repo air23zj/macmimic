@@ -1,11 +1,19 @@
 """DexGO scene (supermimic_mlx.dex.dexgo.scene): model layout, per-world object swap against dedicated models, swap
-after a reset, per-world mass properties and mesh centring, the wrist weld and the object hold."""
+after a reset, per-world mass properties and mesh centring, the wrist weld, the object hold, and library grasps held
+still without creeping in the hand (noslip)."""
+
+from pathlib import Path
 
 import mujoco
 import numpy as np
+import pytest
 from mujoco.batch import Batch
 
+from supermimic_mlx import nprot
+from supermimic_mlx.dex.dexgo import env as E
+from supermimic_mlx.dex.dexgo import grasps
 from supermimic_mlx.dex.dexgo import scene as sc
+from supermimic_mlx.dex.dexgo.goals import random_rotation
 from supermimic_mlx.dex.dexgo.objects import com, mesh_vertices, primitive
 from supermimic_mlx.dex.dexgo.objects import test_objects as _test_objects
 from supermimic_mlx.dex.dexgo.objects import train_objects as _train_objects
@@ -36,6 +44,7 @@ def test_model_layout():
     m, ix = sc.build_model(OBJECTS)
     assert m.opt.timestep == 1.0 / 120.0 and sc.DECIMATION == 6
     assert m.opt.integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST and m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    assert m.opt.impratio == 10.0 and m.opt.noslip_iterations == sc.NOSLIP_ITERATIONS == 5
     assert np.allclose(m.opt.gravity, (0.0, 0.0, -9.81))
     assert not m.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_GRAVITY
     # 26 actuated DoF: the 6 wrist dofs (mocap weld) + 20 position-actuated fingers; then the object's 6
@@ -256,3 +265,45 @@ def test_wrist_weld_tracks_step():
                         reached.append(axis @ v / 0.06)
             assert 0.9 <= reached[sc.DECIMATION - 1] <= 1.1, (kind, axis)
             assert max(reached[sc.DECIMATION :]) <= 1.0, (kind, axis)
+
+
+TEST_LIBRARY = Path(__file__).resolve().parents[1] / "data" / "dexgo" / "grasps" / "test"
+HOLD_OBJECTS = 8  # test-split objects, evenly spaced, one seeded library grasp each
+HOLD_STEPS = 40  # control steps: 2 s
+
+
+@pytest.mark.skipif(not TEST_LIBRARY.exists(), reason="the DexGO grasp library (data/dexgo/grasps) is not generated")
+def test_library_grasps_hold_still():
+    """Contact creep (ruling P3-c): physics-checked library grasps held still (zero action: the wrist target re-anchored
+    on the measured pose, the finger commands kept) for 2 s, the palm in a uniform random orientation as an episode
+    draws it, gravity on, the objects' own physics: the object's wrist-frame pose stays within a mean 0.3 cm and 3 deg
+    of the grasp's. Measured: 0.037 cm / 0.32 deg (worst grasp 0.07 cm / 0.6 deg); without noslip the same grasps
+    drift 0.31 cm / 3.7 deg (worst 0.6 cm / 6.2 deg). The model runs noslip, NOSLIP_ITERATIONS = 5. The draw is seed
+    0's, the first tried: of ten seeded handfuls, 7 pass with noslip and none without; one ejected object or slipping
+    grasp is enough to break a mean of 8 (docs/dexgo_hillclimb.md, "Contact creep and noslip")."""
+    objects = _test_objects()
+    library = grasps.load_library(TEST_LIBRARY, objects)
+    objects = [o for o in objects if library.get(o.oid)]
+    sel = [objects[i] for i in np.linspace(0, len(objects) - 1, HOLD_OBJECTS).round().astype(int)]
+    rng = np.random.default_rng(0)
+    held, wrist_quat = [], []
+    for p in sel:
+        held.append(library[p.oid][int(rng.integers(len(library[p.oid])))])
+        wrist_quat.append(random_rotation(rng))
+    n = len(sel)
+    env = E.DexGoEnv(n, sel, seed=0, nthread=1, randomize=False, action_frame="wrist")
+    assert env.model.opt.noslip_iterations == 5
+    oiw = np.stack([g.object_in_wrist for g in held])
+    cmd = np.stack([np.full(E.NF, np.nan) if g.finger_cmd is None else g.finger_cmd for g in held])
+    env.reset(np.arange(n), np.arange(n), np.broadcast_to(sc.WORKSPACE_CENTRE, (n, 3)), np.stack(wrist_quat),
+              np.stack([g.finger_q for g in held]), oiw, cmd)  # fmt: skip
+    for _ in range(HOLD_STEPS):
+        s = env.step(np.zeros((n, E.NUM_ACTIONS)))
+    assert not env.unstable().any()
+    Rw = nprot.quat_to_mat(s["wrist_quat"])
+    pC = np.einsum("nji,nj->ni", Rw, s["object_pos"] - s["wrist_pos"])
+    RC = np.swapaxes(Rw, -1, -2) @ nprot.quat_to_mat(s["object_quat"])
+    drift_cm = 100.0 * np.linalg.norm(pC - oiw[:, :3], axis=-1)
+    cos = (np.einsum("nij,nij->n", RC, nprot.quat_to_mat(oiw[:, 3:])) - 1.0) / 2.0
+    drift_deg = np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
+    assert drift_cm.mean() < 0.3 and drift_deg.mean() < 3.0, (drift_cm.round(3), drift_deg.round(2))

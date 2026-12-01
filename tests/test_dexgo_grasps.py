@@ -70,9 +70,12 @@ def test_candidate_grid():
 
 def test_check_accepts_and_rejects():
     """A centred enveloping grasp of a light round rod is accepted at four azimuths (the object stays within 1 cm / 10
-    deg and the palm and >= 3 fingers touch it); the same candidates with the fingers left open are rejected."""
+    deg and the palm and >= 3 fingers touch it); the same candidates with the fingers left open are rejected. The check
+    refuses an env with the training scene's noslip (it runs without, CHECK_NOSLIP_ITERATIONS)."""
     cands = _at(LIGHT, "envelop_wrap", 0.0, (0.0, 90.0, 180.0, 270.0))
-    env = E.DexGoEnv(4, [LIGHT], seed=0, nthread=1, randomize=False)
+    with pytest.raises(ValueError, match="noslip"):
+        G.run_check(E.DexGoEnv(1, [LIGHT], seed=0, nthread=1, randomize=False), LIGHT, cands[:1])
+    env = E.DexGoEnv(4, [LIGHT], seed=0, nthread=1, randomize=False, noslip_iterations=G.CHECK_NOSLIP_ITERATIONS)
     r = G.run_check(env, LIGHT, cands)
     assert r["accepted"].all(), (r["max_disp"], np.degrees(r["max_rot"]))
     assert np.all(r["max_disp"] <= G.POS_TOL) and np.all(r["max_rot"] <= G.ROT_TOL)
@@ -106,7 +109,9 @@ def test_end_heavy_pinch():
     from its CoM are rejected too. Train object 1 (30.6 cm, CoM 0.68) pinched at -0.03, azimuth 120 (accepted when only
     the shake counted) turns 30+ deg in its settle and the settle bound rejects it. A light hexagonal rod pinched at its
     centre on its flats is accepted (the check does not reject every pinch)."""
-    env = E.DexGoEnv(24, [HEAVY, TRAIN1, HEX], seed=0, nthread=1, randomize=False)
+    env = E.DexGoEnv(
+        24, [HEAVY, TRAIN1, HEX], seed=0, nthread=1, randomize=False, noslip_iterations=G.CHECK_NOSLIP_ITERATIONS
+    )
     for axial in (-0.03, -0.10, -0.14):
         r = G.run_check(env, HEAVY, _at(HEAVY, "pinch_across", axial))
         assert not r["accepted"].any(), axial
@@ -124,7 +129,7 @@ def test_envelop_seats_then_holds():
     """Ruling T4-i: an enveloping grasp of the light round rod 2 cm off centre seats onto the finger cage after the
     release, 12-15 deg and ~1 cm (beyond the 1 cm / 10 deg shake bound, within the 2 cm / 20 deg settle bound), then
     holds through the shake within ~2 deg / 1 mm of that stored pose: accepted."""
-    env = E.DexGoEnv(3, [LIGHT], seed=0, nthread=1, randomize=False)
+    env = E.DexGoEnv(3, [LIGHT], seed=0, nthread=1, randomize=False, noslip_iterations=G.CHECK_NOSLIP_ITERATIONS)
     r = G.run_check(env, LIGHT, _at(LIGHT, "envelop_wrap", 0.02, (0.0, 90.0, 165.0)))
     assert np.all(r["settle_rot"] > G.ROT_TOL) and np.all(r["settle_rot"] <= np.deg2rad(16.0))
     assert np.all(r["settle_disp"] <= 0.015)

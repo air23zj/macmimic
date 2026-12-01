@@ -119,15 +119,16 @@ class DexGoEnv:
     """N worlds of the DexGO scene: grasp resets, the incremental wrist and finger action, Table S1 randomization."""
 
     def __init__(self, num_envs: int, objects: list[ObjectParams], seed: int, nthread: int | None = None,
-                 randomize: bool = True, action_frame: str = "world"):  # fmt: skip
+                 randomize: bool = True, action_frame: str = "world", noslip_iterations: int | None = None):  # fmt: skip
         """objects: the objects worlds may hold (reset's object_ids index this list); nthread: simulation threads
         (default SIM_THREADS or the CPU count), at most one per 8 worlds; action_frame: "world" or "wrist", the frame
-        of the wrist action's increments (see the module docstring)."""
+        of the wrist action's increments (see the module docstring); noslip_iterations: the model's (None: the scene's
+        NOSLIP_ITERATIONS; the grasp check runs with grasps.CHECK_NOSLIP_ITERATIONS)."""
         if action_frame not in ACTION_FRAMES:
             raise ValueError(f"action_frame must be one of {ACTION_FRAMES}, got {action_frame!r}")
         self.N, self.objects, self.randomize, self.action_frame = num_envs, list(objects), randomize, action_frame
         self.rng = np.random.default_rng(seed)
-        self.model, self.index = m, ix = sc.build_model(self.objects)
+        self.model, self.index = m, ix = sc.build_model(self.objects, noslip_iterations)
         self.decimation = sc.DECIMATION
         nthread = nthread if nthread is not None else int(os.environ.get("SIM_THREADS", os.cpu_count() or 8))
         self.batch = b = Batch(m, num_envs, nthread=min(nthread, max(1, num_envs // 8)))

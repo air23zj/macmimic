@@ -460,3 +460,51 @@ resumed at it 2931 / 1.500 h with `--max_hours 24 --iterations 100000 --ckpt_eve
 (19:45). Same preset and code; the shared first 1.5 h and the two resume dips only lengthen the clock, so the headline
 stays an upper bound and carries this footnote. Evaluations wait until the curriculum unlocks combinations with grasp
 change (ruling P3-b); the run stops early once a checkpoint meets every target.
+
+#### Contact creep and noslip (2026-11-30)
+
+A read-only diagnosis of `p3_s0` (scratchpad scripts, not committed) found that a physics-checked library grasp held
+still (zero action, the palm in an episode's uniform random orientation, gravity on, no randomization) creeps in the
+hand under MuJoCo's soft contacts, even at impratio 10. Median in-hand error, position / rotation in E units (1 cm,
+10 deg): 0.27 / 0.35 after 1 s, 0.9 / 1.0 after 5 s, 1.45 / 1.48 after 10 s, and 18 % of the objects fall within 10 s.
+With `noslip_iterations = 5`: 0.15 / 0.13 and 2 % at 10 s; elliptic cones: 0.65 at 10 s, 0 % fell. Evaluation success
+needs 5 mm / 5 deg, so creep alone uses it up in ~2 s. The paper's PhysX holds a grasp without creep.
+
+**Change (controller ruling P3-c), a deviation from the spec's contact settings:** the DexGO scene runs MuJoCo's noslip
+post-processor, `scene.NOSLIP_ITERATIONS = 5` (pyramidal cone and impratio 10 kept), in training and evaluation. It is
+set in `dexgo.scene.build_model`, not in the shared `MujocoOptions`: the cube, Hand 1 and pen models are untouched
+(rule R2-2). The grasp check keeps the physics the library on disk was generated with (`grasps.CHECK_NOSLIP_ITERATIONS
+= 0`; `run_check` refuses any other env). With noslip, the check's lift-and-tilt shakes the light rod's enveloping
+grasps more: 2 cm off centre, 20 of 24 azimuths are accepted, not 24, and the largest shake deviation is 30 deg, not
+3.7. Rulings T4-a / T4-i stay as measured.
+
+**Test** (`test_dexgo_scene.py::test_library_grasps_hold_still`, 0.6 s): 8 test-split grasps (evenly spaced objects,
+one seeded grasp each) held still for 2 s drift a mean 0.037 cm / 0.32 deg (worst 0.07 cm / 0.6 deg). Without noslip,
+the same 8 drift 0.31 cm / 3.7 deg. The bound is a mean of 0.3 cm / 3 deg. Ten seeded handfuls of 8: 7 pass with
+noslip and none without. The 3 that fail with noslip hold an ejected object, a grasp that slides in both settings, and
+a 1.6 cm slip.
+
+**Wider measurements:** 184 test-split grasps (4 per object), nominal physics. "Dropped" means more than 5 cm from the
+grasp. "Ejected" means an object leaving the hand faster than 2 m/s. "Moving" is a smooth 0.5-1.5 Hz sinusoid on each
+of the six wrist action axes, amplitude 0.3: at most 9 mm and 1 deg per control step.
+
+| contact | still: median drift at 2 s | still: dropped by 2 s / 5 s, ejected | moving: dropped by 2 s / 5 s, ejected | ms per control step, 1,024 worlds |
+|---|---|---|---|---|
+| pyramidal (`p3_s0`) | 0.37 cm / 4.3 deg | 1.1 % / 11.4 %, 1 | 19.0 % / 38.0 %, 10 | 118-129 |
+| pyramidal + noslip 5 (now) | 0.06 cm / 0.7 deg | 2.2 % / 5.4 %, 4 | 22.8 % / 38.6 %, 4 | 231-247 |
+| elliptic | 0.48 cm / 3.7 deg | 0 / 0, 0 | 1.6 % / 8.7 %, 0 | 420 |
+| elliptic + noslip 5 | 0.34 cm / 2.9 deg | 0 / 0, 0 | 1.6 % / 7.6 %, 0 | 567 |
+
+- **Noslip stops the creep of a still grasp.** The median barely grows from 2 s to 5 s: 0.06 to 0.08 cm. Without it,
+  the median grows from 0.37 to 0.81 cm.
+- **Noslip does not steady a moving wrist, and it ejects a few objects.** It ejected 4 of the 184 still grasps within
+  2 s, at up to ~4 m/s.
+- **Elliptic cones cut the drops under motion by ~10x.** Their ~0.3 cm drift is mostly a settle in the first step:
+  the library grasps were settled under pyramidal contacts.
+- **Cost.** Measured as the mean `DexGoTaskEnv.step` time: 1,024 worlds in train mode, 14 threads (the trainer's),
+  N(0, 0.1) actions, 32 interleaved steps per configuration in each of two runs. Noslip makes the step 1.8-2.1x as
+  long: +100-130 ms per control step, +0.25-0.3 s of collection per 2.5-step iteration. `--overlap` should hide that
+  behind the ~3.3 s learner job. Elliptic costs 3.3x the pyramidal step, elliptic + noslip 4.4x. All timings ran
+  beside the 24-h `p3_s0` run and a GPC evaluation (load ~17-26), so they are lower bounds on speed.
+- **The running `p3_s0`** imported the old scene and keeps it. An in-place resume after this commit would switch its
+  physics mid-run.

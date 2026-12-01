@@ -41,6 +41,13 @@ DECIMATION = 6  # physics steps per 20 Hz control step
 # cone holds better still but costs 2-3x the step time).
 IMPRATIO = 10.0
 OPTIONS = MujocoOptions(timestep=TIMESTEP, impratio=IMPRATIO, iterations=10, ls_iterations=20)
+# MuJoCo's noslip post-processor, 5 iterations (DexGO's training and evaluation scene; ruling P3-c, a deviation from the
+# spec's contact settings: the paper's PhysX holds a grasp without creep). Impratio 10 alone still lets a held grasp
+# creep: physics-checked library grasps held still (zero action, uniform palm orientation) drifted in the hand by a
+# median 0.27 cm / 3.5 deg after 1 s and 1.45 cm / 15 deg after 10 s, 18 % of the objects dropped by 10 s; with noslip
+# 0.15 cm / 1.3 deg and 2 %. It does not steady a moving wrist, and it ejects a few objects (docs/dexgo_hillclimb.md,
+# "Contact creep and noslip"). The grasp check runs without it (grasps.CHECK_NOSLIP_ITERATIONS).
+NOSLIP_ITERATIONS = 5
 WORKSPACE_CENTRE = (0.0, 0.0, 1.0)
 FINGER_KP, FINGER_KV, FINGER_TORQUE_LIMIT = 6.0, 0.14, 2.0
 # The wrist weld (and object_hold): time constant 2 physics steps (MuJoCo's safe minimum), damping ratio 0.75, impedance
@@ -221,9 +228,10 @@ def _build_spec(objects: list[ObjectParams], first: ObjectFields) -> mujoco.MjSp
     return spec
 
 
-def build_model(objects: list[ObjectParams]) -> tuple[mujoco.MjModel, SceneIndex]:
+def build_model(objects: list[ObjectParams], noslip_iterations: int | None = None) -> tuple[mujoco.MjModel, SceneIndex]:
     """The DexGO model with every object's mesh (the object compiles as objects[0]; assign_objects swaps it per world)
-    and its index. Objects are keyed by (split, oid): a model may hold train and test objects together."""
+    and its index. Objects are keyed by (split, oid): a model may hold train and test objects together.
+    noslip_iterations: MuJoCo's noslip iterations (None: NOSLIP_ITERATIONS)."""
     if not objects:
         raise ValueError("build_model needs at least one object")
     keys = [_key(p) for p in objects]
@@ -232,6 +240,8 @@ def build_model(objects: list[ObjectParams]) -> tuple[mujoco.MjModel, SceneIndex
     fields = _object_fields(objects)
     m = _build_spec(objects, fields[keys[0]]).compile()
     OPTIONS.apply(m)
+    # not a MujocoOptions field: the released tasks' options stay as they are
+    m.opt.noslip_iterations = NOSLIP_ITERATIONS if noslip_iterations is None else int(noslip_iterations)
     ob = m.body("object").id
     g = int(m.body_geomadr[ob])
     # the bounding radius a plain batch.set_const() leaves on a mesh object (see set_const): the largest object's

@@ -37,7 +37,9 @@ _ENV = None
 
 def _init(objects, worlds, threads):
     global _ENV
-    _ENV = DexGoEnv(worlds, objects, seed=0, nthread=threads, randomize=False)
+    _ENV = DexGoEnv(
+        worlds, objects, seed=0, nthread=threads, randomize=False, noslip_iterations=G.CHECK_NOSLIP_ITERATIONS
+    )
 
 
 def _work(job):
