@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from supermimic_mlx.dex.dexgo.curriculum import ETA, WIDTHS, WINDOW, Curriculum
 from supermimic_mlx.dex.dexgo.goals import TASKS
@@ -129,3 +130,45 @@ def test_state_roundtrip():
     feed(c, 0, 400)
     feed(c2, 0, 400)
     assert c.summary() == c2.summary()
+
+
+def test_widths_follow_the_levels():
+    """widths(): every task's current width, imagination's kernel widths (DexGoLearner.widths, ruling I2)."""
+    c = Curriculum()
+    np.testing.assert_array_equal(c.widths(), np.full(15, WIDTHS[0], np.float32))
+    step(c, 1)
+    step(c, 1)
+    w = c.widths()
+    assert w.dtype == np.float32 and w[1] == np.float32(WIDTHS[2]) and (np.delete(w, 1) == WIDTHS[0]).all()
+    np.testing.assert_array_equal(w, np.float32([c.width(i) for i in range(15)]))
+
+
+@pytest.mark.parametrize("bad", ["level_len", "level_range", "level_float", "unlocked_len", "win_len", "win_long",
+                                 "tol_value"])  # fmt: skip
+def test_load_state_dict_validates(bad):
+    """T5: a state of the wrong length, a level outside the widths, a window longer than WINDOW or holding a value
+    other than 0/1 is refused (ValueError), and the curriculum is left as it was."""
+    src = Curriculum()
+    feed(src, 0, 10, 0.5, True)
+    d = json.loads(json.dumps(src.state_dict()))
+    if bad == "level_len":
+        d["level"] = d["level"][:-1]
+    elif bad == "level_range":
+        d["level"][3] = len(WIDTHS)
+    elif bad == "level_float":
+        d["level"][3] = 1.5
+    elif bad == "unlocked_len":
+        d["unlocked"] = d["unlocked"] + [True]
+    elif bad == "win_len":
+        d["win"] = d["win"][:-1]
+    elif bad == "win_long":
+        d["win"][2] = [1] * (WINDOW + 1)
+    else:
+        d["tol"][0][0] = 2
+    c = Curriculum()
+    before = c.state_dict()
+    with pytest.raises(ValueError, match="curriculum state"):
+        c.load_state_dict(d)
+    assert c.state_dict() == before
+    c.load_state_dict(json.loads(json.dumps(src.state_dict())))  # the valid state loads
+    assert c.state_dict() == src.state_dict()

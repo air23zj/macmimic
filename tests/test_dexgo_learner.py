@@ -51,12 +51,18 @@ def _learner(task, **kw) -> DL.DexGoLearner:
     return DL.DexGoLearner(task, T.XI_DIM, LearnerCfg(**{**TINY, **kw}), seed=0)
 
 
-def _pinned_records(env, steps: int, scale: float = 0.3, seed: int = 1) -> list[dict]:
+def _pinned_records(env, steps: int, scale: float = 0.3, seed: int = 1, taus: list | None = None) -> list[dict]:
     """The objects pinned where they are, then `steps` records of small random actions (no goal is reached before
-    step 5, so the memory's goal and the observation follow the recorded steps)."""
+    step 5, so the memory's goal and the observation follow the recorded steps). taus: gets each step's finger_tau of
+    the simulator (the actuator forces of its last physics substep; a world reset during the step shows its reset's)."""
     sc.hold_objects(env.env.batch, env.env.index, np.arange(env.N))
     rng = np.random.default_rng(seed)
-    return [env.step(rng.uniform(-scale, scale, (env.N, 26)).astype(np.float32))[0] for _ in range(steps)]
+    recs = []
+    for _ in range(steps):
+        recs.append(env.step(rng.uniform(-scale, scale, (env.N, 26)).astype(np.float32))[0])
+        if taus is not None:
+            taus.append(env.env.state()["finger_tau"])
+    return recs
 
 
 def _start(rec) -> dict:
@@ -235,14 +241,18 @@ def test_wm_inputs_invariant():
 def test_imagined_step_matches_simulator():
     """One imagined step on recorded transitions (the world model returning the recorded x1 and saturated contact
     logits, the actor the recorded action) from a 16-world replay start: the executed action is the record's u, the
-    reward is reward_np on the record with the analytic PD torque of each world's gains (no drop), and the next
-    observation is the one the environment's policy saw next (no observation noise on either side). The world model's
-    inputs carry the clean geometry of each step's state. With the termination head on (P_head clipped to 0.1), the
-    head sees x1 under the environment's next memory, the step ends with probability 0.1 and its reward pays 0.1 x the
-    drop's -30."""
+    reward is reward_np on the record with the analytic PD torque at the post-step state x1 with each world's gains
+    (no drop), and the next observation is the one the environment's policy saw next (no observation noise on either
+    side). The imagined torque cost matches the simulator's (reward_np with its finger_tau, the last physics substep's
+    actuator forces) within a mean of 0.015 and a maximum of 0.05 per world-step (ruling I1; measured 0.005 / 0.011
+    here, 0.034 / 0.091 with the pre-step state's torque; the cover term is at most 0.075). The world model's inputs
+    carry the clean geometry of each step's state. With the termination head on (P_head clipped to 0.1), the head sees
+    x1 under the environment's next memory, the step ends with probability 0.1 and its reward pays 0.1 x the drop's
+    -30."""
     n = 16
     env = _env(n, obs_noise=False)
-    recs = _pinned_records(env, 4)
+    taus = []
+    recs = _pinned_records(env, 4, taus=taus)
     rec, rec1 = recs[2], recs[3]
     keep = ~rec["done"]
     assert keep.sum() >= 12
@@ -255,13 +265,18 @@ def test_imagined_step_matches_simulator():
     np.testing.assert_array_equal(np.array(seen[0]), rec["hist"])
     np.testing.assert_allclose(np.array(world.inputs[0][:, 142:]), rec["u"], atol=1e-6)  # the executed action
     mem = {k: _np64(v) for k, v in T.unflatten_memory(mx.array(rec["m"])).items()}
-    x, u, xi = (rec[k].astype(np.float64) for k in ("x", "u", "xi"))
-    tau = np.clip(xi[:, 3:4] * (u[:, 6:] - x[:, :20]) - xi[:, 4:5] * x[:, 20:40], -2.0, 2.0)
+    x1, u, xi = (rec[k].astype(np.float64) for k in ("x1", "u", "xi"))
+    tau = np.clip(xi[:, 3:4] * (u[:, 6:] - x1[:, :20]) - xi[:, 4:5] * x1[:, 20:40], -2.0, 2.0)
     assert (np.abs(tau) < 2.0).any()
     r, terms, _ = R.reward_np(rec["x1"], mem, mem["sigma"], rec["action"], mem["a1"], mem["a2"], rec["contact"], tau,
                               np.zeros(n, bool))  # fmt: skip
     assert np.abs(terms["smooth"]).max() > 0 and np.abs(terms["torque"]).max() > 0
     np.testing.assert_allclose(np.array(rs[0])[keep], r[keep], atol=1e-3)
+    r_sim, terms_sim, _ = R.reward_np(rec["x1"], mem, mem["sigma"], rec["action"], mem["a1"], mem["a2"], rec["contact"],
+                                      taus[2], np.zeros(n, bool))  # fmt: skip
+    gap = np.abs(np.array(rs[0], np.float64) - r_sim)[keep]  # the torque terms' gap: every other term is the same
+    np.testing.assert_allclose(gap, np.abs(terms["torque"] - terms_sim["torque"])[keep], atol=1e-3)
+    assert gap.mean() < 0.015 and gap.max() < 0.05, (gap.mean(), gap.max())
     assert (np.array(conts[0])[keep] > 0.999).all()  # no drop, no head
     np.testing.assert_allclose(np.array(seen[1])[keep], rec1["hist"][keep], atol=1e-4)
     g0, g1 = DL.WM_SLICES["geo"]
@@ -343,6 +358,52 @@ def test_imagination_keeps_goal():
     cmd1 = np.array(mems[1]["cmd"])
     np.testing.assert_array_equal(cmd1[0::2], np.broadcast_to(hi, (n // 2, 20)))
     np.testing.assert_array_equal(cmd1[1::2], np.broadcast_to(lo, (n // 2, 20)))
+
+
+def test_imagined_sigma_follows_the_curriculum():
+    """Ruling I2: imagination's kernel width is the curriculum's current width of each start's task (the learner's
+    `widths`, which the trainer sets from Curriculum.widths), not the width the replay's memory recorded when its goal
+    started: every imagined step's memory, the critic's sigma / 10 input and the reward's kernel use it. In the compiled
+    policy update `widths` is an input: a change between two updates reaches the second (mx.compile would otherwise
+    freeze the first value)."""
+    n = 8
+    env = _env(n, obs_noise=False)
+    rec = _pinned_records(env, 3)[-1]
+    mem = {k: _np64(v) for k, v in T.unflatten_memory(mx.array(rec["m"])).items()}
+    assert (mem["sigma"] == 10.0).all()  # recorded at the curriculum's first width
+    task = mem["task"].argmax(-1)
+    L = _learner(env.task, horizon=2, imag_obs_noise=False)
+    np.testing.assert_array_equal(np.array(L.widths), np.full(15, 10.0))  # the curriculum's start until set
+    widths = np.linspace(0.5, 7.5, 15).astype(np.float32)  # every task's width differs from 10 and from the others'
+    L.widths = widths
+    a = mx.array(rec["action"])
+    L.actor = lambda obs: a
+    L.wm = _TrueWorld(rec["x1"], rec["contact"])
+    mems, context = [], L.context
+    L.context = lambda x, m, *args, **kw: (mems.append(m), context(x, m, *args, **kw))[1]
+    _, (ctxs, rs, _, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+    sig = widths[task]
+    for t, m in enumerate(mems):
+        np.testing.assert_array_equal(np.array(m["sigma"]), sig, err_msg=f"step {t}")
+    s0 = T.CRITIC_SLICES["sigma"][0]
+    np.testing.assert_allclose(np.array(ctxs[:, :, s0]), np.broadcast_to(sig / 10, (3, n)), rtol=1e-6)
+    keep = ~rec["done"]
+    x1, u, xi = (rec[k].astype(np.float64) for k in ("x1", "u", "xi"))
+    tau = np.clip(xi[:, 3:4] * (u[:, 6:] - x1[:, :20]) - xi[:, 4:5] * x1[:, 20:40], -2.0, 2.0)
+    args = (rec["action"], mem["a1"], mem["a2"], rec["contact"], tau, np.zeros(n, bool))
+    r, _, E = R.reward_np(rec["x1"], mem, sig, *args)
+    r_old, _, _ = R.reward_np(rec["x1"], mem, mem["sigma"], *args)
+    np.testing.assert_allclose(np.array(rs[0])[keep], r[keep], atol=1e-3)
+    assert np.abs(r - r_old)[keep].max() > 0.01, E  # the recorded width would pay a different kernel
+    # the compiled update: two calls with different widths, each update's critic rows carry its own
+    L2 = _learner(env.task, horizon=2, imag_obs_noise=False)
+    st = _start(rec)
+    for w in (widths, widths[::-1].copy()):
+        L2.widths = w
+        _, _, feats, _ = L2._pi_c(st, mx.array(0.0), mx.array(0.0), mx.random.key(1))
+        np.testing.assert_allclose(np.array(feats[:, s0]), np.tile(w[task] / 10, 2), rtol=1e-6)
+    with pytest.raises(ValueError, match="widths"):
+        L2.widths = np.ones(14)
 
 
 def test_imagined_drop():

@@ -39,6 +39,10 @@ class Curriculum:
     def width(self, i) -> float:
         return WIDTHS[int(self.level[i])]
 
+    def widths(self) -> np.ndarray:
+        """(n_tasks,) float32: every task's current width (imagination's kernel widths, DexGoLearner.widths)."""
+        return np.array([WIDTHS[int(v)] for v in self.level], np.float32)
+
     def learned(self, i) -> bool:
         return WIDTHS[int(self.level[i])] < LEARNED_BELOW
 
@@ -89,8 +93,19 @@ class Curriculum:
         )
 
     def load_state_dict(self, d) -> None:
+        """The state of state_dict(), checked first (ValueError, the curriculum unchanged): the same task list, one
+        level in 0..len(WIDTHS) - 1, one unlocked flag and two windows of at most WINDOW 0/1 outcomes per task."""
         if tuple(d["tasks"]) != self.tasks:
             raise ValueError("curriculum state is for a different task list")
+        n = len(self.tasks)
+        for k in ("level", "unlocked", "win", "tol"):
+            if len(d[k]) != n:
+                raise ValueError(f"curriculum state: {len(d[k])} {k} entries for {n} tasks")
+        if any(int(v) != v or not 0 <= v < len(WIDTHS) for v in d["level"]):
+            raise ValueError(f"curriculum state: levels {list(d['level'])} outside 0..{len(WIDTHS) - 1}")
+        for k in ("win", "tol"):
+            if any(len(w) > WINDOW or any(x not in (0, 1) for x in w) for w in d[k]):
+                raise ValueError(f"curriculum state: {k} windows must hold at most {WINDOW} 0/1 outcomes")
         self.level = np.array(d["level"], np.int64)
         self.unlocked = np.array(d["unlocked"], bool)
         self._win = [deque((bool(x) for x in w), maxlen=WINDOW) for w in d["win"]]

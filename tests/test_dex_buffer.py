@@ -69,3 +69,23 @@ def test_imagination_starts_can_include_the_held_out_worlds():
     s = buf.sample_starts(4000, ["e", "valid"], holdout=True)
     assert set(s["e"]) & held and s["valid"].all() and 3 not in set(s["e"])
     assert not set(buf.sample_starts(4000, ["e"])["e"]) & held  # the default: training worlds only
+
+
+def test_failure_pool_of_valid_terminations():
+    """failure_valid_only (DexGO): a terminated but invalid record (an unstable world's, which the masks drop) puts no
+    window into the failure pool; by default (the cube, the pen) every termination does, as before."""
+    T, N = 40, 10
+    for valid_only in (False, True):
+        buf = DexReplay(T, N, FIELDS, holdout=0.2, seed=0, failure_valid_only=valid_only)
+        for t in range(T):
+            term, valid = np.full(N, t == 20), np.ones(N, bool)
+            valid[::2] = t != 20  # at step 20 every world terminates, the even ones invalid
+            buf.add(dict(t=np.full(N, t), e=np.arange(N), done=term, terminated=term, valid=valid))
+        fail, pool = buf._failure_pool(8, 12, False)
+        expect = buf.train_envs % 2 == 1 if valid_only else np.ones(len(buf.train_envs), bool)
+        np.testing.assert_array_equal(fail.any(0), expect)
+        assert (np.flatnonzero(fail.any(1)) == np.arange(9, 21)).all()  # windows starting 11 steps before step 20 on
+        odd = np.mean(buf.sample(4000, 8, failure_frac=0.5, failure_horizon=12, keys=["e"])["e"][:, 0] % 2 == 1)
+        base = np.mean(buf.train_envs % 2 == 1)  # a uniform draw's share of odd worlds
+        # half the windows from the pool: only odd worlds in it with valid_only, all of them by default
+        assert abs(odd - (0.5 * base + 0.5 * (1.0 if valid_only else base))) < 0.04, (valid_only, odd, base)

@@ -3,7 +3,9 @@
 Each step stores one record per world (any set of named fields). Windows never cross an episode end: transition j of
 a window counts (mask 1) only while no earlier transition of it ended an episode. A share of the world-model
 windows ends near a real termination (failure-focused sampling); their importance weight undoes the mixture for the
-termination head's loss. A fixed share of worlds is held out for the world model's validation loss.
+termination head's loss (failure_valid_only: only the terminations of valid records count; DexGO's unstable worlds
+leave terminated but invalid records, which the masks drop). A fixed share of worlds is held out for the world model's
+validation loss.
 """
 
 from __future__ import annotations
@@ -12,8 +14,10 @@ import numpy as np
 
 
 class DexReplay:
-    def __init__(self, T: int, N: int, fields: dict[str, tuple[tuple, np.dtype]], holdout: float = 0.1, seed: int = 0):
+    def __init__(self, T: int, N: int, fields: dict[str, tuple[tuple, np.dtype]], holdout: float = 0.1, seed: int = 0,
+                 failure_valid_only: bool = False):  # fmt: skip
         self.T, self.N = T, N
+        self.failure_valid_only = failure_valid_only
         self.fields = fields
         self.data = {k: np.zeros((T, N) + tuple(s), dt) for k, (s, dt) in fields.items()}
         for k in ("done", "terminated", "valid"):
@@ -35,12 +39,16 @@ class DexReplay:
         return (self.ptr - self.size + age) % self.T
 
     def _failure_pool(self, k: int, horizon: int, holdout: bool):
-        """Windows (start age, env column) with a real termination within `horizon` steps of their start (inside the
-        window or after it), recomputed when the buffer has changed."""
+        """Windows (start age, env column) with a real termination (failure_valid_only: of a valid record) within
+        `horizon` steps of their start (inside the window or after it), recomputed when the buffer has changed."""
         key = (k, horizon, holdout, self.ptr, self.size)
         if getattr(self, "_pool_key", None) != key:
             envs = self.hold_envs if holdout else self.train_envs
-            term = self.data["terminated"][self._row(np.arange(self.size))][:, envs].astype(np.int32)
+            rows = self._row(np.arange(self.size))
+            term = self.data["terminated"][rows][:, envs]
+            if self.failure_valid_only:
+                term = term & self.data["valid"][rows][:, envs]
+            term = term.astype(np.int32)
             cum = np.concatenate((np.zeros((1, len(envs)), np.int32), np.cumsum(term, 0)))
             starts = np.arange(self.size - k + 1)
             ends = np.minimum(starts + horizon, self.size)

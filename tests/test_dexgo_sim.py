@@ -398,6 +398,7 @@ def test_timeout_scoring(monkeypatch):
         assert rec["done"].any() == (k == 39)
     assert rec["done"].all() and not rec["terminated"].any() and rec["valid"].all()
     assert info["ended"] == 2 and info["episode_len"].tolist() == [40, 40] and not info["drops"].any()
+    assert not info["episode_unstable"].any() and not any(info["unstable_causes"].values())
     assert calls == [(task, 0, False, False)]
     assert (env.age == 0).all()
 
@@ -417,6 +418,9 @@ def test_unstable_world(monkeypatch):
     assert not rec["valid"][2] and rec["terminated"][2] and rec["done"][2]
     assert rec["valid"][[0, 1, 3]].all() and not rec["done"][[0, 1, 3]].any()
     assert info["unstable"] == 1 and info["ended"] == 1 and not info["drops"].any()
+    assert info["episode_unstable"].tolist() == [True]  # the trainer's ep_len leaves it out
+    # by cause (M1): the injected NaN in the pre-step state x, then MuJoCo's reset as a clock behind and its warning
+    assert info["unstable_causes"] == {"nonfinite": 1, "far": 0, "fast": 0, "clock": 1, "warning": 1}
     assert np.isfinite(info["reward"])
     assert calls == []
     assert env.specs[2] is not spec and env.age[2] == 0 and not env.env.unstable().any()

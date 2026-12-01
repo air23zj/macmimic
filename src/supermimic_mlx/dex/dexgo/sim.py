@@ -18,7 +18,7 @@ randomize, obs_noise and max_steps override a mode's defaults.
 One control step (step()), every world:
     1. the pre-step state x, context xi, memory and the observation the policy saw;
     2. DexGoEnv.step(action), x1 = pack_state of the post-physics state;
-    3. unstable: DexGoEnv.unstable(), or a non-finite x or x1;
+    3. unstable: DexGoEnv.unstable(), or a non-finite x or x1 (counted with DexGoEnv's nonfinite cause);
     4. on x1 against the pre-step memory's goal: E_t, the no-contact counter nc1, the drop rule, the reward (with the
        drop's -30), and the success counters: succ (consecutive steps with E_t < sigma), succ1 (E_t < 1); in eval
        mode the default and relaxed counters (reward.eval_ok_np);
@@ -47,8 +47,10 @@ step, in the pre-step wrist frame), xi (12, the context in force during the step
 transition the world made, the new episode starts with the next record. valid: stable, finite x, x1 and reward, and
 (eval) a world running an episode.
 
-Info: ended (episodes ended), reward (mean over valid worlds), unstable, goals (goals reached this step); for the ended
-episodes episode_goals (goals reached in the episode), episode_len (control steps) and drops (ended by a drop); eval:
+Info: ended (episodes ended), reward (mean over valid worlds), unstable, unstable_causes ({cause: worlds} over
+env.UNSTABLE_CAUSES; a world counts under each of its causes), goals (goals reached this step); for the ended episodes
+episode_goals (goals reached in the episode), episode_len (control steps), drops (ended by a drop) and
+episode_unstable (ended because the simulation broke); eval:
 finished, a list of {spec, success_default, success_relaxed, drop, unstable, steps}, one per ended episode. In eval,
 idle worlds count nowhere: they run the idle episode (object 0's first grasp, the wrist upright, an L goal at G0) with
 no time limit or success, and restart it only when it breaks (a drop or instability).
@@ -327,6 +329,16 @@ class DexGoTaskEnv:
         self.queue.extend(specs[len(ids) :])
         self._observe_all(mem)
 
+    def restart_episodes(self) -> None:
+        """Train mode: every world starts a new episode drawn from the curriculum as it is now (after its
+        load_state_dict, e.g. a resumed run's: the episodes drawn at construction came from a fresh curriculum); the
+        running episodes are abandoned without an outcome."""
+        if not self.train:
+            raise ValueError("restart_episodes is for train mode (eval episodes are given: start_episodes)")
+        mem = self._copy_memory()
+        self._begin(mem, np.arange(self.N), self._sample_specs(self.N))
+        self._observe_all(mem)
+
     def set_goals(self, ids, task, target, G_p, G_R, sigma=None) -> None:
         """Replace the goals of worlds ids (a test and debugging hook): task (index or name, one or per world), the
         target grasp (index into the world's object's grasps), G* (G_p (3,), G_R (3, 3), or per world); sigma None:
@@ -359,7 +371,9 @@ class DexGoTaskEnv:
         # 2-3. physics, instability
         s1 = env.step(a)
         x1, contact = rw.pack_state(s1), s1["contact"]
-        unstable = env.unstable() | ~np.isfinite(x).all(-1) | ~np.isfinite(x1).all(-1)
+        causes = env.unstable_causes()
+        causes["nonfinite"] = causes["nonfinite"] | ~np.isfinite(x).all(-1) | ~np.isfinite(x1).all(-1)
+        unstable = np.logical_or.reduce(list(causes.values()))
         self.age += 1  # this step counts: age is the episode's steps taken, goal_age the goal's
         self.goal_age += 1
         self.step_counter += 1
@@ -406,10 +420,11 @@ class DexGoTaskEnv:
         scored = ended[active[ended]]
         dropped = drop & ~unstable
         info = {"ended": len(scored), "reward": float(r[valid].mean()) if valid.any() else math.nan,
-                "unstable": int((unstable & active).sum()), "goals": len(hit)}  # fmt: skip
+                "unstable": int((unstable & active).sum()), "goals": len(hit),
+                "unstable_causes": {k: int((v & active).sum()) for k, v in causes.items()}}  # fmt: skip
         if len(scored):
             info.update(episode_goals=self.episode_goals[scored].copy(), episode_len=self.age[scored].copy(),
-                        drops=dropped[scored])  # fmt: skip
+                        drops=dropped[scored], episode_unstable=unstable[scored])  # fmt: skip
         if self.train:
             for w in ended:
                 if unstable[w] or reached[w]:  # not scored / its goal's success was reported in 7

@@ -50,6 +50,8 @@ without raising. That reset shows in two ways, either of which flags the world u
 Stepping env.batch directly (grasps.run_check does) puts the clock ahead of the expected time, which is not an
 instability: only a clock behind it counts (ruling R2-3). The counters catch MuJoCo's reset however the world was
 stepped, also in its first control step after a reset(), where the restarted clock shows the expected time again.
+unstable_causes() gives each criterion apart (UNSTABLE_CAUSES: nonfinite, far, fast, clock, warning); a MuJoCo reset
+usually shows as both clock and warning.
 """
 
 from __future__ import annotations
@@ -78,6 +80,9 @@ ACTION_FRAMES = ("world", "wrist")
 UNSTABLE_DIST = 3.0  # m: the object or wrist origin from the workspace centre
 UNSTABLE_VEL = 80.0  # m/s on an axis of the object's linear velocity, rad/s of a finger joint
 CLOCK_TOL = 1e-9  # s: a clock this far behind the expected time was restarted by MuJoCo
+# unstable_causes()' criteria: a non-finite qpos / qvel, beyond UNSTABLE_DIST, beyond UNSTABLE_VEL, a clock behind the
+# expected time, MuJoCo's bad-value warnings
+UNSTABLE_CAUSES = ("nonfinite", "far", "fast", "clock", "warning")
 # MuJoCo's warnings for the bad values after which mj_step resets the world to the model's defaults
 _RESET_WARNINGS = [int(w) for w in (mujoco.mjtWarning.mjWARN_BADQPOS, mujoco.mjtWarning.mjWARN_BADQVEL,
                                     mujoco.mjtWarning.mjWARN_BADQACC)]  # fmt: skip
@@ -294,6 +299,12 @@ class DexGoEnv:
         object or wrist origin beyond UNSTABLE_DIST of the workspace centre, an object linear-velocity axis or a
         finger joint beyond UNSTABLE_VEL, or a reset MuJoCo made after a bad value (the clock behind the control steps
         since the world's reset, or MuJoCo's bad-value warnings). Direct env.batch steps are not instabilities."""
+        return np.logical_or.reduce(list(self.unstable_causes().values()))
+
+    def unstable_causes(self) -> dict[str, np.ndarray]:
+        """{cause: (N,) bool} for UNSTABLE_CAUSES, unstable()'s criteria apart: nonfinite (qpos or qvel), far (the
+        object or wrist origin beyond UNSTABLE_DIST), fast (an object linear-velocity axis or a finger joint beyond
+        UNSTABLE_VEL), clock (behind the expected time), warning (MuJoCo's bad-value counters)."""
         q, v, ix = self.qpos, self.qvel, self.index
         centre = np.asarray(sc.WORKSPACE_CENTRE)
         with np.errstate(invalid="ignore", over="ignore"):
@@ -306,4 +317,4 @@ class DexGoEnv:
             ).any(-1)
         behind = self.time < self._clock - CLOCK_TOL
         reset_by_mujoco = (self.batch.warning[:, _RESET_WARNINGS, 1] > 0).any(-1)
-        return bad | far | fast | behind | reset_by_mujoco
+        return dict(zip(UNSTABLE_CAUSES, (bad, far, fast, behind, reset_by_mujoco)))

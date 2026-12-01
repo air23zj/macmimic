@@ -43,7 +43,9 @@ replaced by the stop-gradient prediction, and a window whose first record is inv
 state. The update skips the world model's and the head's optimizer steps whose gradient is not finite (as the policy
 update does), so no record can write NaN into the networks.
 
-Imagination (plan Call 7), per step, in the environment's order (sim.DexGoTaskEnv.step):
+Imagination (plan Call 7), per step, in the environment's order (sim.DexGoTaskEnv.step), from starts whose memory
+takes the curriculum's current kernel width of its task (`widths`, ruling I2: the replay's memory holds the width when
+its goal started, up to a replay's span of levels ago); the critic's input, the reward and the head see that width:
 
     the critic's input critic_obs(x, memory)
     a = actor(observation)
@@ -51,7 +53,9 @@ Imagination (plan Call 7), per step, in the environment's order (sim.DexGoTaskEn
     pulse: with probability 0.25 per world, N(0, (2 N/kg x mass)^2) per axis, the simulator's distribution (isotropic,
            so drawn in the wrist frame directly); imag_push False: none
     x1, contact logits = world model(x, inputs(x, xi, pulse, u)); p = sigmoid(logits)
-    tau = pd_torque(x, cmd1, kp, kd), the world's gains from xi
+    tau = pd_torque(x1, cmd1, kp, kd), the world's gains from xi, at the post-step state (ruling I1: the simulator's
+          finger_tau is the actuator force of the control step's last physics substep, one substep before x1; the
+          pre-step state's differs from it by ~5x more)
     d_rule = soft_drop(x1, memory, p)
     memory' = advance(memory, a, cmd1, p)
     d = 1 - (1 - d_rule)(1 - min(P_head(head_state(x1), critic_obs(x1, memory')), failure_clip) x use_fail)
@@ -61,7 +65,8 @@ Imagination (plan Call 7), per step, in the environment's order (sim.DexGoTaskEn
 Each start keeps its goal for the whole horizon (advance leaves the goal fields); rewards are per control step. Each
 start's object's surface points (task.points[obj]) are gathered once per batch, and one clean local-geometry pass per
 state serves the world model's inputs, the critic and the head (the noisy observation takes its own: the noise moves
-the links). The trainer sets `use_fail` before a policy update (a compiled input, as in the base class).
+the links). The trainer sets `use_fail` and `widths` (the curriculum's per-task widths, Curriculum.widths) before a
+policy update (compiled inputs, as in the base class; `widths` starts at the curriculum's first, WIDTHS[0]).
 """
 
 from __future__ import annotations
@@ -79,8 +84,9 @@ from ..learner import Learner, LearnerCfg, lambda_return
 from ..networks import Actor, Critic, FailureHead, WorldModel
 from ..pen.learner import MACMIMIC_WM
 from . import reward as rw
+from .curriculum import WIDTHS
 from .env import CONTEXT_FIELDS, NUM_ACTIONS, PULSE_PROB, PULSE_STD_PER_KG
-from .task import CRITIC_DIM, LINK_BODIES, OBS_DIM, XI_DIM, DexGoTask, unflatten_memory
+from .task import CRITIC_DIM, LINK_BODIES, NUM_TASKS, OBS_DIM, XI_DIM, DexGoTask, unflatten_memory
 
 ACT_DIM = NUM_ACTIONS  # 26: [a_p 3, a_r 3, a_q 20]
 CMD = slice(6, NUM_ACTIONS)  # the finger command within the executed action u (and a_q within the action)
@@ -121,6 +127,20 @@ class DexGoLearner(Learner):
         # ruling T7-b: the head's true branch always takes the next memory (LearnerCfg's shared default "recorded"
         # cannot be told apart from a choice of it; the learner's cfg shows what it does)
         super().__init__(task, xi_dim, dataclasses.replace(cfg, head_true_memory="next"), seed)
+        self.widths = np.full(NUM_TASKS, WIDTHS[0])  # imagination's per-task kernel widths: a compiled input
+
+    @property
+    def widths(self) -> mx.array:
+        """(15,): imagination's kernel width of each task (goals.TASKS order), the curriculum's (ruling I2)."""
+        return self._flags["widths"]
+
+    @widths.setter
+    def widths(self, value) -> None:
+        w = np.asarray(value, np.float32)
+        if w.shape != (NUM_TASKS,) or not (np.isfinite(w) & (w > 0)).all():
+            raise ValueError(f"widths: {NUM_TASKS} positive kernel widths, got {w}")
+        # from NumPy: a concrete array (--overlap's learner thread has its own stream)
+        self._flags["widths"] = mx.array(w)
 
     def _networks(self) -> None:
         cfg, task = self.cfg, self.task
@@ -255,6 +275,7 @@ class DexGoLearner(Learner):
         docstring. The trainer's push scale is unused (DexGO's pulses are the simulator's, from the first step)."""
         c, task = self.cfg, self.task
         x, mem, xi, obs = w["x"], unflatten_memory(w["m"]), w["xi"], w["hist"]
+        mem["sigma"] = (mem["task"] * self.widths).sum(-1)  # the task's width now (one-hot task: exact), ruling I2
         points = self.object_points(mem["obj"])  # once per batch: imagination keeps each start's object and goal
         kp, kd = self.gains(xi)
         pulse_std = PULSE_STD_PER_KG * xi[..., MASS]
@@ -276,7 +297,7 @@ class DexGoLearner(Learner):
                 pulse = mx.zeros_like(pulse)
             x1, logit = self.wm(x, self.wm_inputs(x, xi, pulse, u, points, geo))
             p = mx.sigmoid(logit)
-            tau = task.pd_torque(x, cmd1, kp, kd)
+            tau = task.pd_torque(x1, cmd1, kp, kd)  # the post-step state's, as the simulator's last substep (ruling I1)
             d, _ = rw.soft_drop(x1, mem, p)  # its counter is advance()'s no_contact
             nxt = task.advance(mem, a, cmd1, p)
             geo = self.geometry(x1, points)

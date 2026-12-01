@@ -159,7 +159,8 @@ MACMIMIC25_81686F2 = {
     "wm_cube_sym": True, "precision": "bf16", "ln_bf16": True, "head_true_memory": "next", "overlap": True,
 }  # fmt: skip
 ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
-            "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0}
+            "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0,
+            "wrist_noise_mult": 1.0}  # fmt: skip
 
 
 def test_reorient_presets_unchanged():
@@ -169,13 +170,15 @@ def test_reorient_presets_unchanged():
 
 # ------------------------------------------------------------------ DexGO (--task dexgo)
 def test_dexgo_preset_is_pen_macmimic_for_dexgo():
-    """dexgo_macmimic starts as pen_macmimic's recipe on DexGO's task (Phase 3 tunes it)."""
-    assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | {"task": "dexgo"}
+    """dexgo_macmimic starts as pen_macmimic's recipe on DexGO's task (Phase 3 tunes it), with collection noise 0.1
+    (ruling C1-a)."""
+    assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | {"task": "dexgo", "action_noise": 0.1}
     a, b = parse(["--preset", "dexgo_macmimic"]), parse(["--preset", "pen_macmimic"])
     for k, v in PRESETS["pen_macmimic"].items():
-        if k != "task":
+        if k not in ("task", "action_noise"):
             assert getattr(a, k) == v, k
-    assert vars(a) | {"preset": None, "task": None} == vars(b) | {"preset": None, "task": None}
+    same = {"preset": None, "task": None, "action_noise": None}
+    assert vars(a) | same == vars(b) | same
     assert a.task == "dexgo" and a.head_true_memory == "next"
 
 
@@ -223,3 +226,38 @@ def test_dexgo_records_the_head_memory_it_uses():
     assert parse(["--preset", "dexgo_macmimic", "--head_true_memory", "recorded"]).head_true_memory == "next"
     assert parse(["--preset", "pen_macmimic", "--head_true_memory", "recorded"]).head_true_memory == "recorded"
     assert parse(["--preset", "macmimic25", "--head_true_memory", "recorded"]).head_true_memory == "recorded"
+
+
+def test_dexgo_collection_noise_and_the_pens():
+    """Ruling C1-a: DexGO's incremental actions turn collection noise into a random walk, so its preset collects at
+    0.1, one level for the wrist and the fingers (--wrist_noise_mult 1, no schedule); the pen's presets keep theirs
+    (0.5; pen_macmimic12k's 0.5 -> 0.1 over its last 4,000 iterations), the reorient presets theirs."""
+    a = parse(["--task", "dexgo"])
+    assert (a.action_noise, a.wrist_noise_mult, a.action_noise_end) == (0.1, 1.0, None)
+    assert parse(["--task", "dexgo", "--wrist_noise_mult", "0.5"]).wrist_noise_mult == 0.5
+    for name, noise in (("pen_macmimic", 0.5), ("pen_dexsupermimic", 0.1), ("macmimic25", 0.5), ("dexsupermimic", 0.1)):
+        assert parse(["--preset", name]).action_noise == noise, name
+    p12 = parse(["--preset", "pen_macmimic12k"])
+    assert (p12.action_noise, p12.action_noise_end, p12.action_noise_decay_from, p12.action_noise_decay_to) == (
+        0.5, 0.1, 8000, 12000)  # fmt: skip
+
+
+def test_init_parts_checked(capsys):
+    """--init_parts without --init_from is an error on every task (it was ignored); unknown parts are errors; all
+    (DexGO's resume) stands alone and is DexGO's, like curriculum; --wrist_noise_mult is DexGO's. Without these flags
+    every preset parses as before (test_reorient_presets_unchanged, the pen presets above)."""
+    for argv, name in ((["--init_parts", "wm"], "--init_parts needs --init_from"),
+                       (["--preset", "pen_macmimic", "--init_parts", "fail"], "--init_parts needs --init_from"),
+                       (["--task", "dexgo", "--init_parts", "all"], "--init_parts needs --init_from"),
+                       (["--init_from", "x", "--init_parts", "wm,head"], "unknown part(s) head"),
+                       (["--task", "dexgo", "--init_from", "x", "--init_parts", "all,wm"], "all stands alone"),
+                       (["--init_from", "x", "--init_parts", "all"], "--init_parts all"),
+                       (["--preset", "pen_macmimic", "--init_from", "x", "--init_parts", "all"], "--init_parts all"),
+                       (["--preset", "macmimic25", "--wrist_noise_mult", "0.5"], "--wrist_noise_mult"),
+                       (["--task", "dexgo", "--wrist_noise_mult", "-1"], "--wrist_noise_mult")):  # fmt: skip
+        with pytest.raises(SystemExit):
+            parse(argv)
+        assert name in _error(capsys), argv
+    assert parse(["--init_from", "x"]).init_parts == "wm,fail"  # the default parts with --init_from, as before
+    assert parse(["--task", "dexgo", "--init_from", "x", "--init_parts", "all"]).init_parts == "all"
+    assert parse(["--task", "dexgo", "--init_from", "x", "--init_parts", "wm,curriculum"]).init_parts == "wm,curriculum"

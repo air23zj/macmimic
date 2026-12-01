@@ -504,6 +504,9 @@ def test_unstable_flags_only_bad_worlds():
     assert np.isfinite(env.qpos).all() and np.isfinite(env.qvel).all()  # MuJoCo reset world 2: nothing non-finite
     assert env.time[2] < 4 * 0.05 - 1e-6 and np.allclose(env.time[[0, 1, 3]], 4 * 0.05, rtol=0, atol=1e-12)
     assert env.unstable().tolist() == [False, False, True, False]
+    causes = env.unstable_causes()
+    assert {k: v.tolist() for k, v in causes.items() if v.any()} == {"clock": [False, False, True, False],
+                                                                     "warning": [False, False, True, False]}  # fmt: skip
     env.qpos[1, env.index.object_qpos[:3]] = CENTRE + (3.5, 0.0, 0.0)
     assert env.unstable().tolist() == [False, True, True, False]
     for _ in range(2):
@@ -538,6 +541,11 @@ def test_unstable_thresholds():
     env.qpos[6, ix.object_qpos[:3]] = CENTRE + (0.0, 2.9, 0.0)
     env.qpos[6, ix.wrist_qpos[:3]] = CENTRE + (2.9, 0.0, 0.0)
     assert env.unstable().tolist() == [True] * 6 + [False, False]
+    # unstable_causes(): each criterion apart (M1), unstable() their union
+    causes = env.unstable_causes()
+    assert tuple(causes) == E.UNSTABLE_CAUSES == ("nonfinite", "far", "fast", "clock", "warning")
+    assert {k: np.flatnonzero(v).tolist() for k, v in causes.items()} == {"nonfinite": [4], "far": [2, 3],
+                                                                          "fast": [0, 1], "clock": [5], "warning": []}  # fmt: skip
 
 
 def test_unstable_direct_batch_steps():
