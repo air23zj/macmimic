@@ -59,8 +59,9 @@ def test_dexgo_smoke_run(tmp_path, extra):
     assert list(log[0])[10:14] == DEXGO_COLS
     assert [int(r["iteration"]) for r in log] == [1, 3, 6]
     for k in ("wm_loss", "fail_loss", "wm_holdout", "pi_loss", "v_loss", "goals_per_world_min", "drops_per_world_min",
-              "tasks_learned", "unstable", "it_per_s"):  # fmt: skip
+              "tasks_learned", "unstable", "nonfinite_rows", "it_per_s"):  # fmt: skip
         assert math.isfinite(float(log[-1][k])), k
+    assert list(log[0])[-2:] == ["unstable", "nonfinite_rows"]
     assert not any(f.startswith("eval") or f.endswith("_eval.json") for f in os.listdir(d))
     t = load_tree(os.path.join(d, "last"))
     w = t["pi"]
@@ -108,7 +109,8 @@ def test_invalid_rows_reach_the_replay_finite():
         rows[3, -1] = np.nan  # row 3: called valid, but holds a NaN in every field
     rec["x"][1] = rng.normal(size=rec["x"].shape[1])
     before = {k: v.copy() for k, v in rec.items()}
-    out = sanitize_record(rec)
+    out, n = sanitize_record(rec)
+    assert n == 1  # row 3: the environment called it valid
     for k, v in rec.items():
         np.testing.assert_array_equal(v, before[k], err_msg=k)  # the caller's record untouched
     buf = DexReplay(2, N, f)
@@ -125,9 +127,27 @@ def test_invalid_rows_reach_the_replay_finite():
     assert buf.data["reward"][0, 1] == 0.5 and buf.data["reward"][0, 2] == 0.0
     for k in ("terminated", "done"):
         np.testing.assert_array_equal(buf.data[k][0], before[k])
-    assert sanitize_record(out)["x"] is out["x"]  # nothing to do: the same arrays
+    again, n = sanitize_record(out)
+    assert again is out and n == 0  # nothing to do: the same record
     np.testing.assert_array_equal(valid_rows(out, np.array([0, 2, 3, 4])), [0])
     np.testing.assert_array_equal(valid_rows(out, np.arange(1, 5)), [])
+
+
+def test_nonfinite_memory_in_a_valid_row_is_counted():
+    """A row the environment called valid with a NaN in its memory alone: made invalid, its memory finite, the rest of
+    it as it was, and counted (the trainer's nonfinite_rows); an invalid row's NaN is not counted."""
+    f, N, rng = _fields(), 3, np.random.default_rng(1)
+    rec = {k: (np.ones((N, *s), bool) if dt == np.bool_ else rng.normal(size=(N, *s))).astype(dt) for k, (s, dt) in f.items()}
+    rec["m"][1, 7] = np.nan
+    rec["valid"][2] = False
+    rec["m"][2, 0] = np.nan
+    out, n = sanitize_record(rec)
+    assert n == 1 and out["valid"].tolist() == [True, False, False]
+    assert np.isfinite(out["m"]).all() and out["m"][1, 7] == 0.0
+    np.testing.assert_array_equal(np.delete(out["m"][1], 7), np.delete(rec["m"][1], 7))
+    for k in f:
+        if k not in ("m", "valid"):
+            assert out[k] is rec[k], k
 
 
 def test_restore_curriculum_from_a_checkpoint():

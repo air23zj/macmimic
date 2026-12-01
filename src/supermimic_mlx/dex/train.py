@@ -232,7 +232,7 @@ def parse(argv=None):
       "friction + gains as the simulator context (106), 3 DR ratios in the critic frame, a 512-256-128 critic")
     a("--head_true_memory", default="recorded", choices=["recorded", "next"], help="the termination head's true training "
       "branch: x1 with the recorded (pre-step) memory (Dex-Supermimic) or with the next memory recursed on x1 (--task "
-      f"{DEXGO_TASK}: always next, DexGoLearner's, whatever this says)")
+      f"{DEXGO_TASK}: always next, DexGoLearner's; parse records it so)")
     a("--holdout_every", type=int, default=50)
     a("--log_every", type=int, default=50)
     a("--ckpt_every", type=int, default=500)
@@ -260,6 +260,8 @@ def parse(argv=None):
         if k not in given:
             setattr(args, k, v)
     _check_task_options(p, args, given)
+    if args.task == DEXGO_TASK:  # DexGoLearner always uses the next memory (ruling T7-c: not an error, recorded as used)
+        args.head_true_memory = "next"
     return args
 
 
@@ -367,20 +369,21 @@ def pen_fields(env) -> dict:
     return {k: v for k, v in env.replay_fields().items() if k != "push"}
 
 
-def sanitize_record(rec: dict) -> dict:
+def sanitize_record(rec: dict) -> tuple[dict, int]:
     """DexGO: the record as the replay holds it. A world that broke during the step can leave non-finite values in its
     row (the environment marks it invalid); the learner's masks multiply, so one NaN in a masked step would still
     poison an update (and the hold-out loss, the normalizers). Every row with a non-finite float is made invalid and
     finite: a non-finite x becomes the learner's placeholder state (at rest, identity rotations), a non-finite x1 the
-    (finite) x, any other non-finite value 0; the flags and the other rows stay. Returns rec itself when every value is
-    finite, else a new dict with new arrays for the fields it changed (the caller's arrays are never written)."""
+    (finite) x, any other non-finite value 0; the flags and the other rows stay. Returns (record, the number of rows
+    the environment called valid that it made invalid): rec itself when every value is finite, else a new dict with
+    new arrays for the fields it changed (the caller's arrays are never written)."""
     from .dexgo.learner import PLACEHOLDER_STATE
 
     n = len(rec["valid"])
     finite = {k: np.isfinite(v).reshape(n, -1).all(-1) for k, v in rec.items() if v.dtype.kind == "f"}
     ok = np.logical_and.reduce(list(finite.values()))
     if ok.all():
-        return rec
+        return rec, 0
     out = dict(rec, valid=rec["valid"] & ok)
     for k in ("x", "x1", *(k for k in finite if k not in ("x", "x1"))):
         bad = ~finite[k]
@@ -394,7 +397,7 @@ def sanitize_record(rec: dict) -> dict:
         else:
             v[bad] = np.nan_to_num(v[bad], nan=0.0, posinf=0.0, neginf=0.0)
         out[k] = v
-    return out
+    return out, int((rec["valid"] & ~ok).sum())
 
 
 def valid_rows(rec: dict, rows: np.ndarray) -> np.ndarray:
@@ -562,7 +565,8 @@ def main(argv=None):
                 a = mx.clip(a + noise * noise_mult * eps[0], -1.0, 1.0)
             rec, info_ = env.step(a)
             if dexgo:  # a broken world's row reaches the replay finite (and invalid)
-                rec = sanitize_record(rec)
+                rec, n_nonfinite = sanitize_record(rec)
+                stats["nonfinite"].append(n_nonfinite)
             buf.add(rec)
             if dexgo:  # the valid training rows (their own xi), every step that has one
                 v = valid_rows(rec, rows)
@@ -634,7 +638,7 @@ def main(argv=None):
         mx.eval(EMA.parameters())
 
     LEARNER = LearnerThread(args.seed + 101) if args.overlap else None
-    stats = {"reward": [], "ep_goals": [], "ep_len": [], "drops": [], "goals": [], "unstable": []}  # the last two: DexGO
+    stats = {"reward": [], "ep_goals": [], "ep_len": [], "drops": [], "goals": [], "unstable": [], "nonfinite": []}  # the last three: DexGO
     t_start = time.time()
     log_step = env.step_counter  # the pen's and DexGO's rates per world-minute: the collection since the last line (+ the warm-up)
     collect(max(args.warmup_steps, args.wm_window), args.action_noise, stats)
@@ -645,9 +649,10 @@ def main(argv=None):
     if pen:  # clips completed and drops per world-minute of the collection since the last line; the curriculum level
         cols[10:14] = ["clips_per_world_min", "drops_per_world_min", "ep_len", "curriculum"]
     elif dexgo:  # goals reached and drops per world-minute of the collection since the last line, the ended episodes'
-        # mean length, the curriculum's learned tasks; and the worlds that broke (unstable) since the last line
+        # mean length, the curriculum's learned tasks; and since the last line the worlds that broke (unstable) and the
+        # rows the environment called valid that held non-finite values (sanitize_record made them invalid)
         cols[10:14] = ["goals_per_world_min", "drops_per_world_min", "ep_len", "tasks_learned"]
-        cols.append("unstable")
+        cols += ["unstable", "nonfinite_rows"]
     log_f.write(",".join(cols) + "\n")
     tm = {"collect": 0.0, "wm": 0.0, "pi": 0.0}
     acc, it_t0, last, eval_s = 0.0, time.time(), {}, [0.0]
@@ -763,14 +768,14 @@ def main(argv=None):
                    float(last.get("pi_loss", np.nan)), float(last.get("v_loss", np.nan)), float(last.get("surv", np.nan)),
                    float(np.mean(stats["reward"])) if stats["reward"] else np.nan, *outcome, lr, ips] + ms  # fmt: skip
             if dexgo:
-                row.append(int(np.sum(stats["unstable"])))
+                row += [int(np.sum(stats["unstable"])), int(np.sum(stats["nonfinite"]))]
             log_f.write(",".join(f"{v:.6g}" if isinstance(v, float) else str(v) for v in row) + "\n")
             log_f.flush()
             if pen:
                 res_s = f"clips {row[10]:.2f} drops {row[11]:.2f} /world-min"
             elif dexgo:
                 res_s = (f"goals {row[10]:.2f} drops {row[11]:.2f} /world-min, tasks {len(cur['learned'])} learned "
-                         f"{len(cur['unlocked'])} unlocked, unstable {row[-1]}")  # fmt: skip
+                         f"{len(cur['unlocked'])} unlocked, unstable {row[-2]}, non-finite {row[-1]}")  # fmt: skip
             else:
                 res_s = f"goals/ep {row[10]:.2f} drop {row[12]:.2f}"
             print(f"it {it + 1:5d} {wall / 60:6.1f} min | wm {wm_loss:.4f} (hold-out {hold:.4f}) fail {float(fail_loss):.4f} | pi "

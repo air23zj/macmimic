@@ -213,4 +213,13 @@ def test_dexgo_presets_and_options_on_other_tasks(capsys):
         with pytest.raises(SystemExit):
             parse(argv)
         assert name in _error(capsys), argv
-    parse(["--task", "dexgo", "--imag_obs_noise", "off", "--head_true_memory", "recorded"])  # ruling T7-c: allowed
+    parse(["--task", "dexgo", "--imag_obs_noise", "off"])  # nothing cube-specific
+
+
+def test_dexgo_records_the_head_memory_it_uses():
+    """Ruling T7-c: --head_true_memory recorded is not an error for DexGO, but DexGoLearner always uses the next
+    memory, so the parsed args (args.json, the checkpoints' meta) say "next"; the other tasks keep the flag's value."""
+    assert parse(["--task", "dexgo", "--head_true_memory", "recorded"]).head_true_memory == "next"
+    assert parse(["--preset", "dexgo_macmimic", "--head_true_memory", "recorded"]).head_true_memory == "next"
+    assert parse(["--preset", "pen_macmimic", "--head_true_memory", "recorded"]).head_true_memory == "recorded"
+    assert parse(["--preset", "macmimic25", "--head_true_memory", "recorded"]).head_true_memory == "recorded"
