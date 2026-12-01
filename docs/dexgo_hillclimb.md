@@ -90,3 +90,284 @@ context, not a benchmark.
   train oid 13, 1 pinch on train oid 33). Pinch grasps per object: median 76 (train) / 69 (test), enveloping 198 / 110.
   All objects are kept; goals are drawn only where the object's library makes them feasible, and evaluation reports
   the (object, goal type) pairs it skips.
+
+## Phase 2: task, learner, smoke (2026-11-30)
+
+Built (commits 2785440..fbf9d25): the wrist-frame action and instability detection (`env.py`), the reward, drop and
+success rules in NumPy and MLX (`reward.py`), the 141-value observation and the memory (`task.py`), the 15 tasks' goal
+sampler (`goals.py`), the width curriculum (`curriculum.py`), the task environment and its replay record (`sim.py`), the
+world-model learner (`learner.py`), `dex.train --task dexgo` (preset `dexgo_macmimic`: `pen_macmimic`'s recipe) and the
+Table 1 evaluator (`evaluate.py`). Below: the goal report, throughput, the trainer's cost, a 300-iteration smoke run and
+the evaluation of its checkpoint.
+
+Caveats that go with every Phase 2 number:
+
+- **T goals are shorter than the paper's.** The realized |d axial| has a median of 2.1-3.0 cm across the T tasks (2.2 for
+  T alone, 2.3 over the test evaluation's T goals; paper: U(1, 10) cm, median 5.5), and 6-22 % of T goals are at least
+  5 cm (paper: 56 %). The cause is the library's axial coverage (ruling
+  T4P2-d). Our T-group numbers are not comparable with the paper's without this caveat.
+- **G is a type change plus an in-hand roll.** Both grasp families hold the long axis along hand x, so the
+  object-to-hand rotation of a G goal is the pair's roll difference about that axis (Phase 1).
+- **Shared machine.** Measured on the M4 Pro (10 P + 4 E cores, 48 GB) while SuperGPC's `gpc_tracker` training used the
+  GPU and 3-4 CPU cores, and another session's short `gpc_golden` test runs came and went. Times are lower bounds for
+  solo runs. Each step below ran alone apart from those.
+
+### Goal report
+
+`uv run python -m supermimic_mlx.dex.dexgo.goals --library data/dexgo/grasps --split train --samples 200` (1.0 s,
+167 MB): 200 goals per task on the 123 training objects, seed 0.
+
+| task | feasible | \|d axial\| cm min / median / max | \|d azimuth\| deg min / median / max | rotation deg mean / max | finger deg mean / max | L: m mean / max, deg mean / max |
+|---|---|---|---|---|---|---|
+| R | 122 | 0.0 / 0.2 / 1.0 | 15.0 / 89.5 / 149.7 | 84.1 / 149.7 | 2.9 / 16.1 | - |
+| T | 123 | 1.0 / 2.2 / 7.4 | 0.0 / 3.3 / 14.7 | 9.4 / 28.7 | 3.0 / 12.8 | - |
+| G | 122 | 0.0 / 1.5 / 3.0 | 2.7 / 79.1 / 172.9 | 88.7 / 172.8 | 38.9 / 45.2 | - |
+| L | 123 | 0 | 0 | 0 | 0 | 0.31 / 0.60, 59 / 120 |
+| RT | 123 | 1.0 / 2.1 / 9.8 | 15.7 / 88.8 / 147.7 | 83.5 / 147.8 | 3.4 / 13.5 | - |
+| RG | 122 | 0.0 / 1.4 / 3.0 | 15.1 / 72.2 / 149.6 | 77.5 / 149.6 | 38.8 / 46.4 | - |
+| RL | 122 | 0.0 / 0.3 / 1.0 | 15.6 / 88.5 / 147.4 | 81.3 / 148.4 | 2.3 / 11.9 | 0.29 / 0.60, 55 / 119 |
+| TG | 123 | 1.0 / 2.7 / 9.5 | 0.2 / 76.2 / 179.8 | 86.1 / 179.7 | 38.8 / 46.9 | - |
+| TL | 123 | 1.0 / 2.1 / 9.5 | 0.0 / 4.0 / 15.0 | 9.6 / 30.1 | 3.2 / 11.4 | 0.31 / 0.59, 60 / 120 |
+| GL | 122 | 0.0 / 1.5 / 3.0 | 0.8 / 72.0 / 179.1 | 81.1 / 178.2 | 38.7 / 46.5 | 0.33 / 0.60, 64 / 120 |
+| RTG | 123 | 1.0 / 3.0 / 9.7 | 15.1 / 71.2 / 149.3 | 77.1 / 149.9 | 39.0 / 46.4 | - |
+| RTL | 123 | 1.0 / 2.4 / 9.5 | 15.7 / 87.9 / 150.0 | 80.8 / 150.0 | 3.0 / 12.4 | 0.29 / 0.59, 62 / 120 |
+| RGL | 122 | 0.0 / 1.4 / 3.0 | 15.4 / 77.0 / 149.6 | 81.8 / 149.9 | 38.6 / 47.3 | 0.31 / 0.60, 61 / 120 |
+| TGL | 123 | 1.0 / 2.6 / 10.0 | 0.5 / 102.3 / 177.9 | 94.1 / 178.4 | 38.8 / 46.4 | 0.28 / 0.60, 58 / 120 |
+| RTGL | 123 | 1.0 / 2.8 / 9.7 | 15.0 / 74.0 / 147.6 | 76.4 / 147.1 | 38.8 / 46.6 | 0.30 / 0.59, 59 / 119 |
+
+(Columns: d axial and d azimuth are the start-to-target change of the measured grasp coordinates; rotation is the
+object-to-hand rotation; finger is the mean |delta joint|.)
+
+Against the paper:
+
+- **T.** Realized |d axial| per T task:
+
+  | task | min / median / p90 / max (cm) | >= 5 cm |
+  |---|---|---|
+  | T | 1.0 / 2.2 / 4.5 / 7.4 | 6 % |
+  | RT | 1.0 / 2.1 / 6.0 / 9.8 | 15 % |
+  | TG | 1.0 / 2.7 / 6.7 / 9.5 | 20 % |
+  | TL | 1.0 / 2.1 / 5.3 / 9.5 | 13 % |
+  | RTG | 1.0 / 3.0 / 6.5 / 9.7 | 22 % |
+  | RTL | 1.0 / 2.4 / 5.2 / 9.5 | 12 % |
+  | TGL | 1.0 / 2.6 / 5.9 / 10.0 | 16 % |
+  | RTGL | 1.0 / 2.8 / 6.6 / 9.7 | 20 % |
+  | paper, U(1, 10) | 1 / 5.5 / 9.1 / 10 | 56 % |
+
+  - Goals that end more than 1 cm short of the drawn offset: 0-5 %.
+  - Same-azimuth band: T and TL keep |d azimuth| <= 15 deg (paper +-15 deg).
+- **R.** Azimuth changes of 15-150 deg, median 88-90 for R, RT, RL and RTL. The position stays within 1 cm (R, RL:
+  |d axial| <= 1.0 cm). Both match the paper (+-1 cm, up to 150 deg).
+- **L.** Distance mean 0.28-0.33 m and max 0.60 m; angle mean 55-64 deg and max 119-120 deg. The paper's U(0, 60) cm and
+  U(0, 120) deg have means of 0.30 m and 60 deg. The object centre stays >= 0.42 m above the floor (bound 0.35 m) and
+  within 0.8 m of the workspace centre (ruling T4P2-e).
+- **G.**
+  - G alone: rotation mean 88.7 / max 172.8 deg, finger change mean 38.9 / max 45.2 deg.
+  - Over the eight G tasks: rotation means 76-94 deg; finger change means 38.6-39.0 deg and maxima 45-47 deg.
+  - The library's training pairs (Phase 1's `pair_stats`): 91.3 / 180.0 and 39.6 / 48.3.
+  - The paper: ~90 deg mean rotation, ~30 deg mean finger change, > 70 deg maximum finger change.
+  - So the mean rotation matches the paper's and the mean finger change exceeds it; the maximum finger change stays
+    below the paper's (Phase 1's finding).
+  - G goals by |roll difference| (0-15 / 15-45 / 45-90 / 90-180 deg): G alone draws 14 / 33 / 58 / 95 goals, with
+    rotation means 13.6 / 29.0 / 66.6 / 133.9 deg. R + G combinations have no 0-15 bin, because R moves the azimuth by
+    at least 15 deg.
+- **Infeasible objects.**
+  - R and RL: oid 16. G, RG, GL and RGL: oid 36. Every other task: 123 of 123.
+  - In the evaluation's training-object pass this skips three (object, type) pairs: oid 16 RL, oid 36 GL and RGL
+    (3,432 of 3,444 episodes at 4 goals; ruling T5-a).
+  - All 46 test objects are feasible for all seven evaluated types.
+
+### Throughput
+
+A scratchpad script (not committed): 1,024 worlds in train mode (Table S1 randomization, force pulses, observation
+noise), uniform random actions in [-1, 1], 200 timed control steps after 20 warm-up steps, 14 MuJoCo threads; 77 s,
+0.82 GB.
+
+| | ms per control step | control steps/s |
+|---|---|---|
+| `DexGoTaskEnv.step` | 244 | 4,190 |
+| its `DexGoEnv.step` (physics + state), timed in place on the same states | 213 | 4,810 |
+| overhead: observation, reward, drop rule, goals, curriculum, resets, record | 31 (13 %) | |
+| `DexGoEnv.step` alone, a fresh env without resets (94 % of the objects dropped by the end) | 100 | 10,280 |
+
+- Random actions end episodes fast: 3,793 episodes ended in the 200 steps, 688 goals were reached at the starting
+  widths, and 19 world-steps were unstable. The resets are part of the overhead.
+- For comparison, Phase 1 measured ~7.4k steps/s with the objects held and 12.4-13.8k with a free hand. Random fingers
+  pressing into a held object make more contacts.
+- In the trainer (the policy's actions plus 0.5 noise), a control step of 1,024 worlds takes 130-140 ms (~7.3-7.9k
+  steps/s). This includes the actor, the normalizers, the sanitizer and the replay write: `ms_collect` of the
+  serial cost run below, per 2.5 control steps.
+
+### Trainer timing and memory
+
+`/usr/bin/time -l uv run python -m supermimic_mlx.dex.train --task dexgo --log_dir logs/dexgo/timing --stop_after 100
+--log_every 25`: the preset's 1,024 worlds, with `--overlap`.
+
+- **Time.** 414.5 s in all; the checkpoint's `wall_time` is 412.3 s (0.115 h).
+- **First iteration.** It took 30.9 s, mostly Metal shader compilation: the same iteration took 5.9-6.2 s in the
+  later `--overlap` runs, once the shaders were cached.
+- **Steady rate.** 0.26-0.29 it/s, i.e. 3.4-3.9 s per iteration. Per iteration:
+  - `ms_collect` 490-706: 2.5 control steps, plus drawing the next iteration's world-model batches and starts.
+  - `ms_wm` ~0.1 (sampling). The first row's 131 includes a serial iteration.
+  - `ms_pi` 2,788-3,195: the wait for the learner thread after collecting.
+  - So the learner is the bottleneck.
+- **Memory.** Peak RSS 1.97 GB at iteration 100, with the replay 31 % filled.
+  - The replay takes 2,207 B per world-step: 2.26 GB at 1,024 x 1,000 steps. Its pages fill as they are written.
+  - So a full run should peak at ~3.5 GB.
+- **Health.** 25 unstable world-steps in 321,536 (7.8e-5 per world-step), 0 non-finite rows.
+- **Curriculum.** At iteration 100: 4 tasks unlocked, T at width 6.4, the rest at 10.
+
+### Full-size per-iteration costs
+
+The same preset at 1,024 worlds, serial and evaluated per part: `--no-overlap --profile --stop_after 40
+--log_every 10` (179 s, 1.93 GB). Values are per iteration, from the log rows at 20, 30 and 40:
+
+| part | ms per iteration |
+|---|---|
+| collect: 2.5 control steps of 1,024 worlds | 326-350 (130-140 per control step) |
+| world model + termination head: 6 updates of 2,048 windows x 8 steps (17 geometry passes per window) | 1,556-1,659 (259-277 per update) |
+| policy + critic: 2,048 starts x 32 imagined steps; critic 5 epochs x 4 minibatches of 8,192 rows (includes the last world-model update's optimizer step) | 1,734-1,752 |
+| total | ~3,650, i.e. 0.27 it/s |
+
+- **Overlap gains nothing here.** With `--overlap` (the preset) the rate is the same, 0.26-0.29 it/s. The learner job
+  (~3.3 s) dominates, and it runs slower beside the collection.
+- **World count does not matter.** The smoke below ran at the same rate with 256 worlds.
+- **Projection.** At 0.27 it/s, the preset's 8,000 iterations take ~8.2 h, and 24 h hold ~23,000 iterations (more
+  solo).
+- **The 8,000-iteration cap.** `dexgo_macmimic` inherits `iterations` 8,000, so `--max_hours 24` alone would stop
+  after ~8 h. Nothing else in the preset follows `--iterations`: the cosine step-size decay runs over
+  `--lr_decay_iters` 250,000, and there is no noise or actor-step schedule.
+- **Phase 3 speed levers.** The policy update (~1.7 s) and the world model (~1.6 s) split the time about evenly. Task 7
+  noted one candidate: 8 of a window's 17 geometry passes are of recorded states, and they could be cached.
+
+### Smoke run
+
+`uv run python -m supermimic_mlx.dex.train --task dexgo --num_envs 256 --iterations 300 --ckpt_every 100 --log_every 25
+--failure_warmup_iters 150 --max_hours 1.0 --log_dir logs/dexgo/smoke`.
+
+- `--ckpt_every 100` is set explicitly; the preset's is 500.
+- `--max_hours 1.0` is a guard, ~3x the expected time; it did not bind.
+- The lowered failure warm-up puts the termination head into imagination from iteration 150.
+
+Acceptance: all pass.
+
+- **Exit code.** 0, 1,051.8 s in all (1.72 GB peak RSS). 300 iterations at 0.26-0.31 it/s; `wall_time` 1,050.4 s
+  (0.292 h).
+- **Checkpoints.** Three, at 100 / 200 / 300, with `wall_time` 363.3 / 698.7 / 1,050.4 s (increasing). Each meta holds
+  the curriculum's state: tasks, level, unlocked, win, tol.
+- **Finite values.** `train_log.csv` has 13 rows, every value finite.
+- **Survival.** `imag_survival` is 0.76-0.93, in (0, 1]: 0.90-0.93 after the head entered imagination.
+- **Curriculum.** R, T, G and L unlocked (the four single tasks), none learned. Widths: T 8, L 8, the rest 10.
+
+Losses and outcomes:
+
+| iteration | 1 | 25 | 75 | 150 | 200 | 300 |
+|---|---|---|---|---|---|---|
+| world model, training windows | 3.14 | 1.07 | 0.77 | 0.88 | 0.80 | 0.80 |
+| world model, hold-out | 3.23 | 2.27 | 2.88 | 2.46 | 2.35 | 2.12 |
+| termination head | 0.62 | 0.031 | 0.010 | 0.0065 | 0.0041 | 0.0028 |
+| critic | 57.3 | 7.3 | 7.3 | 10.1 | 18.7 | 17.3 |
+| policy loss | 0.22 | 11.8 | 6.7 | -4.5 | -18.3 | -29.0 |
+| goals per world-minute | 12.1 | 2.8 | 1.4 | 3.7 | 6.7 | 7.8 |
+| drops per world-minute | 20.3 | 13.9 | 6.5 | 7.1 | 6.4 | 5.7 |
+| mean episode length (steps) | 22 | 47 | 82 | 117 | 155 | 211 |
+| reward per step | -0.35 | -0.24 | -0.15 | -0.07 | 0.09 | 0.10 |
+
+- **Hold-out gap.** The hold-out loss stays 2.6-3.7x the training loss. At 256 worlds only 26 are held out, and the
+  training replay holds at most 814 steps of 230 worlds. This reads as a small replay overfitting, which the
+  1,024-world runs above show less of (hold-out 1.75-1.99 against training 1.47-1.62 at iterations 40-100).
+- **Goals.** Collection goals are reached at widths 8-10 under noise 0.5. They show the chain learns; they are not
+  Table 1 successes.
+- **Health.** 9 unstable world-steps in 208,384 (4.3e-5 per world-step), 0 non-finite rows.
+
+### Skipped updates and instability
+
+The learner's guards skip a world-model, head or actor optimizer step whose gradient is not finite, and the trainer
+logs no count of such skips. A scratchpad wrapper (not committed) ran the preset for 120 iterations at 1,024 worlds,
+with the head in imagination from iteration 40 (`--failure_warmup_iters 40`). It read the optimizers' step counters
+(`MuonAdam`'s `t` advances only on finite steps) and the collection's episode outcomes. 427 s, 2.33 GB peak RSS.
+
+- **Skips: none.** The counters show 720 of 720 world-model steps, 720 of 720 head steps and 120 of 120 actor steps.
+- **Collection.** 372,736 world-steps; 3,778 episodes ended (3,745 drops, 33 unstable, no time-outs this early).
+- **Instability rate.** 33 unstable world-steps, i.e. 8.9e-5 per world-step and 0.9 % of the ended episodes. Over all
+  four training runs, 73 unstable world-steps in ~1.07 M: ~7e-5 per world-step.
+- **Non-finite rows: 0.** No record ever held a non-finite value, so the sanitizer, the normalizers' valid-row filter
+  and the guards were never exercised by a real NaN.
+- **What a full run should watch.** At this per-step rate, a policy that holds objects for the full 600 steps would
+  see ~4-5 % of its episodes end unstable. Those episodes go unscored by the curriculum, and their windows join the
+  failure pool. Phase 3 should watch the `unstable` column as the episodes lengthen. The evaluation's rate was lower:
+  0.27 % of the test episodes, at each object's own physics without pulses.
+
+### Evaluation
+
+`uv run python -m supermimic_mlx.dex.dexgo.evaluate --ckpt logs/dexgo/smoke/ckpt_000300`: 875.6 s in all (14.6 min,
+0.53 GB). It wrote `ckpt_000300_dexgo_eval.json` and `.md`.
+
+| pass | episodes | worlds | time | episodes per minute | drops | unstable | time-outs |
+|---|---|---|---|---|---|---|---|
+| test: 46 objects x 7 types x 16 goals | 5,152 | 859 | 452 s | 683 | 52.4 % | 14 | 2,440 |
+| training objects: 123 x 7 x 4 (3 pairs skipped) | 3,432 | 861 | 420 s | 490 | 44.0 % | 8 | 1,915 |
+
+- **Success.** 0.0 % by both criteria in every type and group, on the test and the training objects, as expected
+  after 0.29 h. The policy holds about half of the objects for the 1,200 steps and drops the rest.
+- **Worst-case cost.** A policy that holds every object without reaching its goal runs every episode to 1,200 steps:
+  six rounds of ~2 min, ~12 min for the test pass, more under load. Task 9 estimated up to 28 min (test) and 46 min
+  (test + train) under load.
+- **Reduced sweep.** `--all logs/dexgo/smoke --goals 1 --train_goals 0`: 83.8 s for checkpoints 100 and 200, 322
+  episodes each on 322 worlds. `dexgo_eval.csv` has three rows:
+  - 100: 1 goal, drops 50.3 %, 0.0 everywhere.
+  - 200: 1 goal, drops 49.4 %, 0.0 everywhere.
+  - 300: 16 goals, drops 52.4 %, 0.0 everywhere.
+  - Every row records `envs` 1,024 (the `--envs` maximum).
+  - The headline line reads "no full evaluation (16 goals per pair) meets all three targets".
+
+### The headline clock
+
+`wall_time` (each checkpoint's meta, `checkpoints.csv`, `dexgo_eval.csv`'s `train_wall_h`) is training time.
+
+- **Excluded:** process start, imports, the library load, the environment and learner construction, and the checkpoint
+  writes.
+- **Included:** the 64-step warm-up collection and the first iterations' tracing and compilation (6-31 s; see the
+  trainer timing).
+- In the smoke, `wall_time` was 1,050.4 s of the process's 1,051.8 s.
+
+### Calls the user has not yet ratified
+
+Calls 1-4 of the Phase 2 plan:
+
+1. **Wrist action in the wrist frame.** `DexGoEnv(action_frame="wrist")`: `p_target = p + R (0.03 a_p)` and
+   `R_target = R exp(0.06 a_r)`. The world frame stays the default, for the grasp tool.
+   - Why: the paper's observation is entirely in the wrist frame. Gravity fixes pitch and roll, but not yaw, so a
+     world-frame action cannot be computed from the observation.
+   - Cost if wrong: one flag.
+2. **Drop distance to a segment.** The drop rule measures from the object centre to the segment [anchor, C*_p] in the
+   wrist frame, not to the anchor alone.
+   - Why: under the anchor-only rule, a G or TG goal whose target object centre lies more than 15 cm from the start's
+     could never be reached.
+   - Cost if wrong: some drops are detected later along a transition.
+3. **Critic contacts are indicators, not forces.** The critic gets contact flags in the simulator and predicted
+   contact probabilities in imagination. It also gets the reward's Markov terms: a1, a2, the no-contact counter, the
+   age and the drop distance.
+   - Why: the critic only ever sees imagined states, and the world model predicts contact probabilities, not forces.
+   - Cost if wrong: a 26-output force head in the world model and 26 critic inputs.
+4. **World model on invariant inputs.**
+   - Inputs: wrist velocities and gravity in the wrist frame; no world position or yaw.
+   - The wrist's delta is expressed in the pre-step wrist frame.
+   - The object's shape (7 values) goes into the context and the raw local geometry (60 values) into the inputs,
+     because 123 objects share one model.
+   - Cost if wrong: an ablation in Phase 3.
+
+### Phase 3: the first full run
+
+The plan's command is `--task dexgo --max_hours 24`, one seed, solo: spec ruling 2 gives it 24 h of solo Mac time,
+so SuperGPC must not run beside it. The measured rate needs one addition:
+
+    uv run python -m supermimic_mlx.dex.train --task dexgo --max_hours 24 --iterations 100000 --log_dir logs/dexgo/p3_s0
+
+- **`--iterations 100000` (my addition).** The preset's 8,000 would end the run after ~8 h at the measured
+  0.27 it/s, so `--max_hours 24` would never bind. Nothing else in `dexgo_macmimic` follows `--iterations`.
+- **Checkpoints.** The preset's 500 iterations is one checkpoint per ~31 min at 0.27 it/s: ~46 in 24 h.
+- **Evaluation.** Afterwards, `--all` with `--goals 1` (~40 s per checkpoint) or `--goals 4` sweeps them. Candidates and
+  the final checkpoint then get the full `--goals 16` evaluation, the headline's: 7.5-28 min each.
+- **Plateau rule (spec ruling 2).** No gain in any group's default success over 4 h of training. It is checked on the
+  sweep's rows.
