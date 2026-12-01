@@ -35,19 +35,25 @@ from .objects import ObjectParams, com, mesh_vertices, primitive
 
 TIMESTEP = 1.0 / 120.0
 DECIMATION = 6  # physics steps per 20 Hz control step
-# impratio 10 (MuJoCo's default is 1, pyramidal cone kept): with impratio 1 the soft friction constraints let a held
-# object creep, a simulation artifact rather than the task's physics; measured, a centred fingertip pinch of a 22 cm,
-# 0.22 kg rod turned 13-14 deg in 1.2 s with the wrist only lifting, 4 deg at impratio 10 (ruling T4-a; the elliptic
-# cone holds better still but costs 2-3x the step time).
+# The elliptic friction cone at impratio 10 (MuJoCo's defaults: the pyramidal cone, impratio 1); ruling P3-e, a deviation
+# from the spec's contact settings (the paper's PhysX holds a grasp without creep). MuJoCo's XML reference
+# (option/impratio): impratio is the frictional-to-normal impedance ratio of elliptic cones, above 1 it hardens friction
+# against slip, and high values are not recommended with pyramidal cones. Impratio 1 lets a held object creep (a centred
+# fingertip pinch of a 22 cm, 0.22 kg rod turned 13-14 deg in 1.2 s with the wrist only lifting; 4 deg at impratio 10:
+# ruling T4-a, which kept the pyramidal cone for its cost). Measured on test-split library grasps under a gentle wrist
+# motion (a 0.5-1.5 Hz sinusoid, at most 9 mm and 1 deg per control step): 1.6 % of 184 dropped by 2 s, 19.0 % with the
+# pyramidal cone. Held still, a grasp settles ~0.3 cm / 2.5 deg in the first control step (the library was settled under
+# the pyramidal cone), then creeps about half as fast as with the pyramidal cone. The step costs ~3.1x the pyramidal
+# one (docs/dexgo_hillclimb.md, "Elliptic cone (ruling P3-e)"). The grasp check keeps the library's pyramidal cone
+# (grasps.CHECK_CONE).
 IMPRATIO = 10.0
-OPTIONS = MujocoOptions(timestep=TIMESTEP, impratio=IMPRATIO, iterations=10, ls_iterations=20)
-# MuJoCo's noslip post-processor, 5 iterations (DexGO's training and evaluation scene; ruling P3-c, a deviation from the
-# spec's contact settings: the paper's PhysX holds a grasp without creep). Impratio 10 alone still lets a held grasp
-# creep: physics-checked library grasps held still (zero action, uniform palm orientation) drifted in the hand by a
-# median 0.27 cm / 3.5 deg after 1 s and 1.45 cm / 15 deg after 10 s, 18 % of the objects dropped by 10 s; with noslip
-# 0.15 cm / 1.3 deg and 2 %. It does not steady a moving wrist, and it ejects a few objects (docs/dexgo_hillclimb.md,
-# "Contact creep and noslip"). The grasp check runs without it (grasps.CHECK_NOSLIP_ITERATIONS).
-NOSLIP_ITERATIONS = 5
+CONE = "elliptic"
+OPTIONS = MujocoOptions(timestep=TIMESTEP, impratio=IMPRATIO, cone=CONE, iterations=10, ls_iterations=20)
+# MuJoCo's noslip post-processor: off (ruling P3-e reverts ruling P3-c's 5 iterations). With the pyramidal cone it
+# stopped a still grasp's creep but not a moving wrist's drops (22.8 % by 2 s under the motion above) and it ejected a
+# few objects; with the elliptic cone it changed little (7.6 % dropped by 5 s, 8.7 % without) at ~1.35x the step cost.
+# The option stays (build_model's noslip_iterations); the grasp check runs without it (grasps.CHECK_NOSLIP_ITERATIONS).
+NOSLIP_ITERATIONS = 0
 WORKSPACE_CENTRE = (0.0, 0.0, 1.0)
 FINGER_KP, FINGER_KV, FINGER_TORQUE_LIMIT = 6.0, 0.14, 2.0
 # The wrist weld (and object_hold): time constant 2 physics steps (MuJoCo's safe minimum), damping ratio 0.75, impedance
@@ -228,10 +234,12 @@ def _build_spec(objects: list[ObjectParams], first: ObjectFields) -> mujoco.MjSp
     return spec
 
 
-def build_model(objects: list[ObjectParams], noslip_iterations: int | None = None) -> tuple[mujoco.MjModel, SceneIndex]:
+def build_model(objects: list[ObjectParams], noslip_iterations: int | None = None,
+                cone: str | None = None) -> tuple[mujoco.MjModel, SceneIndex]:  # fmt: skip
     """The DexGO model with every object's mesh (the object compiles as objects[0]; assign_objects swaps it per world)
     and its index. Objects are keyed by (split, oid): a model may hold train and test objects together.
-    noslip_iterations: MuJoCo's noslip iterations (None: NOSLIP_ITERATIONS)."""
+    noslip_iterations: MuJoCo's noslip iterations (None: NOSLIP_ITERATIONS); cone: the friction cone, "pyramidal" or
+    "elliptic" (None: CONE)."""
     if not objects:
         raise ValueError("build_model needs at least one object")
     keys = [_key(p) for p in objects]
@@ -239,7 +247,7 @@ def build_model(objects: list[ObjectParams], noslip_iterations: int | None = Non
         raise ValueError("objects must have distinct (split, oid)")
     fields = _object_fields(objects)
     m = _build_spec(objects, fields[keys[0]]).compile()
-    OPTIONS.apply(m)
+    (OPTIONS if cone is None else replace(OPTIONS, cone=cone)).apply(m)
     # not a MujocoOptions field: the released tasks' options stay as they are
     m.opt.noslip_iterations = NOSLIP_ITERATIONS if noslip_iterations is None else int(noslip_iterations)
     ob = m.body("object").id

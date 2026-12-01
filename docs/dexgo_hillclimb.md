@@ -491,7 +491,7 @@ of the six wrist action axes, amplitude 0.3: at most 9 mm and 1 deg per control 
 | contact | still: median drift at 2 s | still: dropped by 2 s / 5 s, ejected | moving: dropped by 2 s / 5 s, ejected | ms per control step, 1,024 worlds |
 |---|---|---|---|---|
 | pyramidal (`p3_s0`) | 0.37 cm / 4.3 deg | 1.1 % / 11.4 %, 1 | 19.0 % / 38.0 %, 10 | 118-129 |
-| pyramidal + noslip 5 (now) | 0.06 cm / 0.7 deg | 2.2 % / 5.4 %, 4 | 22.8 % / 38.6 %, 4 | 231-247 |
+| pyramidal + noslip 5 (`1bfcf34`; reverted, ruling P3-e) | 0.06 cm / 0.7 deg | 2.2 % / 5.4 %, 4 | 22.8 % / 38.6 %, 4 | 231-247 |
 | elliptic | 0.48 cm / 3.7 deg | 0 / 0, 0 | 1.6 % / 8.7 %, 0 | 420 |
 | elliptic + noslip 5 | 0.34 cm / 2.9 deg | 0 / 0, 0 | 1.6 % / 7.6 %, 0 | 567 |
 
@@ -508,3 +508,73 @@ of the six wrist action axes, amplitude 0.3: at most 9 mm and 1 deg per control 
   beside the 24-h `p3_s0` run and a GPC evaluation (load ~17-26), so they are lower bounds on speed.
 - **The running `p3_s0`** imported the old scene and keeps it. An in-place resume after this commit would switch its
   physics mid-run.
+
+##### Elliptic cone (ruling P3-e)
+
+Training shows 55-65 % of goal attempts ending in drops, and noslip does not help a moving wrist: under the gentle
+motion above, 22.8 % of the 184 grasps drop by 2 s with noslip and 19.0 % without, but 1.6 % with the elliptic cone
+(7.6-8.7 % by 5 s, with or without noslip, and none ejected). MuJoCo's XML reference (`option/impratio`): impratio is
+the ratio of frictional to normal constraint impedance for elliptic cones; above 1 it makes friction "harder" than the
+normal force and prevents slip without raising the friction coefficient. The pyramidal approximation mixes normal and
+frictional dimensions in each basis vector, and high impratio values are not recommended with it. Ruling T4-a had set
+impratio 10 but kept the pyramidal cone for its cost.
+
+**Change (controller ruling P3-e), one variable at a time:**
+
+- `scene.CONE = "elliptic"` in DexGO's `MujocoOptions`, impratio 10 kept. The shared dataclass already had a `cone`
+  field (default pyramidal), so the cube, Hand 1 and pen models are unchanged (rule R2-2); `test_dex_presets.py` and
+  `test_dex_pen_train.py` pass.
+- `scene.NOSLIP_ITERATIONS` back to 0 in training and evaluation. `build_model` and `DexGoEnv` keep the
+  `noslip_iterations` option and take a `cone` option.
+- The grasp check stays on the physics the library on disk was generated with: `grasps.CHECK_CONE = "pyramidal"` next
+  to `CHECK_NOSLIP_ITERATIONS = 0`. `run_check` refuses any other env, and `tools/dexgo_grasps.py` passes both. The
+  library stays reproducible, and rulings T4-a / T4-i stay as measured.
+
+**Measured** on the scene tests' draws: test-split objects evenly spaced, one seeded grasp each (seed 0), a uniform
+random palm orientation, the objects' nominal physics. The hold-still draw (8 grasps) is the noslip test's; the motion
+draw has 16 grasps. "Creep" is the motion in the hand after the first 0.5 s.
+
+| contact | held still 2 s: mean drift (worst grasp) | creep: mean (worst) | moving 2 s: dropped of 16 (of 160 in ten handfuls) |
+|---|---|---|---|
+| **elliptic, impratio 10 (now)** | 0.46 cm / 3.7 deg (0.70 cm / 8.3 deg) | 0.097 cm / 1.2 deg (0.20 cm / 2.2 deg) | 0 (3) |
+| pyramidal, impratio 10 (`p3_s0`) | 0.31 cm / 3.7 deg (0.60 cm / 6.2 deg) | 0.20 cm / 2.7 deg (0.45 cm / 4.9 deg) | 4 (23) |
+| pyramidal + noslip 5 (`1bfcf34`) | 0.037 cm / 0.32 deg (0.07 cm / 0.6 deg) | 0.014 cm / 0.13 deg (0.04 cm / 0.3 deg) | 3 (22) |
+
+- **Held still, an elliptic grasp settles, then creeps about half as fast as a pyramidal one.** The 8 grasps' mean
+  drift is 0.26 cm / 2.5 deg after one control step, 0.40 cm / 3.1 deg at 0.5 s and 0.46 cm / 3.7 deg at 2 s; with the
+  pyramidal cone it grows steadily from 0.03 cm to 0.31 cm. The settle is the library's: its grasps were settled under
+  the pyramidal cone. Over ten seeded handfuls of 8 (80 grasps), the median creep is 0.085 cm / 1.4 deg (pyramidal
+  0.24 cm / 2.5 deg) and none drops (pyramidal 2, noslip 2).
+- **Under the gentle motion the elliptic cone drops 5-8x fewer.** Ten handfuls of 16: 2 / 2 / 3 of 160 dropped by
+  1 / 1.5 / 2 s, against 5 / 16 / 23 with the pyramidal cone. A 1 s test cannot tell the cones apart, so the motion test
+  runs 2 s.
+- **Tests** (`test_dexgo_scene.py`, 9 tests, ~3 s):
+  - `test_model_layout` asserts the elliptic cone, impratio 10 and noslip 0, and that `build_model` still builds the
+    pyramidal cone with noslip on request.
+  - `test_library_grasps_hold_still` (0.6 s, the 8 grasps): no drop, mean drift below 0.6 cm / 5 deg, mean creep below
+    0.15 cm / 2 deg. The pyramidal cone fails the creep bound (0.20 cm / 2.7 deg). Of ten seeded handfuls, the creep
+    bound passes 6 with the elliptic cone and none with the pyramidal; one object turning in the hand (up to 95 deg) is
+    enough to break a mean of 8.
+  - `test_library_grasps_follow_gentle_wrist` (1.9 s, the 16 grasps): at most 1 drop. The elliptic cone drops none,
+    the pyramidal 4.
+  - Both library tests fail with the pyramidal cone patched in, and skip if `data/dexgo/grasps/test` is absent.
+  - `test_dexgo_sim.py::test_drop_ends_episode` now steps an open hand up to 80 steps, not 40. With the elliptic cone,
+    world 0's object slides out of the open fingers while still touching 4-5 links, and it passes the 15 cm drop
+    distance at step 45 (step 5 with the pyramidal cone).
+- **Cost.** Mean `DexGoTaskEnv.step` time: 1,024 worlds in train mode, 14 threads, N(0, 0.1) actions, 48 steps per
+  configuration interleaved in blocks of 8, four runs.
+
+  | contact | ms per control step | physics (`batch.step`) |
+  |---|---|---|
+  | pyramidal | 75-79 | 61-64 |
+  | **elliptic (now)** | 236-250 | 223-237 |
+  | pyramidal + noslip 5 (one run) | 141 | 126 |
+
+  - The elliptic step is 3.1-3.2x the pyramidal one (+160-170 ms) and 1.7x `1bfcf34`'s.
+  - Per training iteration (2.5 control steps), collection grows by ~0.40-0.43 s. The trainer's serial `ms_collect` of
+    326-350 ms (130-140 ms per control step, measured under load) would become ~0.73-0.78 s, still under the ~3.3 s
+    learner job that `--overlap` hides it behind. Whether the longer CPU burst slows the learner was not measured.
+  - No training ran. The Mac was otherwise running Chrome, `fseventsd`, `syspolicyd` and OrbStack (load average
+    13-21), and during two runs another session's short `b3.py` jobs (~150-220 % CPU).
+- **Not changed:** the grasp library, generated and settled under the pyramidal cone. An in-place resume of `p3_s0`
+  would switch its physics, and its pyramidal-trained checkpoints are now evaluated under elliptic contacts.

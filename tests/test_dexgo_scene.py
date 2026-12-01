@@ -1,6 +1,7 @@
 """DexGO scene (supermimic_mlx.dex.dexgo.scene): model layout, per-world object swap against dedicated models, swap
-after a reset, per-world mass properties and mesh centring, the wrist weld, the object hold, and library grasps held
-still without creeping in the hand (noslip)."""
+after a reset, per-world mass properties and mesh centring, the wrist weld, the object hold, and the contacts (the
+elliptic cone): library grasps held still without creeping in the hand, and through a gentle wrist motion without
+dropping."""
 
 from pathlib import Path
 
@@ -44,7 +45,11 @@ def test_model_layout():
     m, ix = sc.build_model(OBJECTS)
     assert m.opt.timestep == 1.0 / 120.0 and sc.DECIMATION == 6
     assert m.opt.integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST and m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
-    assert m.opt.impratio == 10.0 and m.opt.noslip_iterations == sc.NOSLIP_ITERATIONS == 5
+    # the contacts (ruling P3-e): the elliptic cone at impratio 10, no noslip; both stay selectable (the grasp check's)
+    assert m.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC and sc.CONE == "elliptic"
+    assert m.opt.impratio == 10.0 and m.opt.noslip_iterations == sc.NOSLIP_ITERATIONS == 0
+    mp, _ = sc.build_model([PRIM], noslip_iterations=5, cone="pyramidal")
+    assert mp.opt.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL and mp.opt.noslip_iterations == 5 and mp.opt.impratio == 10.0
     assert np.allclose(m.opt.gravity, (0.0, 0.0, -9.81))
     assert not m.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_GRAVITY
     # 26 actuated DoF: the 6 wrist dofs (mocap weld) + 20 position-actuated fingers; then the object's 6
@@ -268,42 +273,90 @@ def test_wrist_weld_tracks_step():
 
 
 TEST_LIBRARY = Path(__file__).resolve().parents[1] / "data" / "dexgo" / "grasps" / "test"
-HOLD_OBJECTS = 8  # test-split objects, evenly spaced, one seeded library grasp each
-HOLD_STEPS = 40  # control steps: 2 s
+NO_LIBRARY = "the DexGO grasp library (data/dexgo/grasps) is not generated"
+HOLD_OBJECTS, HOLD_STEPS, SETTLE_STEPS = 8, 40, 10  # 8 grasps, held 2 s; the creep counts after the first 0.5 s
+MOVE_OBJECTS, MOVE_STEPS, MOVE_AMPLITUDE = 16, 40, 0.3  # 16 grasps, 2 s of the gentle wrist motion
+DROP_CM = 5.0  # dropped: the object more than 5 cm from its grasp (the wrist frame)
 
 
-@pytest.mark.skipif(not TEST_LIBRARY.exists(), reason="the DexGO grasp library (data/dexgo/grasps) is not generated")
-def test_library_grasps_hold_still():
-    """Contact creep (ruling P3-c): physics-checked library grasps held still (zero action: the wrist target re-anchored
-    on the measured pose, the finger commands kept) for 2 s, the palm in a uniform random orientation as an episode
-    draws it, gravity on, the objects' own physics: the object's wrist-frame pose stays within a mean 0.3 cm and 3 deg
-    of the grasp's. Measured: 0.037 cm / 0.32 deg (worst grasp 0.07 cm / 0.6 deg); without noslip the same grasps
-    drift 0.31 cm / 3.7 deg (worst 0.6 cm / 6.2 deg). The model runs noslip, NOSLIP_ITERATIONS = 5. The draw is seed
-    0's, the first tried: of ten seeded handfuls, 7 pass with noslip and none without; one ejected object or slipping
-    grasp is enough to break a mean of 8 (docs/dexgo_hillclimb.md, "Contact creep and noslip")."""
+def _library_grasps(k: int, seed: int = 0):
+    """k test-split objects, evenly spaced, one seeded library grasp each, the palm in a uniform random orientation as
+    an episode draws it, reset into a DexGoEnv (the scene's contacts, no randomization: the objects' own physics; wrist
+    frame actions, as training's). Returns the env and the grasps' object poses in the wrist frame (k, 7)."""
     objects = _test_objects()
     library = grasps.load_library(TEST_LIBRARY, objects)
     objects = [o for o in objects if library.get(o.oid)]
-    sel = [objects[i] for i in np.linspace(0, len(objects) - 1, HOLD_OBJECTS).round().astype(int)]
-    rng = np.random.default_rng(0)
+    sel = [objects[i] for i in np.linspace(0, len(objects) - 1, k).round().astype(int)]
+    rng = np.random.default_rng(seed)
     held, wrist_quat = [], []
     for p in sel:
         held.append(library[p.oid][int(rng.integers(len(library[p.oid])))])
         wrist_quat.append(random_rotation(rng))
-    n = len(sel)
-    env = E.DexGoEnv(n, sel, seed=0, nthread=1, randomize=False, action_frame="wrist")
-    assert env.model.opt.noslip_iterations == 5
+    env = E.DexGoEnv(k, sel, seed=0, nthread=1, randomize=False, action_frame="wrist")
     oiw = np.stack([g.object_in_wrist for g in held])
     cmd = np.stack([np.full(E.NF, np.nan) if g.finger_cmd is None else g.finger_cmd for g in held])
-    env.reset(np.arange(n), np.arange(n), np.broadcast_to(sc.WORKSPACE_CENTRE, (n, 3)), np.stack(wrist_quat),
+    env.reset(np.arange(k), np.arange(k), np.broadcast_to(sc.WORKSPACE_CENTRE, (k, 3)), np.stack(wrist_quat),
               np.stack([g.finger_q for g in held]), oiw, cmd)  # fmt: skip
-    for _ in range(HOLD_STEPS):
-        s = env.step(np.zeros((n, E.NUM_ACTIONS)))
-    assert not env.unstable().any()
+    return env, oiw
+
+
+def _in_hand(s) -> tuple[np.ndarray, np.ndarray]:
+    """The object's position and rotation matrix in the wrist frame, from a step's state."""
     Rw = nprot.quat_to_mat(s["wrist_quat"])
-    pC = np.einsum("nji,nj->ni", Rw, s["object_pos"] - s["wrist_pos"])
-    RC = np.swapaxes(Rw, -1, -2) @ nprot.quat_to_mat(s["object_quat"])
-    drift_cm = 100.0 * np.linalg.norm(pC - oiw[:, :3], axis=-1)
-    cos = (np.einsum("nij,nij->n", RC, nprot.quat_to_mat(oiw[:, 3:])) - 1.0) / 2.0
-    drift_deg = np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
-    assert drift_cm.mean() < 0.3 and drift_deg.mean() < 3.0, (drift_cm.round(3), drift_deg.round(2))
+    pos = np.einsum("nji,nj->ni", Rw, s["object_pos"] - s["wrist_pos"])
+    return pos, np.swapaxes(Rw, -1, -2) @ nprot.quat_to_mat(s["object_quat"])
+
+
+def _distance(pa, Ra, pb, Rb) -> tuple[np.ndarray, np.ndarray]:
+    """Position (cm) and rotation (deg) distances between poses."""
+    cos = (np.einsum("nij,nij->n", Ra, Rb) - 1.0) / 2.0
+    return 100.0 * np.linalg.norm(pa - pb, axis=-1), np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
+
+
+@pytest.mark.skipif(not TEST_LIBRARY.exists(), reason=NO_LIBRARY)
+def test_library_grasps_hold_still():
+    """Contact creep (rulings P3-c, P3-e): physics-checked library grasps held still (zero action: the wrist target
+    re-anchored on the measured pose, the finger commands kept) for 2 s with the scene's elliptic cone (impratio 10, no
+    noslip): no object drops, the object's wrist-frame pose ends within a mean 0.6 cm / 5 deg of the grasp's, and it
+    moves a mean below 0.15 cm / 2 deg after the first 0.5 s (the creep). Measured: 0.46 cm / 3.7 deg in all (worst
+    grasp 0.70 cm / 8.3 deg), mostly a settle in the first control step (0.26 cm / 2.5 deg: the library's grasps were
+    settled under the pyramidal cone); after 0.5 s, 0.097 cm / 1.2 deg (worst 0.20 cm / 2.2 deg). With the pyramidal
+    cone (impratio 10, ruling T4-a) the same grasps creep steadily: 0.31 cm / 3.7 deg in all, 0.20 cm / 2.7 deg after
+    0.5 s (beyond the creep bound). Seed 0's draw, as the noslip test's: of ten seeded handfuls, the creep bound passes 6
+    with the elliptic cone and none with the pyramidal; one object turning in the hand (up to 95 deg) is enough to break
+    a mean of 8 (docs/dexgo_hillclimb.md, "Elliptic cone (ruling P3-e)")."""
+    env, oiw = _library_grasps(HOLD_OBJECTS)
+    assert env.model.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC and env.model.opt.noslip_iterations == 0
+    zero = np.zeros((HOLD_OBJECTS, E.NUM_ACTIONS))
+    for t in range(1, HOLD_STEPS + 1):
+        s = env.step(zero)
+        if t == SETTLE_STEPS:
+            settled = _in_hand(s)
+    assert not env.unstable().any()
+    p, R = _in_hand(s)
+    drift_cm, drift_deg = _distance(p, R, oiw[:, :3], nprot.quat_to_mat(oiw[:, 3:]))
+    creep_cm, creep_deg = _distance(p, R, *settled)
+    assert drift_cm.max() < DROP_CM, drift_cm.round(2)
+    assert drift_cm.mean() < 0.6 and drift_deg.mean() < 5.0, (drift_cm.round(3), drift_deg.round(2))
+    assert creep_cm.mean() < 0.15 and creep_deg.mean() < 2.0, (creep_cm.round(3), creep_deg.round(2))
+
+
+@pytest.mark.skipif(not TEST_LIBRARY.exists(), reason=NO_LIBRARY)
+def test_library_grasps_follow_gentle_wrist():
+    """Drops under a gentle wrist motion (ruling P3-e): 16 library grasps (seed 0's draw, as above), the wrist action a
+    smooth sinusoid on each of its six axes (amplitude 0.3, 0.5-1.5 Hz, random phases: at most 9 mm and 1 deg per
+    control step) for 2 s: at most 1 object drops (more than 5 cm from its grasp). Measured: none with the elliptic cone,
+    4 of the 16 with the pyramidal cone at impratio 10. Ten seeded handfuls of 16: the elliptic cone dropped 3 of 160
+    (at most 1 per handful), the pyramidal 23 (2 or more in 7 handfuls). A 1 s test would not tell them apart: 2 and 5
+    of 160 had dropped by then."""
+    env, oiw = _library_grasps(MOVE_OBJECTS)
+    mrng = np.random.default_rng(99)
+    phase = mrng.uniform(0.0, 2.0 * np.pi, (MOVE_OBJECTS, 6))
+    freq = mrng.uniform(0.5, 1.5, (MOVE_OBJECTS, 6))  # Hz; 20 control steps per second
+    act = np.zeros((MOVE_OBJECTS, E.NUM_ACTIONS))
+    for t in range(1, MOVE_STEPS + 1):
+        act[:, :6] = MOVE_AMPLITUDE * np.sin(2.0 * np.pi * freq * t / 20.0 + phase)
+        s = env.step(act)
+    assert not env.unstable().any()
+    drift_cm, _ = _distance(*_in_hand(s), oiw[:, :3], nprot.quat_to_mat(oiw[:, 3:]))
+    assert (drift_cm > DROP_CM).sum() <= 1, drift_cm.round(2)

@@ -360,13 +360,15 @@ def test_goal_reached_on_a_drop_step_is_a_failure(monkeypatch):
 
 def test_drop_ends_episode(monkeypatch):
     """An open hand lets the object fall: the step that detects it is terminated with the -30 drop in its reward, the
-    world starts a new episode (age 0), the curriculum gets a failure for the dropped goal."""
+    world starts a new episode (age 0), the curriculum gets a failure for the dropped goal. Up to 80 steps: with the
+    elliptic cone (ruling P3-e) world 0's object slides out of the open fingers, still touching 4-5 links, and passes
+    the drop distance at step 45 (step 5 with the pyramidal cone)."""
     n = 2
     env = _env(n)
     calls = _spy_reports(monkeypatch, env)
     a = _zero(env)
     a[:, 6:] = -1.0  # open every finger
-    for _ in range(40):
+    for _ in range(80):
         task, level = env.goal_task.copy(), env.goal_level.copy()
         rec, info = env.step(a)
         if rec["terminated"].any():
