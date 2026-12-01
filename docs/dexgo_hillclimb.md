@@ -611,3 +611,41 @@ enough for R to start; the world model still fits in-hand roll poorly. Remaining
 half the attempts rotate; successful ones end at E ~ 2.1 with ~12 deg left and P ~ 0.8 from jittery fingers); G gets
 no regrasp (~90 deg in-hand error throughout; the data hold >= 45 deg rolls in 1.8 % of 32-step windows, G needs a
 median 78 deg). Phase 3 continues `p3e_s0` in place for 24 h (ruling P3-g).
+
+##### The collapse after 7.6 h and the wide kernel (ruling P3-h)
+
+A 12.8-hour run collapsed after 7.6 h into clench-and-hold. The curriculum had narrowed the goal-kernel widths to
+0.5-0.7, and the kernel exp(-E^2 / 2 sigma^2) has almost no slope at the errors the rows typically have (E ~ 7-30).
+At sigma 0.5 / 0.7 the slope d r / dE at E = 7 is 7.7e-42 / 2.8e-21. This learner's actor follows the reward's
+gradient through imagined rollouts (the paper uses PPO), so once rows leave the narrow basin it feels no pull towards
+the goal. The cover/contact and drop terms and the critic's bootstrap take over, and holding on tightly is what they
+pay for.
+
+A probe on the collapsed state showed that a kernel of width 4 restores a coherent, goal-led actor gradient: the kernel
+gives 0.59-0.93 of the actor gradient, and the cosine between half-batches is 0.61-0.81. The narrow widths still give
+the near-goal rows the most slope.
+
+Ruling P3-h: add a wide kernel beside the paper's rather than replace it. The flag `--goal_kernel_wide W` is DexGO
+only (an error on the other tasks) and defaults to 0, which is off and gives the paper's reward exactly (bit for bit,
+tested). With W > 0 the goal term is
+
+    r_goal = (exp(-E^2 / 2 sigma^2) + exp(-E^2 / 2 W^2)) / 2
+
+with the same maximum of 1 at E = 0, and sigma still the curriculum's width of the task. It is one function,
+`reward.goal_kernel` (NumPy and MLX), so the simulator's reward (`DexGoTaskEnv(goal_kernel_wide=W)`) and imagination's
+(`DexGoLearner(goal_kernel_wide=W)`, a constant of the compiled update) use the same W. The trainer passes the flag to
+both and prints the value each side got.
+
+At W = 4 the wide half's slope is 0.047 at E = 7, 0.014 at E = 10 and 4e-4 at E = 15. Beyond E ~ 15 it fades too.
+
+The flag does not change the curriculum's success test (E < width for 5 steps), the evaluation (`eval_ok_np`), or E
+itself. **This deviates from the paper's reward.** It is off by default, and a run that sets it is not the paper's
+recipe.
+
+A resumed run may switch the flag on or change it: `--init_from DIR --init_parts all --goal_kernel_wide 4`.
+`resume_dexgo` compares only the checkpoint's task, so a changed reward flag is not refused. The new value is recorded
+in `args_resumed_*.json` and in the new checkpoints' meta, while `args.json` keeps the first run's (tested in
+`test_dexgo_resume_in_place`). The critic carries over values learned under the old reward and refits to the new one.
+The termination head models drops, not reward, and is unaffected.
+
+Not yet run: the flag's effect on training has not been measured.

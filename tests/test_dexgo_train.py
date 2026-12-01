@@ -199,6 +199,15 @@ def _fails(log_dir: str, *argv: str) -> str:
     return r.stderr
 
 
+def _run_out(log_dir: str, *argv: str) -> str:
+    """The trainer's stdout (it must exit cleanly)."""
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
+    r = subprocess.run([sys.executable, "-m", "supermimic_mlx.dex.train", *argv, "--log_dir", log_dir], env=env, cwd=ROOT,
+                       capture_output=True, text=True)  # fmt: skip
+    assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
+    return r.stdout
+
+
 def test_dexgo_resume_in_place(tmp_path):
     """Ruling I3: a run stopped at iteration 3 (--stop_after: a crash after its checkpoint) resumes in its own directory
     with --init_from DIR --init_parts all and ends at 6: the clock goes on from the checkpoint's wall_time, as do the
@@ -206,7 +215,9 @@ def test_dexgo_resume_in_place(tmp_path):
     the curriculum's windows; the meta records resumed_from; train_log.csv and checkpoints.csv hold each iteration's
     rows once; the first run's args.json stays. (The checkpoint's wall_time is moved an hour on before the resume, so
     the resumed clock's origin shows.) Ruling M2: the directory, now not empty, is refused to a run that does not
-    resume it, and to a resume from another run's checkpoint."""
+    resume it, and to a resume from another run's checkpoint. Ruling P3-h: the resume switches the wide goal kernel on
+    (--goal_kernel_wide 4, the first run had the paper's reward): accepted, given to the simulator and imagination
+    alike, recorded in args_resumed_*.json and the new checkpoints' meta (args.json keeps the first run's 0)."""
     argv = _library(tmp_path)
     d = str(tmp_path / "run")
     _run(d, *argv, "--stop_after", "3")
@@ -220,8 +231,9 @@ def test_dexgo_resume_in_place(tmp_path):
     json.dump(m1 | {"wall_time": wall0}, open(os.path.join(d, "last.json"), "w"))
 
     t0 = time.time()
-    _run(d, *argv, "--init_from", d, "--init_parts", "all")
+    out = _run_out(d, *argv, "--init_from", d, "--init_parts", "all", "--goal_kernel_wide", "4")
     elapsed = time.time() - t0
+    assert "wide goal kernel W = 4 beside the paper's (simulator 4, imagination 4;" in out, out[-2000:]
     t = load_tree(os.path.join(d, "last"))
     m = t["meta"]
     assert m["iteration"] == 6 and m["sim_steps"] == 2 * steps1 * 64
@@ -246,8 +258,12 @@ def test_dexgo_resume_in_place(tmp_path):
     assert [int(r["iteration"]) for r in rows] == [3, 6]
     assert float(rows[1]["train_wall_h"]) == pytest.approx(m["wall_time"] / 3600, abs=1e-4)
     assert open(os.path.join(d, "args.json")).read() == args1
+    assert json.loads(args1)["goal_kernel_wide"] == 0.0 and m1["args"]["goal_kernel_wide"] == 0.0
     resumed_args = [f for f in os.listdir(d) if f.startswith("args_resumed_")]
-    assert len(resumed_args) == 1 and json.load(open(os.path.join(d, resumed_args[0])))["init_parts"] == "all"
+    assert len(resumed_args) == 1
+    ra = json.load(open(os.path.join(d, resumed_args[0])))
+    assert (ra["init_parts"], ra["goal_kernel_wide"]) == ("all", 4.0)
+    assert m["args"]["goal_kernel_wide"] == 4.0
     assert "is not empty" in _fails(d, *argv, "--init_from", os.path.join(d, "last"), "--init_parts", "wm")
 
 

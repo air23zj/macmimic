@@ -160,7 +160,7 @@ MACMIMIC25_81686F2 = {
 }  # fmt: skip
 ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
             "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0,
-            "wrist_noise_mult": 1.0}  # fmt: skip
+            "wrist_noise_mult": 1.0, "goal_kernel_wide": 0.0}  # fmt: skip
 
 
 def test_reorient_presets_unchanged():
@@ -204,7 +204,8 @@ def test_dexgo_options_checked(flag, capsys):
 
 
 def test_dexgo_presets_and_options_on_other_tasks(capsys):
-    """DexGO's preset and options on the reorient and pen tasks, another task's preset on DexGO: errors."""
+    """DexGO's preset and options on the reorient and pen tasks (--goal_kernel_wide even at 0), another task's preset on
+    DexGO, a negative or non-finite --goal_kernel_wide: errors."""
     for argv, name in ((["--task", "hand2-reorient", "--grasp_library", "data/dexgo/grasps"], "--grasp_library"),
                        (["--task", "hand1-reorient", "--num_objects", "2"], "--num_objects"),
                        (["--preset", "pen_macmimic", "--grasp_library", "x"], "--grasp_library"),
@@ -212,11 +213,26 @@ def test_dexgo_presets_and_options_on_other_tasks(capsys):
                        (["--preset", "dexgo_macmimic", "--task", "hand2-pen-spin"], "pen presets"),
                        (["--task", "dexgo", "--preset", "pen_macmimic"], "dexgo presets"),
                        (["--task", "dexgo", "--preset", "macmimic25"], "dexgo presets"),
-                       (["--task", "dexgo", "--num_objects", "-1"], "--num_objects")):  # fmt: skip
+                       (["--task", "dexgo", "--num_objects", "-1"], "--num_objects"),
+                       (["--task", "hand2-reorient", "--goal_kernel_wide", "4"], "--goal_kernel_wide"),
+                       (["--preset", "macmimic25", "--goal_kernel_wide", "0"], "--goal_kernel_wide"),
+                       (["--preset", "pen_macmimic", "--goal_kernel_wide", "4"], "--goal_kernel_wide"),
+                       (["--task", "dexgo", "--goal_kernel_wide", "-1"], "--goal_kernel_wide"),
+                       (["--task", "dexgo", "--goal_kernel_wide", "nan"], "--goal_kernel_wide"),
+                       (["--task", "dexgo", "--goal_kernel_wide", "inf"], "--goal_kernel_wide")):  # fmt: skip
         with pytest.raises(SystemExit):
             parse(argv)
         assert name in _error(capsys), argv
     parse(["--task", "dexgo", "--imag_obs_noise", "off"])  # nothing cube-specific
+
+
+def test_dexgo_wide_goal_kernel_option():
+    """Ruling P3-h: --goal_kernel_wide W is DexGO's (an error on the other tasks, above), off (0) by default, the
+    paper's reward; the dexgo preset does not set it."""
+    assert "goal_kernel_wide" not in PRESETS["dexgo_macmimic"]
+    assert parse(["--task", "dexgo"]).goal_kernel_wide == 0.0
+    assert parse(["--task", "dexgo", "--goal_kernel_wide", "4"]).goal_kernel_wide == 4.0
+    assert parse(["--preset", "dexgo_macmimic", "--goal_kernel_wide", "2.5"]).goal_kernel_wide == 2.5
 
 
 def test_dexgo_records_the_head_memory_it_uses():

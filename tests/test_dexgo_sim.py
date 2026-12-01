@@ -214,6 +214,38 @@ def test_record_reward_and_memory():
     np.testing.assert_allclose(np.array(T.flatten_memory(nxt)), np.array(T.flatten_memory(env.mem)), atol=1e-6)
 
 
+def test_goal_kernel_wide_changes_only_the_reward():
+    """Ruling P3-h: two environments, the paper's reward and the wide goal kernel (W = 4), stepped from the same seed
+    with the same actions: every record field but the reward, the success counters and the curriculum's state stay
+    identical; the reward differs by the goal term's change alone (reward.goal_kernel_np of the step's E_t and sigma,
+    from the recorded memory), by more than 0.01 somewhere. Negative and NaN widths are errors."""
+    n = 4
+    envs = [_env(n, goal_kernel_wide=w) for w in (0.0, 4.0)]
+    assert [e.goal_kernel_wide for e in envs] == [0.0, 4.0]
+    for e in envs:
+        _pin(e, np.arange(n))
+    rng = np.random.default_rng(3)
+    gap = 0.0
+    for _ in range(6):
+        a = rng.uniform(-0.3, 0.3, (n, 26)).astype(np.float32)
+        (r0, _), (r4, _) = (e.step(a) for e in envs)
+        for k in r0:
+            if k != "reward":
+                np.testing.assert_array_equal(r0[k], r4[k], err_msg=k)
+        m = {k: np.array(v, np.float64) for k, v in T.unflatten_memory(mx.array(r0["m"])).items()}
+        E = R.kernel_error_np(R.errors_np(r0["x1"], m))
+        dk = R.goal_kernel_np(E, m["sigma"], 4.0) - R.goal_kernel_np(E, m["sigma"])
+        np.testing.assert_allclose(r4["reward"].astype(np.float64) - r0["reward"], dk, rtol=0, atol=1e-5)
+        gap = max(gap, np.abs(dk).max())
+        for k in ("succ", "succ1", "tol_hit", "goal_task", "episode_goals"):
+            np.testing.assert_array_equal(getattr(envs[0], k), getattr(envs[1], k), err_msg=k)
+    assert envs[0].curriculum.state_dict() == envs[1].curriculum.state_dict()
+    assert gap > 0.01, gap
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="goal_kernel_wide"):
+            S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1, goal_kernel_wide=bad)
+
+
 def test_goal_chain(monkeypatch):
     """With pinned objects and goals set to the current state at sigma 10, the goal is reached after exactly 5 steps
     and chains: the next goal starts from the old target with G0 = the old G*, its task is unlocked and feasible from
@@ -277,8 +309,8 @@ def test_success_needs_consecutive_steps(monkeypatch):
     script = {0: [0.5] * 4 + [20.0] + [0.5] * 5, 1: [2.0] * 5 + [20.0] * 5}
     reward_np, step = R.reward_np, [0]
 
-    def scripted(*args):
-        r, terms, E = reward_np(*args)
+    def scripted(*args, **kw):
+        r, terms, E = reward_np(*args, **kw)
         return r, terms, np.array([script[w][step[0]] for w in range(2)])
 
     monkeypatch.setattr(R, "reward_np", scripted)
@@ -338,8 +370,8 @@ def test_goal_reached_on_a_drop_step_is_a_failure(monkeypatch):
     success at tolerance either; world 1 reaches its goal on the same step."""
     reward_np = R.reward_np
 
-    def scripted(*args):
-        r, terms, E = reward_np(*args)
+    def scripted(*args, **kw):
+        r, terms, E = reward_np(*args, **kw)
         return r, terms, np.full_like(E, 0.5)
 
     monkeypatch.setattr(R, "reward_np", scripted)

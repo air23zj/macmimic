@@ -26,6 +26,8 @@ Presets:
   optimizers, curriculum, iteration count and training clock; resume_dexgo), e.g. after a crash:
       python -m supermimic_mlx.dex.train --task dexgo --log_dir logs/dexgo/run --max_hours 24 \\
           --init_from logs/dexgo/run --init_parts all
+  --goal_kernel_wide W (off by default) adds a wide goal kernel to the paper's in the simulator's and imagination's
+  reward (ruling P3-h, a deviation from the paper); a resumed run may switch it on or change it.
 Every preset value can be overridden by its flag. Checkpoints are evaluated as they are written (supermimic_mlx.dex.
 evaluate, 64 worlds; the pen: supermimic_mlx.dex.pen.evaluate in "trained" mode at the run's curriculum) and pruned like
 the humanoid runs' (newest, best, not yet evaluated). DexGO's are kept, all of them, and evaluated after the run
@@ -192,6 +194,11 @@ def parse(argv=None):
     a("--wrist_noise_mult", type=float, default=1.0, help=f"--task {DEXGO_TASK}: the wrist's six action columns (a_p, a_r) "
       "get this times the collection noise (--action_noise and its schedule), the 20 finger columns the noise itself "
       "(default 1: one level for all 26)")
+    a("--goal_kernel_wide", type=float, default=0.0, help=f"--task {DEXGO_TASK}: W > 0 makes the reward's goal term the "
+      "mean of the paper's kernel exp(-E^2 / 2 sigma^2) and a wide one exp(-E^2 / 2 W^2), in the simulator's and "
+      "imagination's reward alike (ruling P3-h, a deviation from the paper: at the curriculum's narrow widths the "
+      "paper's kernel leaves the analytic-gradient actor no slope away from the goal); the curriculum's success test "
+      "and the evaluation are unchanged. 0: off, the paper's reward. A resumed run (--init_parts all) may change it")
     a("--late_from", type=int, default=0, help="from this iteration on (0: never), the policy update uses --late_pi_batch "
       "starts and --late_critic_epochs, the world model --late_wm_batches updates and the termination head --late_head_every "
       "(each default: unchanged)")
@@ -312,9 +319,11 @@ def _check_task_options(p: argparse.ArgumentParser, args, given: set) -> None:
             p.error("--num_objects must be >= 0 (0: every training object with grasps)")
         if args.wrist_noise_mult < 0:
             p.error("--wrist_noise_mult must be >= 0")
+        if not (math.isfinite(args.goal_kernel_wide) and args.goal_kernel_wide >= 0):
+            p.error("--goal_kernel_wide must be a finite width >= 0 (0: off, the paper's reward)")
         return
     bad = [f"--preset {args.preset}"] if PRESETS[args.preset].get("task") == DEXGO_TASK else []
-    bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult") if k in given]
+    bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult", "goal_kernel_wide") if k in given]
     bad += [f"--init_parts {q}" for q in ("curriculum", "all") if q in args.init_parts.split(",")]
     if bad:
         p.error(f"{', '.join(bad)}: DexGO options, for --task {DEXGO_TASK} only")
@@ -546,7 +555,7 @@ def episode_lengths(info: dict, dexgo: bool) -> list:
 def dexgo_env(args):
     """DexGO's training environment: the training objects that have grasps in --grasp_library's train split (loaded
     identity-checked against them), the first --num_objects of them (0: all), in DexGoTaskEnv's train mode (its wrist
-    action in the wrist frame, plan Call 1)."""
+    action in the wrist frame, plan Call 1), its reward with --goal_kernel_wide's wide goal kernel."""
     from .dexgo.grasps import load_library
     from .dexgo.objects import train_objects
     from .dexgo.sim import DexGoTaskEnv
@@ -559,7 +568,7 @@ def dexgo_env(args):
         raise ValueError(f"{path}: {len(objects)} training objects with grasps, {args.num_objects or 'at least 1'} needed")
     objects = objects[: args.num_objects or None]
     env = DexGoTaskEnv(args.num_envs, objects, {o.oid: library[o.oid] for o in objects}, seed=args.seed,
-                       nthread=args.sim_threads)  # fmt: skip
+                       nthread=args.sim_threads, goal_kernel_wide=args.goal_kernel_wide)  # fmt: skip
     if env.env.action_frame != "wrist":
         raise RuntimeError("DexGO trains with the wrist action in the wrist frame (plan Call 1)")
     print(f"[dex] {DEXGO_TASK}: {len(objects)} objects, {sum(len(library[o.oid]) for o in objects)} grasps from {path}",
@@ -627,7 +636,12 @@ def main(argv=None):
     if pen:
         L = PenLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, ref=env.ref)
     elif dexgo:  # the head's true branch always on the next memory (L.cfg.head_true_memory), whatever the flag says
-        L = DexGoLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
+        # imagination's reward takes the simulator's wide goal kernel (--goal_kernel_wide; 0: the paper's reward)
+        L = DexGoLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, goal_kernel_wide=env.goal_kernel_wide)
+        if L.goal_kernel_wide > 0:
+            print(f"[dex] {DEXGO_TASK}: wide goal kernel W = {env.goal_kernel_wide:g} beside the paper's (simulator "
+                  f"{env.goal_kernel_wide:g}, imagination {L.goal_kernel_wide:g}; --goal_kernel_wide, ruling P3-h)",
+                  flush=True)  # fmt: skip
     else:
         L = Learner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
     apply_precision(args, L)  # --precision mixed puts every actor and the termination head in fp32: new actor copies must go through it

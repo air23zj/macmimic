@@ -1,12 +1,14 @@
 """DexGO's state layout, goal errors, encoding, reward, drop and success rules (supermimic_mlx.dex.dexgo.reward): the
 packed state against a DexGoEnv state, the 64-channel delta (round trip, world-frame invariance), so3_log at and near
 pi in NumPy and MLX (Review Focus 2), the paper's encoding and psi, hand-computed errors and reward terms, NumPy / MLX
-parity, the segment drop rule (Review Focus 4) and the evaluation success criteria."""
+parity, the optional wide goal kernel (ruling P3-h), the segment drop rule (Review Focus 4) and the evaluation success
+criteria."""
 
 import math
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from supermimic_mlx import nprot
 from supermimic_mlx import rotations as rot
@@ -410,6 +412,123 @@ def test_reward_parity():
         g = mx.grad(lambda x_, c_, d_, m=m, k=k: R.reward(x_, m, args[0][:k], c_, args[2][:k], d_)[0].sum(),
                     argnums=(0, 1, 2))(x, args[1][:k], args[3][:k])  # fmt: skip
         assert all(np.isfinite(_np(a)).all() for a in g)
+
+
+def _paper_reward_np(x1, goal, sigma, action, a1, a2, contact, tau, drop):
+    """The paper's reward as reward_np computed it before the wide goal kernel (f3381f9), term by term."""
+    E = R.kernel_error_np(R.errors_np(x1, goal))
+    sigma = np.asarray(sigma, np.float64)
+    a, a1, a2, tau = (np.asarray(v, np.float64) for v in (action, a1, a2, tau))
+    jerk = a - 2 * a1 + a2
+    terms = {"kernel": np.exp(-E * E / (2 * sigma * sigma)),
+             "cover": R.W_COVER * np.asarray(contact, np.float64)[..., : R.NUM_TIPS].mean(-1),
+             "torque": -R.W_TORQUE * (tau * tau).sum(-1),
+             "smooth": -R.W_SMOOTH * (jerk * jerk).sum(-1),
+             "drop": R.R_DROP * np.asarray(drop, np.float64)}  # fmt: skip
+    return sum(terms[k] for k in R.REWARD_TERMS), terms, E
+
+
+def _paper_reward_mx(x1, mem, action, contact, tau, drop):
+    """The MLX reward before the wide goal kernel (f3381f9), term by term."""
+    E = R.kernel_error(R.errors(x1, mem))
+    sigma = mem["sigma"]
+    jerk = action - 2 * mem["a1"] + mem["a2"]
+    terms = {"kernel": mx.exp(-E * E / (2 * sigma * sigma)),
+             "cover": R.W_COVER * contact[..., : R.NUM_TIPS].astype(x1.dtype).mean(-1),
+             "torque": -R.W_TORQUE * (tau * tau).sum(-1),
+             "smooth": -R.W_SMOOTH * (jerk * jerk).sum(-1),
+             "drop": R.R_DROP * drop.astype(x1.dtype)}  # fmt: skip
+    return sum(terms[k] for k in R.REWARD_TERMS), terms, E
+
+
+def _kernel_slope(E, sigma, wide):
+    """d r_kernel / dE, analytic (float64): -E / sigma^2 exp(-E^2 / 2 sigma^2), with W > 0 averaged with the same of W."""
+    E, sigma = np.asarray(E, np.float64), np.asarray(sigma, np.float64)
+    d = -E / sigma**2 * np.exp(-E * E / (2 * sigma**2))
+    return (d - E / wide**2 * np.exp(-E * E / (2 * wide**2))) / 2 if wide > 0 else d
+
+
+def test_goal_kernel_wide():
+    """Ruling P3-h, the wide goal kernel (--goal_kernel_wide W). Off (W = 0, the default): reward_np and the MLX reward
+    are bit for bit the paper's reward as reward.py computed it before the option (64 random worlds: r, every term, E).
+    On (W = 4): the goal term is (exp(-E^2 / 2 sigma^2) + exp(-E^2 / 2 W^2)) / 2 (NumPy 1e-12, MLX 1e-6), exactly 1 at
+    E = 0, every other term and E bit for bit as off. The MLX goal kernel's derivative in E is the analytic one (on and
+    off), and the reward's gradient in x1 is that derivative times E's (x1 reaches the reward only through E). At
+    sigma 0.5 and E = 7 the paper's kernel has no slope left, the wide one's ~0.047. Widths below 0, NaN or infinite
+    are errors."""
+    rng = np.random.default_rng(61)
+    n, W = 64, 4.0
+    x1, goal, _ = _random_worlds(rng, n)
+    sigma = rng.choice(WIDTHS, n)
+    action, a1, a2 = rng.uniform(-1, 1, (3, n, 26))
+    contact = (rng.random((n, 26)) < 0.3).astype(np.float64)
+    tau = np.clip(rng.normal(0, 0.8, (n, 20)), -2, 2)
+    drop = (rng.random(n) < 0.3).astype(np.float64)
+    args = (x1, goal, sigma, action, a1, a2, contact, tau, drop)
+    # off: the paper's reward, bit for bit (the default and W = 0)
+    r_ref, t_ref, E_ref = _paper_reward_np(*args)
+    for out in (R.reward_np(*args), R.reward_np(*args, wide=0.0)):
+        r, t, E = out
+        np.testing.assert_array_equal(r, r_ref)
+        np.testing.assert_array_equal(E, E_ref)
+        for k in R.REWARD_TERMS:
+            np.testing.assert_array_equal(t[k], t_ref[k], err_msg=k)
+    f32 = lambda a: mx.array(np.asarray(a, np.float32))  # noqa: E731
+    mem = _mx(goal) | {"sigma": f32(sigma), "a1": f32(a1), "a2": f32(a2)}
+    xm, margs = f32(x1), (f32(action), f32(contact), f32(tau), f32(drop))
+    rm_ref, tm_ref, Em_ref = _paper_reward_mx(xm, mem, *margs)
+    for out in (R.reward(xm, mem, *margs), R.reward(xm, mem, *margs, wide=0.0)):
+        rm, tm, Em = out
+        np.testing.assert_array_equal(_np(rm), _np(rm_ref))
+        np.testing.assert_array_equal(_np(Em), _np(Em_ref))
+        for k in R.REWARD_TERMS:
+            np.testing.assert_array_equal(_np(tm[k]), _np(tm_ref[k]), err_msg=k)
+    # on: the mean of the two kernels; the other terms and E as off
+    r4, t4, E4 = R.reward_np(*args, wide=W)
+    np.testing.assert_array_equal(E4, E_ref)
+    want = (np.exp(-(E_ref**2) / (2 * sigma**2)) + np.exp(-(E_ref**2) / (2 * W**2))) / 2
+    np.testing.assert_allclose(t4["kernel"], want, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(R.goal_kernel_np(E_ref, sigma, W), want, rtol=0, atol=1e-12)
+    for k in R.REWARD_TERMS[1:]:
+        np.testing.assert_array_equal(t4[k], t_ref[k], err_msg=k)
+    np.testing.assert_allclose(r4 - r_ref, want - t_ref["kernel"], rtol=0, atol=1e-12)
+    assert np.abs(want - t_ref["kernel"]).max() > 0.1  # the wide kernel changes the reward here
+    rm4, tm4, Em4 = R.reward(xm, mem, *margs, wide=W)
+    np.testing.assert_array_equal(_np(Em4), _np(Em_ref))
+    E32 = _np(Em_ref).astype(np.float64)
+    want32 = (np.exp(-(E32**2) / (2 * sigma.astype(np.float32).astype(np.float64) ** 2)) + np.exp(-(E32**2) / 32)) / 2
+    np.testing.assert_allclose(_np(tm4["kernel"]), want32, rtol=0, atol=1e-6)
+    for k in R.REWARD_TERMS[1:]:
+        np.testing.assert_array_equal(_np(tm4[k]), _np(tm_ref[k]), err_msg=k)
+    np.testing.assert_allclose(_np(rm4), r4, atol=1e-4, rtol=1e-4)  # NumPy / MLX parity with the option on
+    # the same maximum 1 at E = 0
+    xz, gz = _exact_goal_state(4)
+    memz = _mx(gz) | {"sigma": f32([0.5, 0.7, 2.0, 10.0]), "a1": f32(a1[:4]), "a2": f32(a2[:4])}
+    tz = R.reward(f32(xz), memz, *(m[:4] for m in margs), wide=W)[1]["kernel"]
+    np.testing.assert_array_equal(_np(tz), 1.0)
+    assert (R.goal_kernel_np(np.zeros(4), [0.5, 0.7, 2.0, 10.0], W) == 1.0).all()
+    # dr_kernel / dE: the analytic derivative, on and off
+    E_grid = np.linspace(0, 30, 61)
+    for s in (0.5, 0.7, 2.0, 10.0):
+        for w in (0.0, W):
+            g = mx.grad(lambda e, s=s, w=w: R.goal_kernel(e, s, w).sum())(f32(E_grid))
+            np.testing.assert_allclose(_np(g), _kernel_slope(E_grid, s, w), rtol=1e-5, atol=1e-7, err_msg=f"{s} {w}")
+    # the reward's gradient in x1: dr/dE x dE/dx1, row by row
+    gE = _np(mx.grad(lambda x: R.kernel_error(R.errors(x, mem)).sum())(xm)).astype(np.float64)
+    for w in (0.0, W):
+        gr = _np(mx.grad(lambda x, w=w: R.reward(x, mem, *margs, wide=w)[0].sum())(xm)).astype(np.float64)
+        chain = _kernel_slope(E32, sigma.astype(np.float32), w)[:, None] * gE
+        assert np.isfinite(gr).all() and np.abs(chain).max() > 0.1
+        np.testing.assert_allclose(gr, chain, rtol=1e-4, atol=1e-5 * np.abs(chain).max(), err_msg=f"wide {w}")
+    # the motivation: no slope at the narrow widths away from the goal, the wide kernel's pull
+    s_paper = abs(_kernel_slope(7.0, 0.5, 0.0))
+    s_wide = abs(_np(mx.grad(lambda e: R.goal_kernel(e, 0.5, W).sum())(f32([7.0])))[0])
+    assert s_paper < 1e-30 and abs(s_wide - 0.0473) < 1e-3, (s_paper, s_wide)
+    # the width's checks
+    assert R.check_wide(0) == 0.0 and R.check_wide(4) == 4.0 and isinstance(R.check_wide(4), float)
+    for bad in (-1.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="goal_kernel_wide"):
+            R.check_wide(bad)
 
 
 # ------------------------------------------------------------------ drop rule (Review Focus 4)

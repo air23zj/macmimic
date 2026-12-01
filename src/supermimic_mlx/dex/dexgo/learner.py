@@ -59,7 +59,8 @@ its goal started, up to a replay's span of levels ago); the critic's input, the 
     d_rule = soft_drop(x1, memory, p)
     memory' = advance(memory, a, cmd1, p)
     d = 1 - (1 - d_rule)(1 - min(P_head(head_state(x1), critic_obs(x1, memory')), failure_clip) x use_fail)
-    r = reward(x1, memory, a, p, tau, d): a drop costs -30 x the step's termination probability
+    r = reward(x1, memory, a, p, tau, d, goal_kernel_wide): a drop costs -30 x the step's termination probability
+          (goal_kernel_wide: the simulator's wide goal kernel W, 0 = the paper's kernel alone; ruling P3-h)
     observation = actor_obs(x1, memory', the U(+-0.02 rad) finger noise if imag_obs_noise)
 
 Each start keeps its goal for the whole horizon (advance leaves the goal fields); rewards are per control step. Each
@@ -67,6 +68,7 @@ start's object's surface points (task.points[obj]) are gathered once per batch, 
 state serves the world model's inputs, the critic and the head (the noisy observation takes its own: the noise moves
 the links). The trainer sets `use_fail` and `widths` (the curriculum's per-task widths, Curriculum.widths) before a
 policy update (compiled inputs, as in the base class; `widths` starts at the curriculum's first, WIDTHS[0]).
+goal_kernel_wide is fixed at construction (a constant of the compiled updates), the environment's (--goal_kernel_wide).
 """
 
 from __future__ import annotations
@@ -109,7 +111,11 @@ PLACEHOLDER_STATE[np.r_[slice(*rw.SLICES["RC"]), slice(*rw.SLICES["RW"])]] = np.
 
 
 class DexGoLearner(Learner):
-    def __init__(self, task: DexGoTask, xi_dim: int, cfg: LearnerCfg, seed: int = 0):
+    def __init__(self, task: DexGoTask, xi_dim: int, cfg: LearnerCfg, seed: int = 0,
+                 goal_kernel_wide: float = rw.GOAL_KERNEL_WIDE_OFF):  # fmt: skip
+        """goal_kernel_wide: imagination's wide goal kernel W (reward.goal_kernel; 0: off, the paper's reward), the
+        simulator's (DexGoTaskEnv's goal_kernel_wide)."""
+        self._goal_kernel_wide = rw.check_wide(goal_kernel_wide)  # read when the policy update is traced
         on = [f for f in MACMIMIC_WM if getattr(cfg, f)]
         if on:
             raise ValueError(f"DexGoLearner: {', '.join(on)}: MacMimic's reorient world-model options (the cube's "
@@ -128,6 +134,11 @@ class DexGoLearner(Learner):
         # cannot be told apart from a choice of it; the learner's cfg shows what it does)
         super().__init__(task, xi_dim, dataclasses.replace(cfg, head_true_memory="next"), seed)
         self.widths = np.full(NUM_TASKS, WIDTHS[0])  # imagination's per-task kernel widths: a compiled input
+
+    @property
+    def goal_kernel_wide(self) -> float:
+        """The wide goal kernel's width W of imagination's reward (0: off), fixed at construction."""
+        return self._goal_kernel_wide
 
     @property
     def widths(self) -> mx.array:
@@ -304,7 +315,7 @@ class DexGoLearner(Learner):
             ctx = self.context(x1, nxt, xi, points, geo)  # also the next step's critic input
             p_fail = mx.minimum(mx.sigmoid(self.fail(self.head_features(x1, ctx))), c.failure_clip)
             d = 1 - (1 - d) * (1 - p_fail * self.use_fail)
-            r, _, _ = rw.reward(x1, mem, a, p, tau, d)
+            r, _, _ = rw.reward(x1, mem, a, p, tau, d, wide=self._goal_kernel_wide)
             objective = objective + (c.gamma**t) * survival * r
             survival = survival * (1 - d)
             r_g.append(r), c_g.append(1 - d)

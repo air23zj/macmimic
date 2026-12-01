@@ -24,6 +24,11 @@ E = ||(psi(eps_pH), psi(eps_rH), eps_pC, eps_rC, P)||_2.
 Reward (per control step, not times dt): r = r_kernel + r_cover + r_torque + r_smooth + r_drop (REWARD_TERMS) with
     r_kernel = exp(-E^2 / (2 sigma^2)), r_cover = 0.075 c (c the mean fingertip contact), r_torque = -0.01 ||tau||^2,
     r_smooth = -7e-4 ||a - 2 a1 + a2||^2, r_drop = -30 drop (a 0/1 flag in the simulator, a probability in imagination).
+The wide goal kernel (ruling P3-h; --goal_kernel_wide W, a deviation from the paper's reward, off by default): with
+W > 0, r_kernel = (exp(-E^2 / (2 sigma^2)) + exp(-E^2 / (2 W^2))) / 2 (goal_kernel), the same maximum 1 at E = 0. At the
+curriculum's narrow widths the paper's kernel has no slope at the typical errors, and the world-model learner's actor
+follows the reward's gradient (not the paper's PPO); the wide kernel keeps a pull towards the goal there. The
+simulator and imagination take the same W (DexGoTaskEnv's and DexGoLearner's goal_kernel_wide).
 
 Drop (my call, plan Call 2): the object centre more than 15 cm (wrist frame) from the segment [anchor, C*_p], the anchor
 being its position when the current goal started, or 10 steps without any contact. Imagination's soft version replaces
@@ -76,6 +81,7 @@ W_COVER = 0.075
 W_TORQUE = 0.01
 W_SMOOTH = 7e-4
 R_DROP = -30.0
+GOAL_KERNEL_WIDE_OFF = 0.0  # goal_kernel's wide width: 0 is off, the paper's reward
 
 # drop rule
 DROP_DIST = 0.15  # m from the [anchor, C*_p] segment, in the wrist frame
@@ -279,15 +285,43 @@ def kernel_error(e: dict) -> mx.array:
 
 
 # ------------------------------------------------------------------ reward
-def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop) -> tuple[np.ndarray, dict, np.ndarray]:
+def check_wide(wide) -> float:
+    """The wide goal kernel's width W as a float: finite and >= 0 (0: off), else ValueError."""
+    w = float(wide)
+    if not (math.isfinite(w) and w >= 0):
+        raise ValueError(f"goal_kernel_wide: a finite width >= 0 (0: off, the paper's reward), got {wide!r}")
+    return w
+
+
+def goal_kernel_np(E, sigma, wide: float = GOAL_KERNEL_WIDE_OFF) -> np.ndarray:
+    """The goal term r_kernel of errors E at the width sigma: the paper's exp(-E^2 / (2 sigma^2)); with wide W > 0
+    (ruling P3-h, a deviation from the paper) the mean of it and exp(-E^2 / (2 W^2)). Float64."""
+    E, sigma = np.asarray(E, np.float64), np.asarray(sigma, np.float64)
+    k = np.exp(-E * E / (2 * sigma * sigma))
+    if wide > 0:
+        k = (k + np.exp(-E * E / (2 * wide * wide))) / 2
+    return k
+
+
+def goal_kernel(E: mx.array, sigma, wide: float = GOAL_KERNEL_WIDE_OFF) -> mx.array:
+    """MLX goal_kernel_np (wide a Python float: a constant of a compiled update)."""
+    k = mx.exp(-E * E / (2 * sigma * sigma))
+    if wide > 0:
+        k = (k + mx.exp(-E * E / (2 * wide * wide))) / 2
+    return k
+
+
+def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop,
+              wide: float = GOAL_KERNEL_WIDE_OFF) -> tuple[np.ndarray, dict, np.ndarray]:  # fmt: skip
     """Step reward at the post-step state x1: the kernel width sigma, this step's action and the two before (a1, a2),
-    the 26 contact flags, the finger torques (20) and the drop flag. Returns (r, terms, E), float64 (N,): terms holds
-    the REWARD_TERMS, whose sum is r; E is E_t (for the curriculum's checks, not a reward term)."""
+    the 26 contact flags, the finger torques (20) and the drop flag; wide: the wide goal kernel's width (goal_kernel_np;
+    0: the paper's reward). Returns (r, terms, E), float64 (N,): terms holds the REWARD_TERMS, whose sum is r; E is
+    E_t (for the curriculum's checks, not a reward term; wide leaves it alone)."""
     E = kernel_error_np(errors_np(x1, goal))
     sigma = np.asarray(sigma, np.float64)
     a, a1, a2, tau = (np.asarray(v, np.float64) for v in (action, a1, a2, tau))
     jerk = a - 2 * a1 + a2
-    terms = {"kernel": np.exp(-E * E / (2 * sigma * sigma)),
+    terms = {"kernel": goal_kernel_np(E, sigma, wide),
              "cover": W_COVER * np.asarray(contact, np.float64)[..., :NUM_TIPS].mean(-1),
              "torque": -W_TORQUE * (tau * tau).sum(-1),
              "smooth": -W_SMOOTH * (jerk * jerk).sum(-1),
@@ -295,13 +329,14 @@ def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop) -> tupl
     return sum(terms[k] for k in REWARD_TERMS), terms, E
 
 
-def reward(x1: mx.array, mem: dict, action: mx.array, contact: mx.array, tau: mx.array, drop: mx.array):
-    """MLX reward_np: sigma, a1 and a2 from mem; contact (..., 26) flags or probabilities, drop a flag or probability.
-    Returns (r, terms, E)."""
+def reward(x1: mx.array, mem: dict, action: mx.array, contact: mx.array, tau: mx.array, drop: mx.array,
+           wide: float = GOAL_KERNEL_WIDE_OFF):  # fmt: skip
+    """MLX reward_np: sigma, a1 and a2 from mem; contact (..., 26) flags or probabilities, drop a flag or probability;
+    wide a Python float (goal_kernel). Returns (r, terms, E)."""
     E = kernel_error(errors(x1, mem))
     sigma = mem["sigma"]
     jerk = action - 2 * mem["a1"] + mem["a2"]
-    terms = {"kernel": mx.exp(-E * E / (2 * sigma * sigma)),
+    terms = {"kernel": goal_kernel(E, sigma, wide),
              "cover": W_COVER * contact[..., :NUM_TIPS].astype(x1.dtype).mean(-1),
              "torque": -W_TORQUE * (tau * tau).sum(-1),
              "smooth": -W_SMOOTH * (jerk * jerk).sum(-1),

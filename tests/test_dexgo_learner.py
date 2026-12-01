@@ -47,8 +47,9 @@ def _env(n, **kw) -> S.DexGoTaskEnv:
     return S.DexGoTaskEnv(n, OBJ, _lib(), seed=kw.pop("seed", 0), nthread=2, **kw)
 
 
-def _learner(task, **kw) -> DL.DexGoLearner:
-    return DL.DexGoLearner(task, T.XI_DIM, LearnerCfg(**{**TINY, **kw}), seed=0)
+def _learner(task, wide: float = 0.0, **kw) -> DL.DexGoLearner:
+    """A tiny learner; wide: its goal_kernel_wide (0: the paper's reward)."""
+    return DL.DexGoLearner(task, T.XI_DIM, LearnerCfg(**{**TINY, **kw}), seed=0, goal_kernel_wide=wide)
 
 
 def _pinned_records(env, steps: int, scale: float = 0.3, seed: int = 1, taus: list | None = None) -> list[dict]:
@@ -178,9 +179,9 @@ def test_shapes():
 
 def test_options_rejected():
     """MacMimic's reorient world-model options, imagined goal relabeling, the hard task logic, the pen's 4x velocity
-    noise, the cube's observation outliers switched off and a context other than DexGO's 12 values are errors, not
-    silently ignored; noise-free imagination and imag_push=False are accepted. The reorient task's step and cube
-    symmetry windows raise."""
+    noise, the cube's observation outliers switched off, a context other than DexGO's 12 values and a negative or
+    non-finite wide goal kernel are errors, not silently ignored; noise-free imagination and imag_push=False are
+    accepted. The reorient task's step and cube symmetry windows raise."""
     task = _task()
     for flag in MACMIMIC_WM:
         with pytest.raises(ValueError, match=flag):
@@ -192,6 +193,9 @@ def test_options_rejected():
             _learner(task, **kw)
     with pytest.raises(ValueError, match="xi_dim"):
         DL.DexGoLearner(task, 46, LearnerCfg(**TINY))
+    for bad in (-1.0, math.nan, math.inf):  # the wide goal kernel's width (ruling P3-h): finite, >= 0
+        with pytest.raises(ValueError, match="goal_kernel_wide"):
+            _learner(task, wide=bad)
     _learner(task, imag_obs_noise=False, imag_obs_outliers=False)
     L = _learner(task, imag_push=False)
     with pytest.raises(NotImplementedError):
@@ -238,7 +242,8 @@ def test_wm_inputs_invariant():
         np.testing.assert_allclose(got[:, g0:g1], np.einsum("nji,j->ni", Q @ s["RW"], [0.0, 0.0, -1.0]), atol=1e-6)
 
 
-def test_imagined_step_matches_simulator():
+@pytest.mark.parametrize("wide", [0.0, 4.0], ids=["paper", "wide4"])
+def test_imagined_step_matches_simulator(wide):
     """One imagined step on recorded transitions (the world model returning the recorded x1 and saturated contact
     logits, the actor the recorded action) from a 16-world replay start: the executed action is the record's u, the
     reward is reward_np on the record with the analytic PD torque at the post-step state x1 with each world's gains
@@ -248,15 +253,19 @@ def test_imagined_step_matches_simulator():
     here, 0.034 / 0.091 with the pre-step state's torque; the cover term is at most 0.075). The world model's inputs
     carry the clean geometry of each step's state. With the termination head on (P_head clipped to 0.1), the head sees
     x1 under the environment's next memory, the step ends with probability 0.1 and its reward pays 0.1 x the drop's
-    -30."""
+    -30. With the wide goal kernel (ruling P3-h, W = 4 in the environment and the learner) the same holds: the
+    simulator's recorded reward is reward_np with W (its finger_tau), imagination's reward_np with W (the analytic
+    torque), and W changes the reward of these steps (by more than 0.01)."""
     n = 16
-    env = _env(n, obs_noise=False)
+    env = _env(n, obs_noise=False, goal_kernel_wide=wide)
+    assert env.goal_kernel_wide == wide
     taus = []
     recs = _pinned_records(env, 4, taus=taus)
     rec, rec1 = recs[2], recs[3]
     keep = ~rec["done"]
     assert keep.sum() >= 12
-    L = _learner(env.task, horizon=2, imag_obs_noise=False)
+    L = _learner(env.task, wide=wide, horizon=2, imag_obs_noise=False)
+    assert L.goal_kernel_wide == wide
     a = mx.array(rec["action"])
     seen = []
     L.actor = lambda obs: (seen.append(obs), a)[1]
@@ -269,11 +278,16 @@ def test_imagined_step_matches_simulator():
     tau = np.clip(xi[:, 3:4] * (u[:, 6:] - x1[:, :20]) - xi[:, 4:5] * x1[:, 20:40], -2.0, 2.0)
     assert (np.abs(tau) < 2.0).any()
     r, terms, _ = R.reward_np(rec["x1"], mem, mem["sigma"], rec["action"], mem["a1"], mem["a2"], rec["contact"], tau,
-                              np.zeros(n, bool))  # fmt: skip
+                              np.zeros(n, bool), wide=wide)  # fmt: skip
     assert np.abs(terms["smooth"]).max() > 0 and np.abs(terms["torque"]).max() > 0
     np.testing.assert_allclose(np.array(rs[0])[keep], r[keep], atol=1e-3)
     r_sim, terms_sim, _ = R.reward_np(rec["x1"], mem, mem["sigma"], rec["action"], mem["a1"], mem["a2"], rec["contact"],
-                                      taus[2], np.zeros(n, bool))  # fmt: skip
+                                      taus[2], np.zeros(n, bool), wide=wide)  # fmt: skip
+    np.testing.assert_allclose(rec["reward"][keep], r_sim[keep], rtol=1e-5, atol=1e-6)  # the simulator's own reward
+    if wide > 0:
+        r_paper = R.reward_np(rec["x1"], mem, mem["sigma"], rec["action"], mem["a1"], mem["a2"], rec["contact"], tau,
+                              np.zeros(n, bool))[0]  # fmt: skip
+        assert np.abs(r - r_paper)[keep].max() > 0.01
     gap = np.abs(np.array(rs[0], np.float64) - r_sim)[keep]  # the torque terms' gap: every other term is the same
     np.testing.assert_allclose(gap, np.abs(terms["torque"] - terms_sim["torque"])[keep], atol=1e-3)
     assert gap.mean() < 0.015 and gap.max() < 0.05, (gap.mean(), gap.max())

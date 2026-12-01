@@ -13,7 +13,9 @@ Modes.
         next from the reached one.
     "eval" (plan Call 8): each object's own physics (randomize False, no pulses), no observation noise, 1,200-step
         episodes. Episodes are given (start_episodes) and end at default success; no curriculum, no chaining.
-randomize, obs_noise and max_steps override a mode's defaults.
+randomize, obs_noise and max_steps override a mode's defaults. goal_kernel_wide W > 0 adds the wide goal kernel to the
+reward (reward.goal_kernel_np; ruling P3-h, --goal_kernel_wide: a deviation from the paper's reward, off by default);
+the success counters and the evaluation criteria do not see it.
 
 One control step (step()), every world:
     1. the pre-step state x, context xi, memory and the observation the policy saw;
@@ -128,11 +130,13 @@ class DexGoTaskEnv:
 
     def __init__(self, num_envs: int, objects: list[ObjectParams], library: dict, seed: int = 0, mode: str = "train",
                  nthread: int | None = None, randomize: bool | None = None, obs_noise: bool | None = None,
-                 max_steps: int | None = None):  # fmt: skip
+                 max_steps: int | None = None, goal_kernel_wide: float = rw.GOAL_KERNEL_WIDE_OFF):  # fmt: skip
         """objects: the objects worlds may hold; library: {oid: grasps}, from grasps.load_library(path, objects) (every
-        object needs grasps, else ValueError); randomize, obs_noise, max_steps: None for the mode's defaults."""
+        object needs grasps, else ValueError); randomize, obs_noise, max_steps: None for the mode's defaults;
+        goal_kernel_wide: the reward's wide goal kernel W (0: off, the paper's reward; reward.check_wide)."""
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, not {mode!r}")
+        self.goal_kernel_wide = rw.check_wide(goal_kernel_wide)
         self.N, self.mode, self.objects = num_envs, mode, list(objects)
         self.train = mode == "train"
         randomize = self.train if randomize is None else bool(randomize)
@@ -381,7 +385,8 @@ class DexGoTaskEnv:
         with np.errstate(invalid="ignore", over="ignore"):
             nc1 = rw.no_contact_np(m0["no_contact"], contact)
             drop = rw.drop_np(x1, m0["anchor"], m0["C_p"], nc1)
-            r, _, E = rw.reward_np(x1, m0, m0["sigma"], a, m0["a1"], m0["a2"], contact, s1["finger_tau"], drop)
+            r, _, E = rw.reward_np(x1, m0, m0["sigma"], a, m0["a1"], m0["a2"], contact, s1["finger_tau"], drop,
+                                   wide=self.goal_kernel_wide)  # fmt: skip
             self.succ = np.where(E < m0["sigma"], self.succ + 1, 0)
             self.succ1 = np.where(E < TOLERANCE, self.succ1 + 1, 0)
             if not self.train:
