@@ -22,7 +22,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from supermimic_mlx.checkpoint import load_tree
+from supermimic_mlx.checkpoint import load_tree, save_tree
 from supermimic_mlx.dex.buffer import DexReplay
 from supermimic_mlx.dex.dexgo import sim as S
 from supermimic_mlx.dex.dexgo.curriculum import Curriculum
@@ -45,6 +45,10 @@ DEXGO_COLS = ["goals_per_world_min", "drops_per_world_min", "ep_len", "tasks_lea
 # the last columns: the unstable worlds, the non-finite rows, then the unstable worlds by cause (M1)
 HEALTH_COLS = ["unstable", "nonfinite_rows", "unstable_nonfinite", "unstable_far", "unstable_fast", "unstable_clock",
                "unstable_warning"]  # fmt: skip
+# after them (ruling P3-i): the logged iteration's policy-update diagnostics, then the tasks whose level changed
+DIAG_COLS = ["pi_gradnorm", "imag_kernel", "imag_cover", "imag_reg", "imag_drop", "imag_boot", "imag_pfail", "v_start",
+             "width_changes"]  # fmt: skip
+PARTS = ["imag_kernel", "imag_cover", "imag_reg", "imag_drop", "imag_boot"]  # the imagined objective's parts
 
 
 def _library(tmp_path) -> tuple[str, ...]:
@@ -58,7 +62,9 @@ def _library(tmp_path) -> tuple[str, ...]:
 def test_dexgo_smoke_run(tmp_path, extra):
     """64 worlds, 6 iterations, tiny networks, on a grid library of 2 training objects, in each loop: the run exits
     cleanly; ckpt_000006 (the averaged actor) and last.* carry the training wall time, the simulator steps and the
-    curriculum's state; checkpoints.csv has its row; train_log.csv has DexGO's columns; nothing is evaluated."""
+    curriculum's state; checkpoints.csv has its row; train_log.csv has DexGO's columns; nothing is evaluated. The log's
+    last columns (ruling P3-i) are the policy update's diagnostics, NaN before the first policy update like pi_loss, then
+    finite, the objective's parts summing to minus pi_loss (to the log's 6 significant digits), and no width changes."""
     d = str(tmp_path / "run")
     _run(d, *_library(tmp_path), *extra)
     args = json.load(open(os.path.join(d, "args.json")))
@@ -84,7 +90,14 @@ def test_dexgo_smoke_run(tmp_path, extra):
     for k in ("wm_loss", "fail_loss", "wm_holdout", "pi_loss", "v_loss", "goals_per_world_min", "drops_per_world_min",
               "tasks_learned", "it_per_s", *HEALTH_COLS):  # fmt: skip
         assert math.isfinite(float(log[-1][k])), k
-    assert list(log[0])[-7:] == HEALTH_COLS
+    assert list(log[0])[-16:-9] == HEALTH_COLS and list(log[0])[-9:] == DIAG_COLS
+    assert all(math.isnan(float(log[0][k])) for k in DIAG_COLS[:-1])  # iteration 0 has no policy update (wm only)
+    for r in log[1:]:
+        assert all(math.isfinite(float(r[k])) for k in DIAG_COLS), r
+        parts, pi_loss = [float(r[k]) for k in PARTS], float(r["pi_loss"])
+        assert abs(sum(parts) + pi_loss) <= 1e-5 * (abs(pi_loss) + sum(map(abs, parts))), (parts, pi_loss)
+        assert float(r["pi_gradnorm"]) > 0 and 0 < float(r["imag_pfail"]) <= 0.1  # the preset's failure_clip
+    assert [int(r["width_changes"]) for r in log] == [0, 0, 0]
     for r in log:  # each unstable world counts under at least one cause
         assert sum(int(r[k]) for k in HEALTH_COLS[2:]) >= int(r["unstable"]) >= 0
     assert not any(f.startswith("eval") or f.endswith("_eval.json") for f in os.listdir(d))
@@ -287,11 +300,71 @@ def test_episode_lengths_leave_unstable_episodes_out():
     assert episode_lengths({"episode_len": np.array([3, 4])}, False) == [3, 4]
 
 
+def _assert_same_tree(a: dict, b: dict) -> None:
+    """Two load_tree dicts hold the same meta and the same arrays, bit for bit."""
+    from mlx.utils import tree_flatten
+
+    assert a["meta"] == b["meta"]
+    fa, fb = (dict(tree_flatten({k: v for k, v in t.items() if k != "meta"})) for t in (a, b))
+    assert fa.keys() == fb.keys()
+    for k in fa:
+        np.testing.assert_array_equal(np.array(fa[k]), np.array(fb[k]), err_msg=k)
+
+
+def test_dexgo_keep_full_states_and_replay(tmp_path):
+    """Ruling P3-i: with --keep_full_states every checkpoint also keeps the full state as state_NNNNNN.* (here at 3 and
+    6, --ckpt_every 3); the last one is last.* bit for bit. A replay resumes from state_000003 into a new directory
+    (ruling M2 allows a fresh empty one) and continues at iteration 3: its log starts at 4, its meta records
+    resumed_from, its iteration count, simulator steps and optimizer step counts go on from the kept state's, it keeps
+    no states of its own without the flag, and the source run is left as it was. Resuming a kept state in place is
+    refused (it would cut the run's logs back to it). width_changes counts the tasks whose curriculum level changed
+    since the previous line: a replay from a copy of state_000003 whose unlocked tasks each hold 399 successes at their
+    width moves up every task that reports a goal, and its lines' counts add up to the levels that changed."""
+    argv = _library(tmp_path)
+    d, d2, d3 = (str(tmp_path / n) for n in ("run", "replay", "replay_up"))
+    _run(d, *argv, "--keep_full_states", "--ckpt_every", "3")
+    for it in (3, 6):
+        for f in (f"state_{it:06d}.safetensors", f"state_{it:06d}.json", f"ckpt_{it:06d}.safetensors"):
+            assert os.path.exists(os.path.join(d, f)), f
+    _assert_same_tree(load_tree(os.path.join(d, "state_000006")), load_tree(os.path.join(d, "last")))
+    kept = load_tree(os.path.join(d, "state_000003"))
+    steps1 = 16 + 2 + 3 + 2  # the warm-up, then iterations 0-2 (2.5 steps each)
+    assert kept["meta"]["iteration"] == 3 and kept["meta"]["sim_steps"] == steps1 * 64
+    assert {"pi", "pi_live", "wm", "fail", "critic", *OPTIMIZERS} <= set(kept)
+    before = {f: open(os.path.join(d, f), "rb").read() for f in os.listdir(d)}
+
+    src = os.path.join(d, "state_000003")
+    _run(d2, *argv, "--init_from", src, "--init_parts", "all")
+    assert {f: open(os.path.join(d, f), "rb").read() for f in os.listdir(d)} == before  # the source run untouched
+    t = load_tree(os.path.join(d2, "last"))
+    m = t["meta"]
+    assert m["iteration"] == 6 and m["sim_steps"] == 2 * steps1 * 64
+    assert m["resumed_from"] == [{"checkpoint": os.path.abspath(src), "iteration": 3, "sim_steps": steps1 * 64,
+                                  "wall_time": kept["meta"]["wall_time"], "at": m["resumed_from"][0]["at"]}]  # fmt: skip
+    assert float(t["opt_wm"]["t"]) == 6 * 2 and float(t["opt_pi"]["t"]) == 5  # fresh optimizers would show 6 and 3
+    assert [int(r["iteration"]) for r in csv.DictReader(open(os.path.join(d2, "train_log.csv")))] == [4, 6]
+    assert [int(r["iteration"]) for r in csv.DictReader(open(os.path.join(d2, "checkpoints.csv")))] == [6]
+    assert os.path.exists(os.path.join(d2, "args.json")) and not any(f.startswith("state_") for f in os.listdir(d2))
+    assert "kept state" in _fails(d, *argv, "--init_from", src, "--init_parts", "all")
+
+    up = load_tree(os.path.join(d, "state_000003"))  # a copy whose unlocked tasks are one goal from moving up
+    cur = up["meta"]["curriculum"]
+    cur["win"] = [[1] * 399 if u else w for u, w in zip(cur["unlocked"], cur["win"])]
+    (tmp_path / "up").mkdir()
+    save_tree(str(tmp_path / "up" / "state_000003"), up)
+    _run(d3, *argv, "--init_from", str(tmp_path / "up" / "state_000003"), "--init_parts", "all")
+    end = load_tree(os.path.join(d3, "last"))["meta"]["curriculum"]
+    moved = sum(a != b for a, b in zip(cur["level"], end["level"]))
+    rows = list(csv.DictReader(open(os.path.join(d3, "train_log.csv"))))
+    assert moved >= 1 and sum(int(r["width_changes"]) for r in rows) == moved, (moved, rows)
+
+
 def test_resume_restores_the_learner_state(tmp_path):
     """resume_dexgo on _save_dexgo's last.*: a fresh learner (another seed) gets every network parameter (normalizers
     included) and every optimizer state array (step counts, Adam moments, Muon buffers) of the saved one bit for bit,
     and the curriculum's state, from which the environment's episodes restart (their tasks, widths and levels); a
-    checkpoint without optimizer states, or of other network sizes, is refused."""
+    checkpoint without optimizer states, or of other network sizes, is refused. With --keep_full_states the checkpoint
+    also keeps state_NNNNNN.*, the same arrays and meta as last.*."""
     from mlx.utils import tree_flatten, tree_map
 
     from supermimic_mlx.dex.dexgo.learner import DexGoLearner
@@ -319,10 +392,11 @@ def test_resume_restores_the_learner_state(tmp_path):
         env.curriculum.report(1, 0, True, False)
         for task in (0, 2, 3):
             env.curriculum.report(task, 0, False, True)
-    args = types.SimpleNamespace(log_dir=str(tmp_path), num_envs=2, task="dexgo")
+    args = types.SimpleNamespace(log_dir=str(tmp_path), num_envs=2, task="dexgo", keep_full_states=True)
     _save_dexgo(args, L, env, 7, 123.5)
     path = os.path.join(str(tmp_path), "last")
     saved = load_tree(path)
+    _assert_same_tree(load_tree(os.path.join(str(tmp_path), "state_000007")), saved)  # --keep_full_states: last.*'s
 
     env2 = S.DexGoTaskEnv(4, objs, grid_library(objs), nthread=1)
     assert (env2._mem_np["sigma"] == 10.0).all()  # its first episodes: the fresh curriculum's

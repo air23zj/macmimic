@@ -2,8 +2,8 @@
 model's input layout, the world-model inputs' invariance to a rotation of the world (Review Focus 1), one imagined
 step against the simulator's record (executed action, reward, next observation), the goal held over the horizon, the
 soft drop rule in imagination, the imagined force pulses, one finite update on a short replay, and the options it
-rejects, the termination head's invariant input and true branch (rulings T7-a, T7-b), and the world-model update's
-handling of non-finite records. Tests that step the simulator pin the objects where they need them to stay (the grid helper library's fingers
+rejects, the termination head's invariant input and true branch (rulings T7-a, T7-b), the world-model update's
+handling of non-finite records, and the policy update's diagnostics (the objective by part, ruling P3-i). Tests that step the simulator pin the objects where they need them to stay (the grid helper library's fingers
 penetrate their objects)."""
 
 import functools
@@ -270,7 +270,7 @@ def test_imagined_step_matches_simulator(wide):
     seen = []
     L.actor = lambda obs: (seen.append(obs), a)[1]
     L.wm = world = _TrueWorld(rec["x1"], rec["contact"])
-    _, (_, rs, conts, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+    _, (_, rs, conts, _, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
     np.testing.assert_array_equal(np.array(seen[0]), rec["hist"])
     np.testing.assert_allclose(np.array(world.inputs[0][:, 142:]), rec["u"], atol=1e-6)  # the executed action
     mem = {k: _np64(v) for k, v in T.unflatten_memory(mx.array(rec["m"])).items()}
@@ -304,7 +304,7 @@ def test_imagined_step_matches_simulator(wide):
     heads = []
     L.fail = lambda f: (heads.append(f), mx.full(f.shape[:-1], 10.0))[1]
     L.use_fail = 1.0
-    _, (_, rs, conts, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+    _, (_, rs, conts, _, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
     env_next = T.unflatten_memory(mx.array(rec1["m"]))
     x1, xi1 = mx.array(rec["x1"]), mx.array(rec["xi"])
     np.testing.assert_allclose(_np64(heads[0][:, :68]), _head_state(rec["x1"]), atol=1e-5)
@@ -395,7 +395,7 @@ def test_imagined_sigma_follows_the_curriculum():
     L.wm = _TrueWorld(rec["x1"], rec["contact"])
     mems, context = [], L.context
     L.context = lambda x, m, *args, **kw: (mems.append(m), context(x, m, *args, **kw))[1]
-    _, (ctxs, rs, _, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+    _, (ctxs, rs, _, _, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
     sig = widths[task]
     for t, m in enumerate(mems):
         np.testing.assert_array_equal(np.array(m["sigma"]), sig, err_msg=f"step {t}")
@@ -414,7 +414,7 @@ def test_imagined_sigma_follows_the_curriculum():
     st = _start(rec)
     for w in (widths, widths[::-1].copy()):
         L2.widths = w
-        _, _, feats, _ = L2._pi_c(st, mx.array(0.0), mx.array(0.0), mx.random.key(1))
+        _, _, feats, _, _ = L2._pi_c(st, mx.array(0.0), mx.array(0.0), mx.random.key(1))
         np.testing.assert_allclose(np.array(feats[:, s0]), np.tile(w[task] / 10, 2), rtol=1e-6)
     with pytest.raises(ValueError, match="widths"):
         L2.widths = np.ones(14)
@@ -440,7 +440,7 @@ def test_imagined_drop():
     a = mx.array(rec["action"])
     L.actor = lambda obs: a
     L.wm = world = _TrueWorld(x, rec["contact"])
-    _, (_, rs, conts, _) = L._rollout(dict(_start(rec), x=mx.array(x)), mx.array(0.0), mx.random.key(0))
+    _, (_, rs, conts, _, _) = L._rollout(dict(_start(rec), x=mx.array(x)), mx.array(0.0), mx.random.key(0))
     assert (1 - np.array(conts[0]) > 0.99).all()
     xm, xi = mx.array(x), mx.array(rec["xi"])
     tau = env.task.pd_torque(xm, env.task.finger_command(mem["cmd"], a[:, 6:]), xi[:, 3], xi[:, 4])
@@ -641,12 +641,83 @@ def test_one_update_is_finite():
             assert np.isfinite(float(loss)) and all(np.isfinite(v).all() for v in g)
             assert sum(float((v * v).sum()) for v in g) > 0
         before = {k: np.array(v) for k, v in tree_flatten(L.state)}
-        out = (*L.wm_update(wm, 1e-3), *L.policy_update(st, 1e-3, 0.0, np.random.default_rng(0)))
-        mx.eval(out, L.state)
-        assert all(np.isfinite(float(v)) for v in out), out
+        *out, diag = (*L.wm_update(wm, 1e-3), *L.policy_update(st, 1e-3, 0.0, np.random.default_rng(0)))
+        mx.eval(out, diag, L.state)
+        assert set(diag) == set(DL.PI_DIAGNOSTICS)  # and the policy update's diagnostics (ruling P3-i)
+        assert all(np.isfinite(float(v)) for v in [*out, *diag.values()]), (out, diag)
         after = {k: np.array(v) for k, v in tree_flatten(L.state)}
         assert all(np.isfinite(v).all() for v in after.values())
         for part in ("0.net", "1.net", "2.net", "3.net"):  # actor, world model, termination head, critic
             assert any(not np.array_equal(before[k], after[k]) for k in before if k.startswith(part)), part
     finally:
         kinematics.set_analytic_vjp(was)
+
+
+def _returns(rs, conts, values, gamma: float, lam: float) -> np.ndarray:
+    """(B,): the actor's objective in NumPy (float64): G_t = r_t + gamma c_t ((1 - lam) V_{t+1} + lam G_{t+1}), G_H =
+    V_H, from rewards and continuations (H, B) and values (H, B) of the states s_1 .. s_H (lam = 1: the horizon's
+    discounted, survival-weighted return plus gamma^H S_H V_H)."""
+    G = values[-1]
+    for t in reversed(range(len(rs))):
+        G = rs[t] + gamma * conts[t] * ((1 - lam) * values[t] + lam * G)
+    return G
+
+
+@pytest.mark.parametrize("pi_lam", [1.0, 0.8], ids=["return", "lambda"])
+def test_objective_decomposition(pi_lam, monkeypatch):
+    """Ruling P3-i: the compiled policy update also returns PI_DIAGNOSTICS from the forward pass it makes. With the
+    termination head on (64 worlds, 12 steps of random actions, 8 starts, horizon 4), for the return objective and the
+    lambda-return (linear in rewards and values, so its bootstrap is the return of zero rewards):
+    - the parts (goal kernel, cover, other regularizers, drop; the critic's bootstrap) sum to minus the actor's loss
+      within 1e-5 x (1 + the largest part) (float32 rounding of the sums; measured < 1e-7 x the largest part);
+    - each reward part is the mean over the starts of its terms' sum (reward.reward's, captured) weighted by the
+      objective's step weights (gamma lam)^t S_t, S_t the survival before step t; the bootstrap is the critic's part
+      of the objective; the compiled values match an uncompiled rollout with the same key (rtol 1e-4);
+    - pi_gradnorm is the global norm of the actor's gradient before clipping (the uncompiled gradient's, rtol 1e-4);
+    - v_start is the critic's mean value at the starts (its normalizer after this batch, as after the update);
+    - imag_pfail is the mean capped head probability along the rollout, in (0, failure_clip].
+    Every reward term belongs to exactly one part."""
+    names = [n for ns in DL.OBJECTIVE_PARTS.values() for n in ns]
+    assert sorted(names) == sorted(R.REWARD_TERMS)
+    assert DL.PI_DIAGNOSTICS == ("pi_gradnorm", "imag_kernel", "imag_cover", "imag_reg", "imag_drop", "imag_boot",
+                                 "imag_pfail", "v_start")  # fmt: skip
+    env = _env(64)
+    L = _learner(env.task, horizon=4, pi_lam=pi_lam)
+    _, _, st = _replay(env, L)
+    L.use_fail = 1.0
+    c, key, B = L.cfg, mx.random.key(3), 8
+    lam = min(pi_lam, 1.0)
+    # uncompiled, with each step's reward terms captured, before the update moves the critic's normalizer
+    terms, reward = [], R.reward
+    monkeypatch.setattr(R, "reward", lambda *a, **kw: (out := reward(*a, **kw), terms.append(out[1]))[0])
+    (loss_u, (ctxs, rs, conts, _, diag_u)), g = nn.value_and_grad(L.actor, L._rollout)(st, mx.array(0.0), key)
+    values = L.critic(ctxs[1:])  # V(s_1) .. V(s_H), the critic as the rollout saw it
+    mx.eval(loss_u, ctxs, rs, conts, diag_u, g, values, terms)
+    monkeypatch.undo()
+    assert len(terms) == c.horizon and set(diag_u) == set(DL.PI_DIAGNOSTICS) - {"pi_gradnorm", "v_start"}
+    rs, conts, values = _np64(rs), _np64(conts), _np64(values)
+    S = np.concatenate((np.ones((1, B)), np.cumprod(conts, 0)[:-1]))  # the survival before each step
+    weight = (c.gamma * lam) ** np.arange(c.horizon)[:, None] * S
+    for k, ns in DL.OBJECTIVE_PARTS.items():
+        got = float(diag_u[f"imag_{k}"])
+        want = float((weight * np.stack([sum(_np64(tm[n]) for n in ns) for tm in terms])).sum(0).mean())
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6, err_msg=k)
+    assert float(diag_u["imag_drop"]) < 0 and float(diag_u["imag_cover"]) > 0 and float(diag_u["imag_reg"]) < 0
+    assert float(diag_u["imag_kernel"]) > 0
+    np.testing.assert_allclose(-float(loss_u), _returns(rs, conts, values, c.gamma, lam).mean(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(float(diag_u["imag_boot"]), _returns(0 * rs, conts, values, c.gamma, lam).mean(),
+                               rtol=1e-5, atol=1e-6)  # fmt: skip
+    assert 0 < float(diag_u["imag_pfail"]) <= c.failure_clip + 1e-7
+    gn = math.sqrt(sum(float((v * v).sum()) for _, v in tree_flatten(g)))
+    # the compiled update (lr 0: the actor stays; the critic's normalizer takes the batch)
+    loss, _, feats, _, diag = L._pi_c(st, mx.array(0.0), mx.array(0.0), key)
+    mx.eval(loss, feats, diag)
+    assert set(diag) == set(DL.PI_DIAGNOSTICS)
+    parts = [float(diag[k]) for k in DL.PI_DIAGNOSTICS if k.startswith("imag_") and k != "imag_pfail"]
+    assert len(parts) == 5
+    assert abs(sum(parts) + float(loss)) <= 1e-5 * (1 + max(map(abs, parts))), (sum(parts), float(loss))
+    for k, v in diag_u.items():
+        np.testing.assert_allclose(float(diag[k]), float(v), rtol=1e-4, atol=1e-6, err_msg=k)
+    np.testing.assert_allclose(float(loss), float(loss_u), rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(float(diag["pi_gradnorm"]), gn, rtol=1e-4)
+    np.testing.assert_allclose(float(diag["v_start"]), float(L.critic(feats[:B]).mean()), rtol=1e-6, atol=1e-7)

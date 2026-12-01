@@ -28,6 +28,10 @@ Presets:
           --init_from logs/dexgo/run --init_parts all
   --goal_kernel_wide W (off by default) adds a wide goal kernel to the paper's in the simulator's and imagination's
   reward (ruling P3-h, a deviation from the paper); a resumed run may switch it on or change it.
+  Ruling P3-i: train_log.csv's last columns are the logged iteration's policy-update diagnostics (DexGoLearner's
+  PI_DIAGNOSTICS) and the tasks whose curriculum level changed since the previous line; --keep_full_states keeps the
+  full state at every checkpoint (state_NNNNNN.*), and a replay resumes from one into a new directory:
+      ... --log_dir logs/dexgo/replay --init_from logs/dexgo/run/state_004500 --init_parts all
 Every preset value can be overridden by its flag. Checkpoints are evaluated as they are written (supermimic_mlx.dex.
 evaluate, 64 worlds; the pen: supermimic_mlx.dex.pen.evaluate in "trained" mode at the run's curriculum) and pruned like
 the humanoid runs' (newest, best, not yet evaluated). DexGO's are kept, all of them, and evaluated after the run
@@ -199,6 +203,9 @@ def parse(argv=None):
       "imagination's reward alike (ruling P3-h, a deviation from the paper: at the curriculum's narrow widths the "
       "paper's kernel leaves the analytic-gradient actor no slope away from the goal); the curriculum's success test "
       "and the evaluation are unchanged. 0: off, the paper's reward. A resumed run (--init_parts all) may change it")
+    a("--keep_full_states", action="store_true", help=f"--task {DEXGO_TASK}: every checkpoint also keeps the full "
+      "state (last.*'s content) as state_NNNNNN.* beside ckpt_NNNNNN, so a run can be replayed from any checkpoint: "
+      "--init_from DIR/state_NNNNNN --init_parts all into a new --log_dir (ruling P3-i; ~24 MB each at the preset's sizes)")
     a("--late_from", type=int, default=0, help="from this iteration on (0: never), the policy update uses --late_pi_batch "
       "starts and --late_critic_epochs, the world model --late_wm_batches updates and the termination head --late_head_every "
       "(each default: unchanged)")
@@ -323,7 +330,8 @@ def _check_task_options(p: argparse.ArgumentParser, args, given: set) -> None:
             p.error("--goal_kernel_wide must be a finite width >= 0 (0: off, the paper's reward)")
         return
     bad = [f"--preset {args.preset}"] if PRESETS[args.preset].get("task") == DEXGO_TASK else []
-    bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult", "goal_kernel_wide") if k in given]
+    bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult", "goal_kernel_wide", "keep_full_states")
+            if k in given]  # fmt: skip
     bad += [f"--init_parts {q}" for q in ("curriculum", "all") if q in args.init_parts.split(",")]
     if bad:
         p.error(f"{', '.join(bad)}: DexGO options, for --task {DEXGO_TASK} only")
@@ -476,8 +484,15 @@ def resumes_in_place(args) -> bool:
 def check_log_dir(args) -> None:
     """DexGO (ruling M2): a run writes into a new or empty --log_dir; a non-empty one only to resume the run it holds
     (--init_from DIR or DIR/last --init_parts all), which then keeps its logs up to the resumed checkpoint. Another run's
-    files would mix with this one's: checkpoints.csv and train_log.csv rows twice over, its checkpoints overwritten."""
-    if args.task != DEXGO_TASK or not os.path.isdir(args.log_dir) or not os.listdir(args.log_dir) or resumes_in_place(args):
+    files would mix with this one's: checkpoints.csv and train_log.csv rows twice over, its checkpoints overwritten. A
+    kept state (--keep_full_states' state_NNNNNN) resumes into a new directory: in place it would cut the run's logs
+    back to its iteration."""
+    if args.task != DEXGO_TASK or not os.path.isdir(args.log_dir) or not os.listdir(args.log_dir):
+        return
+    if resumes_in_place(args):
+        if os.path.basename(checkpoint_path(args.init_from)) != "last":
+            raise SystemExit(f"--init_from {args.init_from}: a kept state resumes into a new or empty --log_dir (a replay; "
+                             "in place it would cut this run's logs back to it)")  # fmt: skip
         return
     raise SystemExit(f"--log_dir {args.log_dir} is not empty: a DexGO run needs a new or empty directory, or resumes the "
                      f"run there with --init_from {args.log_dir} --init_parts all")  # fmt: skip
@@ -620,7 +635,7 @@ def main(argv=None):
         env = PenEnv(args.num_envs, seed=args.seed, recipe=args.recipe, nthread=args.sim_threads)
     elif dexgo:
         from .dexgo.env import UNSTABLE_CAUSES
-        from .dexgo.learner import DexGoLearner
+        from .dexgo.learner import PI_DIAGNOSTICS, DexGoLearner
 
         env = dexgo_env(args)
     else:
@@ -805,6 +820,7 @@ def main(argv=None):
     # the last four: DexGO (unstable_causes: each step's {cause: worlds}, DexGoTaskEnv.step's info)
     stats = {"reward": [], "ep_goals": [], "ep_len": [], "drops": [], "goals": [], "unstable": [], "unstable_causes": [], "nonfinite": []}  # fmt: skip
     wall0, sim0 = resume["wall_time"], resume["sim_steps"]  # a resumed run's clock and simulator steps go on (else 0)
+    levels = env.curriculum.level.copy() if dexgo else None  # DexGO: the curriculum's levels at the previous log line
     t_start = time.time()
     log_step = env.step_counter  # the pen's and DexGO's rates per world-minute: the collection since the last line (+ the warm-up)
     collect(max(args.warmup_steps, args.wm_window), action_noise_at(it0, args) if it0 else args.action_noise, stats)
@@ -819,6 +835,10 @@ def main(argv=None):
         # invalid), and the unstable worlds by cause (DexGoEnv.unstable_causes; a world counts under each of its causes)
         cols[10:14] = ["goals_per_world_min", "drops_per_world_min", "ep_len", "tasks_learned"]
         cols += ["unstable", "nonfinite_rows", *(f"unstable_{c}" for c in UNSTABLE_CAUSES)]
+        # ruling P3-i: the logged iteration's policy-update diagnostics (DexGoLearner.PI_DIAGNOSTICS: the actor's pre-clip
+        # gradient norm, the imagined objective by part, the mean capped p_fail, the critic's value at the starts), and
+        # the tasks whose curriculum level changed since the previous line
+        cols += [*PI_DIAGNOSTICS, "width_changes"]
     if in_place:  # a resume in place: the run's logs up to the resumed checkpoint, then this run's
         trim_csv(log_path, it0, ",".join(cols))
         trim_csv(os.path.join(args.log_dir, "checkpoints.csv"), it0, DEXGO_CKPT_COLS)
@@ -857,10 +877,10 @@ def main(argv=None):
                 push_scale = push_scale_now()
                 for _ in range(args.pi_steps):
                     s = to_mx(buf.sample_starts(pi_batch_at(it, args), start_keys, recent=args.start_recent, holdout=args.imag_starts_holdout))
-                    pi_loss, v_loss, surv = L.policy_update(s, lr, push_scale, rng, pi_lr_scale(it, args), critic_epochs_at(it, args))
+                    pi_loss, v_loss, surv, *diag = L.policy_update(s, lr, push_scale, rng, pi_lr_scale(it, args), critic_epochs_at(it, args))
                     if args.pi_steps > 1:
                         mx.eval(pi_loss, v_loss, surv, L.state)  # one update's graph at a time
-                last.update(pi_loss=pi_loss, v_loss=v_loss, surv=surv)
+                last.update(pi_loss=pi_loss, v_loss=v_loss, surv=surv, **(diag[0] if diag else {}))  # DexGO's diagnostics
             # the learner state too: the losses do not depend on the updated weights, and MLX would otherwise leave the
             # backward passes pending until the next collection's first action (and bill them to "collect")
             mx.eval(wm_loss, fail_loss, *last.values(), L.state)
@@ -912,7 +932,7 @@ def main(argv=None):
                 _norms_update(*norm_in)
             mx.eval(L.wm.state, L.fail.state, L.actor.state)
             if res:
-                last.update(pi_loss=res[0], v_loss=res[1], surv=res[2])
+                last.update(pi_loss=res[0], v_loss=res[1], surv=res[2], **(res[3] if len(res) > 3 else {}))
             tm["pi"] += time.time() - t
         if EMA is not None and it >= args.wm_only_iters:
             ema_update()
@@ -946,6 +966,9 @@ def main(argv=None):
             if dexgo:
                 n_unstable, n_nonfinite = int(np.sum(stats["unstable"])), int(np.sum(stats["nonfinite"]))
                 row += [n_unstable, n_nonfinite, *(sum(c[k_] for c in stats["unstable_causes"]) for k_ in UNSTABLE_CAUSES)]
+                row += [float(last.get(k_, np.nan)) for k_ in PI_DIAGNOSTICS]
+                row.append(int((env.curriculum.level != levels).sum()))
+                levels = env.curriculum.level.copy()
             log_f.write(",".join(f"{v:.6g}" if isinstance(v, float) else str(v) for v in row) + "\n")
             log_f.flush()
             if pen:
@@ -1061,8 +1084,9 @@ def _save_dexgo(args, L, env, it: int, wall: float, ema=None, sim0: int = 0, res
     optimizers' states: --init_parts all resumes from it), both with the meta {iteration, wall_time (training seconds:
     checkpoint writes excluded; a resumed run's continues its checkpoint's), sim_steps (all worlds, a resumed run's
     from sim0 on), saved_at, args, curriculum (its state_dict: --init_parts curriculum restores it), and for a resumed
-    run resumed_from (each resume: checkpoint, iteration, wall_time, sim_steps, at)}; a row of checkpoints.csv (the
-    curriculum's unlocked and learned task counts and each task's width). No evaluation, no pruning."""
+    run resumed_from (each resume: checkpoint, iteration, wall_time, sim_steps, at)}; with --keep_full_states also
+    state_NNNNNN.*, last.*'s content kept for this checkpoint; a row of checkpoints.csv (the curriculum's unlocked and
+    learned task counts and each task's width). No evaluation, no pruning."""
     pi = ema if ema is not None else L.actor
     cur = env.curriculum
     meta = {"iteration": it, "wall_time": wall, "sim_steps": sim0 + env.step_counter * args.num_envs,
@@ -1075,6 +1099,8 @@ def _save_dexgo(args, L, env, it: int, wall: float, ema=None, sim0: int = 0, res
     if ema is not None:
         state["pi_live"] = flat(L.actor.parameters())
     save_tree(os.path.join(args.log_dir, "last"), state | {"meta": meta})
+    if args.keep_full_states:  # the same full state, kept for this checkpoint (a replay's --init_from DIR/state_NNNNNN)
+        save_tree(os.path.join(args.log_dir, f"state_{it:06d}"), state | {"meta": meta})
     s = cur.summary()
     path = os.path.join(args.log_dir, "checkpoints.csv")
     new_file = not os.path.exists(path)

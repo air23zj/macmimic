@@ -69,6 +69,12 @@ state serves the world model's inputs, the critic and the head (the noisy observ
 the links). The trainer sets `use_fail` and `widths` (the curriculum's per-task widths, Curriculum.widths) before a
 policy update (compiled inputs, as in the base class; `widths` starts at the curriculum's first, WIDTHS[0]).
 goal_kernel_wide is fixed at construction (a constant of the compiled updates), the environment's (--goal_kernel_wide).
+
+Diagnostics (ruling P3-i; no change to the update): the compiled policy update also returns PI_DIAGNOSTICS, from the
+forward pass it already makes: the actor's pre-clip gradient norm; the objective's parts, each the mean over the starts
+of its discounted, survival-weighted sum along the rollout (the objective's own step weights): the goal kernel, the
+cover, the other regularizers (torque, smoothness), the drop and the critic's bootstrap, which sum to minus the actor's
+loss; the mean capped p_fail along the rollout; the critic's mean value at the starts. The trainer logs them.
 """
 
 from __future__ import annotations
@@ -108,6 +114,11 @@ MASS, KP, KD = (CONTEXT_FIELDS.index(k) for k in ("mass", "kp", "kd"))  # xi's c
 # a finite state (at rest, identity rotations) that replaces the first state of a window whose first record is invalid
 PLACEHOLDER_STATE = np.zeros(rw.STATE_DIM, np.float32)
 PLACEHOLDER_STATE[np.r_[slice(*rw.SLICES["RC"]), slice(*rw.SLICES["RW"])]] = np.tile(np.eye(3).reshape(-1), 2)
+# the imagined objective's parts (diagnostics, ruling P3-i): the reward's terms (reward.REWARD_TERMS, each in one part):
+# the goal kernel, the contact cover, the other regularizers (torque, smoothness), the drop; the critic's bootstrap apart
+OBJECTIVE_PARTS = {"kernel": ("kernel",), "cover": ("cover",), "reg": ("torque", "smooth"), "drop": ("drop",)}
+# the policy update's diagnostics (DexGoLearner._pi_diagnostics; the trainer's train_log.csv columns, in this order)
+PI_DIAGNOSTICS = ("pi_gradnorm", *(f"imag_{k}" for k in OBJECTIVE_PARTS), "imag_boot", "imag_pfail", "v_start")
 
 
 class DexGoLearner(Learner):
@@ -296,6 +307,10 @@ class DexGoLearner(Learner):
         geo = self.geometry(x, points)  # the clean geometry of the current state: world model, critic and head
         ctxs = [self.context(x, mem, xi, points, geo)]
         rs, conts, r_g, c_g = [], [], [], []
+        # diagnostics (stop-gradient, ruling P3-i): each part's discounted, survival-weighted sum per start, with the
+        # objective's step weights (gamma lam)^t S_t (lam = 1: the return's gamma^t S_t), and p_fail summed over steps
+        lam = min(c.pi_lam, 1.0)
+        parts, p_fail_sum = dict.fromkeys(OBJECTIVE_PARTS, mx.zeros((B,))), mx.zeros((B,))
         for t in range(c.horizon):
             a = self.actor(task.flatten_history(obs))
             if self._act_clip is not None:
@@ -315,7 +330,11 @@ class DexGoLearner(Learner):
             ctx = self.context(x1, nxt, xi, points, geo)  # also the next step's critic input
             p_fail = mx.minimum(mx.sigmoid(self.fail(self.head_features(x1, ctx))), c.failure_clip)
             d = 1 - (1 - d) * (1 - p_fail * self.use_fail)
-            r, _, _ = rw.reward(x1, mem, a, p, tau, d, wide=self._goal_kernel_wide)
+            r, terms, _ = rw.reward(x1, mem, a, p, tau, d, wide=self._goal_kernel_wide)
+            weight = ((c.gamma * lam) ** t) * mx.stop_gradient(survival)
+            for k, names in OBJECTIVE_PARTS.items():
+                parts[k] = parts[k] + weight * mx.stop_gradient(sum((terms[n] for n in names[1:]), terms[names[0]]))
+            p_fail_sum = p_fail_sum + mx.stop_gradient(p_fail)
             objective = objective + (c.gamma**t) * survival * r
             survival = survival * (1 - d)
             r_g.append(r), c_g.append(1 - d)
@@ -324,7 +343,22 @@ class DexGoLearner(Learner):
             obs = task.actor_obs(x1, nxt, points, keys[3 * t + 2] if c.imag_obs_noise else None, geo=geo)
             x, mem = x1, nxt
         if c.pi_lam < 1.0:
-            objective = lambda_return(r_g, c_g, self.critic(mx.stack(ctxs[1:])), c.gamma, c.pi_lam)
+            values = self.critic(mx.stack(ctxs[1:]))
+            objective = lambda_return(r_g, c_g, values, c.gamma, c.pi_lam)
+            # the lambda-return is linear in (rewards, values): its values' part is the return of zero rewards
+            boot = lambda_return([mx.zeros((B,))] * c.horizon, conts, mx.stop_gradient(values), c.gamma, c.pi_lam)
         else:
-            objective = objective + (c.gamma**c.horizon) * survival * self.critic(ctxs[-1])
-        return -objective.mean(), (mx.stack(ctxs), mx.stack(rs), mx.stack(conts), survival.mean())
+            boot = (c.gamma**c.horizon) * survival * self.critic(ctxs[-1])
+            objective = objective + boot
+        diag = {f"imag_{k}": v.mean() for k, v in parts.items()}
+        diag |= {"imag_boot": mx.stop_gradient(boot).mean(), "imag_pfail": p_fail_sum.mean() / c.horizon}
+        return -objective.mean(), (mx.stack(ctxs), mx.stack(rs), mx.stack(conts), survival.mean(), diag)
+
+    def _pi_diagnostics(self, extra, grad_norm, values):
+        """The policy update's diagnostics (ruling P3-i), one dict of 0-dim arrays, PI_DIAGNOSTICS: the actor's pre-clip
+        gradient norm; the imagined objective's parts (_rollout's imag_*: means over the starts, their sum minus the
+        actor's loss); the mean predicted failure probability along the rollout (as imagination uses it: capped at
+        failure_clip, before the use_fail switch); the critic's mean value at the imagined starts (after its normalizer
+        took this batch, as the critic's targets see it)."""
+        (diag,) = extra
+        return (diag | {"pi_gradnorm": grad_norm, "v_start": values[0].mean()},)

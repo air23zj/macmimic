@@ -492,7 +492,7 @@ class Learner:
         g = clip_grad_value(g, 0.1)
         ok = mx.isfinite(gn)
         self.actor.update(unflat(self.opt_pi.step(flat(self.actor.trainable_parameters()), g, lr * self.cfg.pi_lr_mult, ok=ok)))
-        ctxs, rs, conts, surv = (mx.stop_gradient(v) for v in aux)
+        ctxs, rs, conts, surv = (mx.stop_gradient(v) for v in aux[:4])  # a task's rollout may add diagnostics after them
         self.critic.norm.update(ctxs.reshape(-1, ctxs.shape[-1]))
         values = self.critic(ctxs)
         ret = values[-1]
@@ -501,7 +501,15 @@ class Learner:
             ret = rs[t] + self.cfg.gamma * conts[t] * ((1 - self.cfg.lam) * values[t + 1] + self.cfg.lam * ret)
             targets.append(ret)
         targets = mx.stack(targets[::-1])
-        return loss, surv, ctxs[:-1].reshape(-1, ctxs.shape[-1]), targets.reshape(-1)
+        return (loss, surv, ctxs[:-1].reshape(-1, ctxs.shape[-1]), targets.reshape(-1),
+                *self._pi_diagnostics(aux[4:], gn, values))  # fmt: skip
+
+    def _pi_diagnostics(self, extra: tuple, grad_norm: mx.array, values: mx.array) -> tuple:
+        """A task's diagnostics of one policy update, extra outputs of the compiled update (policy_update returns them
+        after its three): from the rollout's outputs after its four (``extra``), the actor's pre-clip gradient norm and
+        the critic's values of the imagined states (H + 1, B), after its normalizer took this batch. None here (the
+        reorient and pen tasks: their compiled update is unchanged); DexGoLearner's."""
+        return ()
 
     def _v_loss(self, f, y):
         return ((self.critic(f) - y) ** 2).mean()
@@ -515,11 +523,12 @@ class Learner:
     def policy_update(self, w: dict, lr: float, push_scale: float, rng: np.random.Generator, pi_scale: float = 1.0,
                       critic_epochs: int | None = None):
         """One actor update and the critic's fit; ``pi_scale`` scales the actor's step size only (a schedule);
-        ``critic_epochs`` overrides the config's (a schedule)."""
-        loss, surv, feats, targets = self._pi_c(w, mx.array(lr * pi_scale), mx.array(push_scale), mx.random.key(int(rng.integers(2**31))))
+        ``critic_epochs`` overrides the config's (a schedule). Returns (actor loss, critic loss, imagined survival)
+        and then the task's diagnostics of the update, if it has any (_pi_diagnostics; DexGO: one dict)."""
+        loss, surv, feats, targets, *diag = self._pi_c(w, mx.array(lr * pi_scale), mx.array(push_scale), mx.random.key(int(rng.integers(2**31))))
         # start the GPU on each piece while Python builds the next: one big graph evaluated at the end leaves the GPU
         # idle while MLX replays the compiled graphs and walks them (~30 ms per iteration); the same operations
-        mx.async_eval(loss, surv, feats, targets, self.state)
+        mx.async_eval(loss, surv, feats, targets, *diag, self.state)
         n = feats.shape[0]
         mb = self.cfg.critic_rows or n // self.cfg.critic_minibatches
         assert mb * self.cfg.critic_minibatches <= n, f"critic_rows {mb} x {self.cfg.critic_minibatches} minibatches > {n} rows"
@@ -530,7 +539,7 @@ class Learner:
                 ids = perm[i * mb : (i + 1) * mb]
                 v_loss = self._v_c(feats[ids], targets[ids], mx.array(lr))
             mx.async_eval(v_loss, self.state)
-        return loss, v_loss, surv
+        return (loss, v_loss, surv, *diag)
 
 
 def lambda_return(rs, conts, values, gamma: float, lam: float):

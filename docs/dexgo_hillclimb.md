@@ -649,3 +649,56 @@ in `args_resumed_*.json` and in the new checkpoints' meta, while `args.json` kee
 The termination head models drops, not reward, and is unaffected.
 
 Not yet run: the flag's effect on training has not been measured.
+
+##### Policy crashes and the instrumentation (ruling P3-i, 2026-12-01)
+
+`p3e_s0` (elliptic cone, the paper's reward) crashes abruptly twice and then partly recovers. Within about 100
+iterations the imagined objective (`pi_loss`) jumps from about -10 to above 0, the simulator reward turns negative and
+goals reached fall to about 0. From its `train_log.csv` (a line every 50 iterations):
+
+| crash | before | onset | worst | recovered |
+|---|---|---|---|---|
+| 1 | it 9550, 4.82 h: pi_loss -9.3, reward 0.040, goals 0.49 / world-min | it 9700-9750, 4.90-4.92 h: pi_loss -1.2, -0.15; reward < 0 | it 9950, 5.02 h: pi_loss +1.35; goals 0.01-0.06 | it 10100, 5.10 h: pi_loss -7.7, goals 0.38 |
+| 2 | it 11750, 5.93 h: pi_loss -17.3, reward 0.075, goals 0.74 | it 11800-11850, 5.96-5.99 h: pi_loss -5.0, +0.51; v_loss 4.18 (1.1-2.2 before) | it 12050, 6.09 h: pi_loss +2.0; goals 0 | it 12450, 6.30 h: pi_loss -12.1, goals 0.27 |
+
+In `checkpoints.csv` (a row every 300 iterations) a width changed in the interval before each crash: RTL 2.62 -> 2
+between it 9300 and 9600; RT 1 -> 0.7 between 11400 and 11700 (and RTL 1 -> 0.7 between 11700 and 12000). At that
+granularity the change cannot be placed before or after the onset.
+
+Two mechanisms are candidates, and they predict different signatures:
+- **(a) heavy-tailed drop gradients.** 1 % of the rows carry 96-99 % of the drop term's gradient (from the termination
+  head's p_fail). This predicts a spike in the actor's gradient norm and in the drop part before the crash.
+- **(b) the critic after a width change.** The critic takes sigma as an input and may extrapolate at a new width. Its
+  bootstrap is about 77 % of the objective, so it would steer the actor. This predicts a width change, then a jump in
+  the bootstrap and in the value at the starts.
+
+Ruling P3-i: instrument before fixing. The training math is unchanged. Tiny runs at the test fixtures' sizes give
+bit-identical checkpoints and logs before and after the change: DexGO actor | learner and sequential in fp32, DexGO in
+bf16, and the pen, macmimic25 and Hand 1 presets.
+
+New `train_log.csv` columns (DexGO only, at the end). Each holds the logged iteration's policy update, like `pi_loss`,
+so a crash hunt needs a small `--log_every` (each line adds a hold-out world-model loss):
+- `pi_gradnorm`: the actor's global gradient norm before clipping (clipped at 1.0).
+- `imag_kernel`, `imag_cover`, `imag_reg` (torque and smoothness), `imag_drop`: the imagined objective by reward term,
+  each the mean over the starts of the term's discounted, survival-weighted sum along the rollout (the lambda-return's
+  weights when `pi_lam` < 1).
+- `imag_boot`: the critic's bootstrap at the horizon. With the four above it sums to -`pi_loss` (tested to 1e-5
+  relative; measured below 1e-7).
+- `imag_pfail`: the mean termination-head probability along the rollout, as imagination uses it (capped at
+  `failure_clip`, before the `use_fail` switch).
+- `v_start`: the critic's mean value at the imagined starts.
+- `width_changes`: the number of tasks whose curriculum level changed since the previous line.
+
+They are extra outputs of the compiled policy update, from the forward pass it already makes (no second rollout).
+
+`--keep_full_states` (DexGO only, off by default) writes the full state at every checkpoint as `state_NNNNNN.*` beside
+`ckpt_NNNNNN`. It holds what `last.*` holds, about 24 MB at the preset's sizes. To replay a crash, resume from the state
+before it into a new directory; its meta records `resumed_from`:
+
+    python -m supermimic_mlx.dex.train --task dexgo --log_dir logs/dexgo/replay_009600 \
+        --init_from logs/dexgo/RUN/state_009600 --init_parts all --log_every 1 ...
+
+The replay restores the learner, the optimizers and the curriculum. It does not restore the replay buffer, the random
+streams or the running episodes; a warm-up refills the buffer with the restored policy. So a replay is not the original
+trajectory, and a crash may not recur at the same iteration. A kept state cannot be resumed in place, because that
+would cut the run's logs back to its iteration.
