@@ -578,3 +578,36 @@ draw has 16 grasps. "Creep" is the motion in the hand after the first 0.5 s.
     13-21), and during two runs another session's short `b3.py` jobs (~150-220 % CPU).
 - **Not changed:** the grasp library, generated and settled under the pyramidal cone. An in-place resume of `p3_s0`
   would switch its physics, and its pyramidal-trained checkpoints are now evaluated under elliptic contacts.
+
+#### Debugging the plateau (2026-11-30, the user: "Debug dexgo")
+
+`p3_s0` (pyramidal cone, impratio 10) plateaued from 1.5 h: R 5.12, T 2.0, G 6.4, L 2.0, nothing learned. Evidence from
+read-only probes on its full state (it 5400; scripts kept in the session scratchpad):
+- **Symptom.** A scripted wrist servo with the fingers held matched or beat the actor on T and L; the plateau widths
+  were what wrist alignment alone achieves. 55-65 % of goal attempts ended in a drop.
+- **World model.** One-step R2: wrist position 0.995, rotation 0.988, finger joints 0.64, object in-hand position
+  0.41, in-hand rotation 0.13, roll about the long axis 0.02. Finger command -> in-hand roll: sign agreement with the
+  simulator's finite differences at chance (0.47-0.58), magnitude 4-7x too large by 32 steps; wrist -> wrist 1.00.
+- **Contacts.** Under a gentle wrist motion (0.5-1.5 Hz, <= 9 mm and 1 deg per step) 23 of 160 library grasps dropped
+  within 2 s with the pyramidal cone, 22 with noslip, 3 with the elliptic cone. MuJoCo documents impratio as an
+  elliptic-cone setting and advises against high values with pyramidal cones; ruling T4-a had kept the pyramidal cone
+  for its cost. Commit a5eb086 switched DexGO to the elliptic cone (ruling P3-e; 3.1-3.2x the step cost, hidden under
+  the learner).
+
+**Result (fresh pilot `p3e_s0`, solo, same code otherwise):**
+
+| at 1.5 h | R | T | G | L | learned | unlocked | drops / world-min |
+|---|---|---|---|---|---|---|---|
+| pyramidal (`p3_s0`) | 5.12 | 2.0 | 6.4 | 2.0 | 0 | 4 | ~2.0 |
+| elliptic (`p3e_s0`) | 2.62 | 1.4 | 5.12 | 1.0 | 2 (T, L) | 5 (TL at 5.12) | ~1.0 |
+
+The same probes on the elliptic pilot: roll R2 0.02 -> 0.14, in-hand rotation 0.13 -> 0.19; open-loop in-hand
+rotation error below no-change up to 4 steps (still worse at 32); the actor beats the wrist servo on every task and
+48 % of R attempts now remove >= 30 deg (18 % before). **What did not hold:** the stated mechanism ("independent slips
+drown a small finger signal"). Paired rollouts show the fingers cause most of each step's roll, but discontinuously
+(a finger move triggers or prevents a slip; heavy-tailed, median 0.4-0.55 deg, p99 6-10 deg); finger -> roll sign
+agreement stays near chance at every horizon under both cones. The elliptic cone cut the tails and the drops, which was
+enough for R to start; the world model still fits in-hand roll poorly. Remaining limits at 1.5 h: R is bimodal (about
+half the attempts rotate; successful ones end at E ~ 2.1 with ~12 deg left and P ~ 0.8 from jittery fingers); G gets
+no regrasp (~90 deg in-hand error throughout; the data hold >= 45 deg rolls in 1.8 % of 32-step windows, G needs a
+median 78 deg). Phase 3 continues `p3e_s0` in place for 24 h (ruling P3-g).
