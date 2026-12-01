@@ -194,11 +194,12 @@ noise), uniform random actions in [-1, 1], 200 timed control steps after 20 warm
   widths, and 19 world-steps were unstable. The resets are part of the overhead.
 - For comparison, Phase 1 measured ~7.4k steps/s with the objects held and 12.4-13.8k with a free hand. Random fingers
   pressing into a held object make more contacts.
-- In the trainer (the policy's actions plus 0.5 noise), a control step of 1,024 worlds takes 130-140 ms (~7.3-7.9k
+- In the trainer (the policy's actions plus 0.5 noise, the preset's value then; it is 0.1 since the final fix wave),
+  a control step of 1,024 worlds takes 130-140 ms (~7.3-7.9k
   steps/s). This includes the actor, the normalizers, the sanitizer and the replay write: `ms_collect` of the
   serial cost run below, per 2.5 control steps.
 
-### Trainer timing and memory
+### Trainer timing and memory (shared GPU, lower bound)
 
 `/usr/bin/time -l uv run python -m supermimic_mlx.dex.train --task dexgo --log_dir logs/dexgo/timing --stop_after 100
 --log_every 25`: the preset's 1,024 worlds, with `--overlap`.
@@ -217,7 +218,7 @@ noise), uniform random actions in [-1, 1], 200 timed control steps after 20 warm
 - **Health.** 25 unstable world-steps in 321,536 (7.8e-5 per world-step), 0 non-finite rows.
 - **Curriculum.** At iteration 100: 4 tasks unlocked, T at width 6.4, the rest at 10.
 
-### Full-size per-iteration costs
+### Full-size per-iteration costs (shared GPU, lower bound)
 
 The same preset at 1,024 worlds, serial and evaluated per part: `--no-overlap --profile --stop_after 40
 --log_every 10` (179 s, 1.93 GB). Values are per iteration, from the log rows at 20, 30 and 40:
@@ -298,7 +299,7 @@ with the head in imagination from iteration 40 (`--failure_warmup_iters 40`). It
   failure pool. Phase 3 should watch the `unstable` column as the episodes lengthen. The evaluation's rate was lower:
   0.27 % of the test episodes, at each object's own physics without pulses.
 
-### Evaluation
+### Evaluation (shared GPU, lower bound)
 
 `uv run python -m supermimic_mlx.dex.dexgo.evaluate --ckpt logs/dexgo/smoke/ckpt_000300`: 875.6 s in all (14.6 min,
 0.53 GB). It wrote `ckpt_000300_dexgo_eval.json` and `.md`.
@@ -330,6 +331,11 @@ with the head in imagination from iteration 40 (`--failure_warmup_iters 40`). It
 - **Included:** the 64-step warm-up collection and the first iterations' tracing and compilation (6-31 s; see the
   trainer timing).
 - In the smoke, `wall_time` was 1,050.4 s of the process's 1,051.8 s.
+- **Sleep.** The clock is `time.time()`, which keeps counting while the Mac sleeps. A long run therefore runs under
+  `caffeinate -ims` (no idle, disk or system sleep; `-s` holds only on AC power), as in the Phase 3 command below.
+- **Resume.** After a crash, `--init_from DIR --init_parts all` continues the run in its own directory DIR (ruling I3;
+  see the final fix wave below). The clock goes on from the last checkpoint's `wall_time`: the work a crashed run did
+  after its last checkpoint is lost and not counted, and the replay refill after the resume is counted.
 
 ### Calls the user has not yet ratified
 
@@ -357,17 +363,72 @@ Calls 1-4 of the Phase 2 plan:
      because 123 objects share one model.
    - Cost if wrong: an ablation in Phase 3.
 
+### Final review fix wave
+
+The whole-branch review of Phase 2 (53a0fb9..10c803b) found one critical issue, three important ones and minors. All
+are fixed, each with a test; the cube, Hand 1 and pen presets are unchanged (ruling R2-2). The smoke, timing and
+evaluation numbers above predate the wave (collection noise 0.5).
+
+- **Collection noise 0.1 (C1, ruling C1-a).** `dexgo_macmimic` inherited the pen's constant 0.5. The pen's actions
+  are filtered absolute targets; DexGO's are increments, so the noise is a random walk the policy has to cancel (~1.5
+  cm per axis per step of wrist position at 0.5). The reviewer measured the per-step chance of E_t < 1 falling ~18x
+  against noise 0, which would stall the tasks near width 2 and never unlock a combination. At 0.1 it keeps ~80 % of
+  the noise-free rate at width 1. A 1-2 h pilot validates it before the 24 h run.
+  - `--wrist_noise_mult` (DexGO only, default 1) scales the wrist's six action columns' noise against the 20 finger
+    columns' (my call: a multiplier, so `--action_noise` and its schedule still set the level).
+- **Imagined torque at the post-step state (I1).** Imagination's torque term was the PD law at the pre-step state; the
+  simulator's `finger_tau` is the last physics substep's actuator force. It now uses x1. On the parity test's
+  transitions the torque cost differs from the simulator's by 0.005 per world-step on average (max 0.011), against
+  0.034 (max 0.091) at the pre-step state; the test holds it under 0.015 (max 0.05).
+- **Imagined kernel widths from the curriculum (I2).** The replay's memory holds each goal's width when it started, up
+  to the replay's ~25 min (several levels) ago. Imagination now takes each start's task width from the curriculum at
+  the policy update (`DexGoLearner.widths`, a compiled input the trainer sets from `Curriculum.widths()`); the
+  critic's sigma input sees it too. The termination head still trains on the recorded widths (its input's sigma / 10
+  says nothing about a real drop).
+- **The clock and resume (I3).**
+  - `caffeinate -ims` in the Phase 3 command (the clock counts through sleep).
+  - `--init_from DIR --init_parts all` (DexGO only) resumes a run: the live actor and the policy average, the world
+    model, the termination head and the critic with their normalizers, the four optimizers' states (13.7 MB in
+    `last.*` at the preset's sizes, ~10 ms to write: cheap, so they are kept), the curriculum (every world's episode
+    restarts from it), the iteration count, the simulator steps and the clock (the meta's `wall_time`). Each checkpoint after a resume records
+    `resumed_from` (checkpoint, iteration, wall_time, sim_steps, time).
+  - Not restored: the replay (a warm-up refills it, on the clock, and the world model then trains on a short replay
+    for a while), the random streams and the running episodes. `--stop_after` counts absolute iterations.
+  - `--init_parts` without `--init_from` is now an error on every task (it was ignored); unknown parts are errors.
+- **Log directory (M2).** A DexGO run refuses a non-empty `--log_dir` unless it resumes the run there (`--init_from`
+  pointing at that directory or its `last.*`, `--init_parts all`). A resume in place keeps `train_log.csv` and
+  `checkpoints.csv` up to the resumed iteration (a crashed run's later rows go) and appends; `args.json` stays and
+  the resume writes `args_resumed_<time>.json`.
+- **Instability by cause (M1).** `train_log.csv` adds `unstable_nonfinite`, `unstable_far`, `unstable_fast`,
+  `unstable_clock` and `unstable_warning` (worlds per cause since the last row; a world counts under each of its
+  causes: MuJoCo's reset after a bad value usually shows as both clock and warning).
+- **Failure pool (M1).** DexGO's world-model failure windows now come only from terminations of valid records; an
+  unstable world's row is terminated but invalid, masked out. Opt-in (`DexReplay(failure_valid_only=True)`), because
+  the pen's unstable rows are also terminated and invalid and its sampling must stay as it was.
+- **Minors.** `Curriculum.load_state_dict` validates the lengths, level range and window contents (T5); the logged
+  `ep_len` leaves unstable episodes out (T8).
+
 ### Phase 3: the first full run
 
 The plan's command is `--task dexgo --max_hours 24`, one seed, solo: spec ruling 2 gives it 24 h of solo Mac time,
-so SuperGPC must not run beside it. The measured rate needs one addition:
+so SuperGPC must not run beside it. A 1-2 h pilot of the preset's new collection noise (0.1, ruling C1-a) reads the
+curriculum's widths first. The full run, on AC power:
 
-    uv run python -m supermimic_mlx.dex.train --task dexgo --max_hours 24 --iterations 100000 --log_dir logs/dexgo/p3_s0
+    caffeinate -ims uv run python -m supermimic_mlx.dex.train --task dexgo --max_hours 24 --iterations 100000 \
+        --log_dir logs/dexgo/p3_s0
 
-- **`--iterations 100000` (my addition).** The preset's 8,000 would end the run after ~8 h at the measured
+and after a crash, the same command resumes it in place:
+
+    caffeinate -ims uv run python -m supermimic_mlx.dex.train --task dexgo --max_hours 24 --iterations 100000 \
+        --log_dir logs/dexgo/p3_s0 --init_from logs/dexgo/p3_s0 --init_parts all
+
+- **`caffeinate -ims`.** The headline clock counts through sleep (see the headline clock above); caffeinate keeps the
+  Mac awake for as long as the training process runs.
+- **`--iterations 100000` (controller ruling T10-a).** The preset's 8,000 would end the run after ~8 h at the measured
   0.27 it/s, so `--max_hours 24` would never bind. Nothing else in `dexgo_macmimic` follows `--iterations`.
 - **Checkpoints.** The preset's 500 iterations is one checkpoint per ~31 min at 0.27 it/s: ~46 in 24 h.
 - **Evaluation.** Afterwards, `--all` with `--goals 1` (~40 s per checkpoint) or `--goals 4` sweeps them. Candidates and
-  the final checkpoint then get the full `--goals 16` evaluation, the headline's: 7.5-28 min each.
+  the final checkpoint then get the full `--goals 16` evaluation, the headline's: the test pass measured 7.5 min (452 s,
+  the smoke's checkpoint above), up to ~28 min by Task 9's estimate for a policy that holds every object under load.
 - **Plateau rule (spec ruling 2).** No gain in any group's default success over 4 h of training. It is checked on the
   sweep's rows.
