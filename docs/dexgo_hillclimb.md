@@ -432,3 +432,31 @@ and after a crash, the same command resumes it in place:
   the smoke's checkpoint above), up to ~28 min by Task 9's estimate for a policy that holds every object under load.
 - **Plateau rule (spec ruling 2).** No gain in any group's default success over 4 h of training. It is checked on the
   sweep's rows.
+
+#### The pilot (2026-11-30, `logs/dexgo/pilot_s0`, now the start of `p3_s0`)
+
+1.5 h of training with the fix wave's noise 0.1, `--ckpt_every 150`, shared with codec unit tests and a prior
+re-evaluation (not a timing; 0.5-0.6 it/s with light sharing, 0.83 it/s at best). Kernel widths per task (start 10;
+a task is learned below 2.0):
+
+| training h | R | T | G | L | combinations |
+|---|---|---|---|---|---|
+| 0.08 | 8 | 8 | 10 | 10 | locked |
+| 0.30 | 6.4 | 4.1 | 10 | 5.12 | locked |
+| 0.75 | 6.4 | 2.62 | 10 | 2.62 | locked |
+| 1.50 | 5.12 | 2.0 | 6.4 | 2.0 | locked |
+
+- **Ruling C1-a holds:** every single task tightens, rotation and lift reach 2.0 (one level from learned) in 1.5 h.
+  Grasp change held at 10 for ~50 min before moving. The fixed-tolerance success (E < 1 for 5 steps) is still 0 for
+  every task, so the sampler is uniform over the four singles.
+- **Stability:** 0-2 of 1,024 worlds unstable per iteration, no non-finite rows. Drops (~1.6-2.4 per world-minute)
+  outnumber completed goals (~0.5-1.8) at these widths.
+- **Resume (ruling P2-b):** a deliberate in-place resume at 0.750 h continued the iteration, clock, curriculum and
+  widths; the world model's loss jumped from ~1.6 to 7.8 with the empty replay and was back within ~150 iterations
+  (~5 min): the cost of a crash.
+
+**Phase 3 continues the pilot in place (controller ruling P3-a):** the directory moved to `logs/dexgo/p3_s0` and
+resumed at it 2931 / 1.500 h with `--max_hours 24 --iterations 100000 --ckpt_every 300` under `caffeinate -ims`
+(19:45). Same preset and code; the shared first 1.5 h and the two resume dips only lengthen the clock, so the headline
+stays an upper bound and carries this footnote. Evaluations wait until the curriculum unlocks combinations with grasp
+change (ruling P3-b); the run stops early once a checkpoint meets every target.
