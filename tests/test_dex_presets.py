@@ -159,9 +159,58 @@ MACMIMIC25_81686F2 = {
     "wm_cube_sym": True, "precision": "bf16", "ln_bf16": True, "head_true_memory": "next", "overlap": True,
 }  # fmt: skip
 ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
-            "action_noise_decay_from": 0}
+            "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0}
 
 
 def test_reorient_presets_unchanged():
     assert vars(parse(["--preset", "macmimic25"])) == DEFAULTS_81686F2 | MACMIMIC25_81686F2 | ADDED_SINCE_81686F2
     assert vars(parse([])) == DEFAULTS_81686F2 | ADDED_SINCE_81686F2
+
+
+# ------------------------------------------------------------------ DexGO (--task dexgo)
+def test_dexgo_preset_is_pen_macmimic_for_dexgo():
+    """dexgo_macmimic starts as pen_macmimic's recipe on DexGO's task (Phase 3 tunes it)."""
+    assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | {"task": "dexgo"}
+    a, b = parse(["--preset", "dexgo_macmimic"]), parse(["--preset", "pen_macmimic"])
+    for k, v in PRESETS["pen_macmimic"].items():
+        if k != "task":
+            assert getattr(a, k) == v, k
+    assert vars(a) | {"preset": None, "task": None} == vars(b) | {"preset": None, "task": None}
+    assert a.task == "dexgo" and a.head_true_memory == "next"
+
+
+def test_dexgo_task_alone_resolves_to_its_preset():
+    a = parse(["--task", "dexgo"])
+    assert a.preset == "dexgo_macmimic"
+    assert vars(a) == vars(parse(["--preset", "dexgo_macmimic"]))
+    assert (a.grasp_library, a.num_objects) == ("data/dexgo/grasps", 0)
+
+
+def test_a_dexgo_preset_alone_sets_its_task():
+    a = parse(["--preset", "dexgo_macmimic", "--num_objects", "3", "--grasp_library", "elsewhere"])
+    assert (a.task, a.preset, a.num_objects, a.grasp_library) == ("dexgo", "dexgo_macmimic", 3, "elsewhere")
+
+
+@pytest.mark.parametrize("flag", [*REORIENT_ONLY, ["--recipe", "03"], ["--imag_vel_noise_4x"]], ids=lambda f: f[0])
+def test_dexgo_options_checked(flag, capsys):
+    """The reorient-only options (REORIENT_ONLY at a non-neutral value, the cube's outliers) and the pen's options are
+    errors with --task dexgo."""
+    with pytest.raises(SystemExit):
+        parse(["--task", "dexgo", *flag])
+    assert " ".join(flag if flag[0] == "--imag_obs_noise" else flag[:1]) in _error(capsys)
+
+
+def test_dexgo_presets_and_options_on_other_tasks(capsys):
+    """DexGO's preset and options on the reorient and pen tasks, another task's preset on DexGO: errors."""
+    for argv, name in ((["--task", "hand2-reorient", "--grasp_library", "data/dexgo/grasps"], "--grasp_library"),
+                       (["--task", "hand1-reorient", "--num_objects", "2"], "--num_objects"),
+                       (["--preset", "pen_macmimic", "--grasp_library", "x"], "--grasp_library"),
+                       (["--preset", "dexgo_macmimic", "--task", "hand2-reorient"], "--preset dexgo_macmimic"),
+                       (["--preset", "dexgo_macmimic", "--task", "hand2-pen-spin"], "pen presets"),
+                       (["--task", "dexgo", "--preset", "pen_macmimic"], "dexgo presets"),
+                       (["--task", "dexgo", "--preset", "macmimic25"], "dexgo presets"),
+                       (["--task", "dexgo", "--num_objects", "-1"], "--num_objects")):  # fmt: skip
+        with pytest.raises(SystemExit):
+            parse(argv)
+        assert name in _error(capsys), argv
+    parse(["--task", "dexgo", "--imag_obs_noise", "off", "--head_true_memory", "recorded"])  # ruling T7-c: allowed

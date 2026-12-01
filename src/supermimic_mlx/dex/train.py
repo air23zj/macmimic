@@ -1,9 +1,11 @@
 """Training of the Wuji hand tasks on Apple silicon (the hand SuperMimic variant, MLX): cube reorientation (Hand 1,
-Hand 2) and the Hand 2 pen spin (--task hand2-pen-spin, its pen_* presets).
+Hand 2), the Hand 2 pen spin (--task hand2-pen-spin, its pen_* presets) and DexGO's grasp transitions (--task dexgo,
+arXiv 2611.36195; its dexgo_* presets).
 
     python -m supermimic_mlx.dex.train --preset dexsupermimic --log_dir logs/dex/dsm_s0 --seed 0
     python -m supermimic_mlx.dex.train --preset macmimic --log_dir logs/dex/mm_s0 --seed 0
     python -m supermimic_mlx.dex.train --task hand2-pen-spin --preset pen_dexsupermimic --log_dir logs/dex/pen_dsm_s0
+    python -m supermimic_mlx.dex.train --task dexgo --log_dir logs/dexgo/run --max_hours 24
 
 Presets:
 - dexsupermimic: Dex-Supermimic's recipe (its code defaults and the released checkpoints' stored configs): 1024
@@ -17,15 +19,18 @@ Presets:
 - pen_dexsupermimic / pen_macmimic: the pen spin (supermimic_mlx.dex.pen: PenEnv, PenLearner) with Dex-Supermimic's
   pen recipe, or with macmimic30's levers that carry over (see PRESETS). The reorient-only options (the cube's
   world-model inputs and symmetry, goals, COM, cage logic, release layout, staggered starts) are errors there.
+- dexgo_macmimic: DexGO (supermimic_mlx.dex.dexgo: DexGoTaskEnv, DexGoLearner) on the grasp library's training objects
+  (--grasp_library DIR: DIR/train; --num_objects N: the first N objects with grasps, 0 all), pen_macmimic's recipe as
+  the starting point. The reorient-only options and the pen's are errors there.
 Every preset value can be overridden by its flag. Checkpoints are evaluated as they are written (supermimic_mlx.dex.
 evaluate, 64 worlds; the pen: supermimic_mlx.dex.pen.evaluate in "trained" mode at the run's curriculum) and pruned like
-the humanoid runs' (newest, best, not yet evaluated).
+the humanoid runs' (newest, best, not yet evaluated). DexGO's are kept, all of them, and evaluated after the run
+(supermimic_mlx.dex.dexgo.evaluate; its headline is the training wall time stored with each checkpoint).
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import os
@@ -40,10 +45,11 @@ from ..checkpoint import load_tree, prune_checkpoints, save_tree
 from ..optim import flat, unflat
 from . import kinematics
 from .buffer import DexReplay
-from .learner import AUX_DIM, MEM_DIM, NJ, Learner, LearnerCfg, cosine_lr, cube_rotations
+from .learner import AUX_DIM, MEM_DIM, Learner, LearnerCfg, cosine_lr, cube_rotations
 from .networks import Actor
 
 PEN_TASK = "hand2-pen-spin"
+DEXGO_TASK = "dexgo"
 # the reorient tasks' options at their neutral values (the cube's world-model inputs and symmetry, imagined goals, its
 # exact COM, the release layout, the hard cage logic, staggered first episodes): any other value is an error for the pen
 REORIENT_ONLY = dict(wm_cube_sym=False, imag_goal_frac=0.0, wm_gravity=False, wm_hand_geom=False,
@@ -90,17 +96,27 @@ PRESETS["pen_macmimic"] = dict(task=PEN_TASK, num_envs=1024, wm_hidden="768,768,
 PRESETS["pen_macmimic12k"] = dict(PRESETS["pen_macmimic"], iterations=12000, pi_lr_end_mult=1.0, pi_lr_decay_from=8000,
                                   pi_lr_decay_to=12000, action_noise_end=0.1, action_noise_decay_from=8000,
                                   action_noise_decay_to=12000)  # fmt: skip
+# DexGO's grasp transitions (arXiv 2611.36195): pen_macmimic's recipe on DexGO's task, the starting point Phase 3 tunes.
+# The termination head's true branch always takes the next memory there (DexGoLearner sets head_true_memory="next"
+# whatever --head_true_memory says; the preset's value already is "next")
+PRESETS["dexgo_macmimic"] = dict(PRESETS["pen_macmimic"], task=DEXGO_TASK)
+# each task's preset when --task is given without --preset
+TASK_PRESETS = {PEN_TASK: "pen_dexsupermimic", DEXGO_TASK: "dexgo_macmimic"}
 
 
 def parse(argv=None):
     p = argparse.ArgumentParser()
     a = p.add_argument
     a("--preset", default="dexsupermimic", choices=sorted(PRESETS))
-    a("--task", default="hand2-reorient", choices=("hand1-reorient", "hand2-reorient", PEN_TASK))
+    a("--task", default="hand2-reorient", choices=("hand1-reorient", "hand2-reorient", PEN_TASK, DEXGO_TASK))
     a("--recipe", default="03", help=f"--task {PEN_TASK}: the clip recipe (data/dex/pen_spin; 03: continuous "
       "multi-axis, the release's)")
     a("--imag_vel_noise_4x", action="store_true", help=f"--task {PEN_TASK}: imagination's joint-velocity noise 4x the "
       "simulator's (Dex-Supermimic's discrepancy, LearnerCfg.imag_vel_noise_4x)")
+    a("--grasp_library", default="data/dexgo/grasps", help=f"--task {DEXGO_TASK}: the grasp library's directory (its "
+      "train/ split is the training library, loaded identity-checked against the training objects)")
+    a("--num_objects", type=int, default=0, help=f"--task {DEXGO_TASK}: train on the first N training objects that have "
+      "grasps (0: all of them)")
     a("--log_dir", default="logs/dex/run")
     a("--seed", type=int, default=0)
     a("--num_envs", type=int, default=1024)
@@ -108,7 +124,8 @@ def parse(argv=None):
     a("--max_hours", type=float, default=None)
     a("--init_from", default=None, help="a run's last.* (or any full learner checkpoint): start --init_parts from it "
       "(diagnostic: e.g. a finished run's world model under a policy trained from scratch)")
-    a("--init_parts", default="wm,fail", help="with --init_from: comma-separated parts among pi, wm, fail, critic")
+    a("--init_parts", default="wm,fail", help="with --init_from: comma-separated parts among pi, wm, fail, critic (--task "
+      f"{DEXGO_TASK} also curriculum: the checkpoint's curriculum state, its meta's)")
     a("--stop_after", type=int, default=None, help="stop (with a checkpoint) after this many iterations; the schedules "
       "still follow --iterations, so a short run tracks the start of a full one")
     a("--buffer_steps", type=int, default=1000)
@@ -214,7 +231,8 @@ def parse(argv=None):
     a("--release_layout", action="store_true", help="the released checkpoints' layout (upstream's first commit): per-geom "
       "friction + gains as the simulator context (106), 3 DR ratios in the critic frame, a 512-256-128 critic")
     a("--head_true_memory", default="recorded", choices=["recorded", "next"], help="the termination head's true training "
-      "branch: x1 with the recorded (pre-step) memory (Dex-Supermimic) or with the next memory recursed on x1")
+      "branch: x1 with the recorded (pre-step) memory (Dex-Supermimic) or with the next memory recursed on x1 (--task "
+      f"{DEXGO_TASK}: always next, DexGoLearner's, whatever this says)")
     a("--holdout_every", type=int, default=50)
     a("--log_every", type=int, default=50)
     a("--ckpt_every", type=int, default=500)
@@ -230,12 +248,14 @@ def parse(argv=None):
     args = p.parse_args(argv)
     unset = object()  # argparse leaves a name already in the namespace alone unless the command line sets it
     given = {k for k, v in vars(p.parse_args(argv, argparse.Namespace(**dict.fromkeys(vars(args), unset)))).items() if v is not unset}
-    if args.task == PEN_TASK:  # the pen's default recipe is the faithful pen preset, not the cube's
+    if args.task in TASK_PRESETS:  # the pen's default recipe is the faithful pen preset, not the cube's; DexGO's its own
         if "preset" not in given:
-            args.preset = "pen_dexsupermimic"
-        elif PRESETS[args.preset].get("task") != PEN_TASK:
-            p.error(f"--preset {args.preset} is a reorientation preset, not for --task {PEN_TASK}; "
-                    f"pen presets: {', '.join(n for n in sorted(PRESETS) if PRESETS[n].get('task') == PEN_TASK)}")  # fmt: skip
+            args.preset = TASK_PRESETS[args.task]
+        elif PRESETS[args.preset].get("task") != args.task:
+            kind = {None: "reorientation", PEN_TASK: "pen-spin", DEXGO_TASK: "DexGO"}[PRESETS[args.preset].get("task")]
+            name = "pen" if args.task == PEN_TASK else args.task
+            p.error(f"--preset {args.preset} is a {kind} preset, not for --task {args.task}; "
+                    f"{name} presets: {', '.join(n for n in sorted(PRESETS) if PRESETS[n].get('task') == args.task)}")  # fmt: skip
     for k, v in PRESETS[args.preset].items():  # a preset sets what the command line left out
         if k not in given:
             setattr(args, k, v)
@@ -245,7 +265,23 @@ def parse(argv=None):
 
 def _check_task_options(p: argparse.ArgumentParser, args, given: set) -> None:
     """Options of another task are errors, not ignored: the reorient-only ones (REORIENT_ONLY, the cube's observation
-    outliers) for the pen, the pen's presets and options for the reorient tasks."""
+    outliers) for the pen and DexGO, the pen's presets and options for the reorient tasks and DexGO, DexGO's for the
+    others."""
+    if args.task == DEXGO_TASK:
+        bad = [f"--{k}" for k, v in REORIENT_ONLY.items() if getattr(args, k) != v]
+        bad += ["--imag_obs_noise no_outliers"] if args.imag_obs_noise == "no_outliers" else []
+        bad += ["--recipe"] if "recipe" in given else []
+        bad += ["--imag_vel_noise_4x"] if args.imag_vel_noise_4x else []
+        if bad:
+            p.error(f"{', '.join(bad)}: reorientation or pen-spin options, not for --task {DEXGO_TASK}")
+        if args.num_objects < 0:
+            p.error("--num_objects must be >= 0 (0: every training object with grasps)")
+        return
+    bad = [f"--preset {args.preset}"] if PRESETS[args.preset].get("task") == DEXGO_TASK else []
+    bad += [f"--{k}" for k in ("grasp_library", "num_objects") if k in given]
+    bad += ["--init_parts curriculum"] if "curriculum" in args.init_parts.split(",") else []
+    if bad:
+        p.error(f"{', '.join(bad)}: DexGO options, for --task {DEXGO_TASK} only")
     if args.task == PEN_TASK:
         bad = [f"--{k}" for k, v in REORIENT_ONLY.items() if getattr(args, k) != v]
         bad += ["--imag_obs_noise no_outliers"] if args.imag_obs_noise == "no_outliers" else []
@@ -331,6 +367,75 @@ def pen_fields(env) -> dict:
     return {k: v for k, v in env.replay_fields().items() if k != "push"}
 
 
+def sanitize_record(rec: dict) -> dict:
+    """DexGO: the record as the replay holds it. A world that broke during the step can leave non-finite values in its
+    row (the environment marks it invalid); the learner's masks multiply, so one NaN in a masked step would still
+    poison an update (and the hold-out loss, the normalizers). Every row with a non-finite float is made invalid and
+    finite: a non-finite x becomes the learner's placeholder state (at rest, identity rotations), a non-finite x1 the
+    (finite) x, any other non-finite value 0; the flags and the other rows stay. Returns rec itself when every value is
+    finite, else a new dict with new arrays for the fields it changed (the caller's arrays are never written)."""
+    from .dexgo.learner import PLACEHOLDER_STATE
+
+    n = len(rec["valid"])
+    finite = {k: np.isfinite(v).reshape(n, -1).all(-1) for k, v in rec.items() if v.dtype.kind == "f"}
+    ok = np.logical_and.reduce(list(finite.values()))
+    if ok.all():
+        return rec
+    out = dict(rec, valid=rec["valid"] & ok)
+    for k in ("x", "x1", *(k for k in finite if k not in ("x", "x1"))):
+        bad = ~finite[k]
+        if not bad.any():
+            continue
+        v = rec[k].copy()
+        if k == "x":
+            v[bad] = PLACEHOLDER_STATE
+        elif k == "x1":
+            v[bad] = out["x"][bad]
+        else:
+            v[bad] = np.nan_to_num(v[bad], nan=0.0, posinf=0.0, neginf=0.0)
+        out[k] = v
+    return out
+
+
+def valid_rows(rec: dict, rows: np.ndarray) -> np.ndarray:
+    """DexGO: the rows among ``rows`` (the training worlds) whose record is valid: the normalizers' input (a broken
+    world's row is left out; skipping the whole batch for it would starve them)."""
+    return rows[rec["valid"][rows]]
+
+
+def restore_curriculum(env, tree: dict) -> None:
+    """--init_parts curriculum (DexGO): the environment's curriculum continues from a checkpoint's (load_tree's dict;
+    the state_dict in its meta, _save_dexgo's). The episodes already running keep the tasks they were drawn with."""
+    state = tree.get("meta", {}).get("curriculum")
+    if state is None:
+        raise ValueError("the checkpoint's meta holds no curriculum state (not a DexGO checkpoint)")
+    env.curriculum.load_state_dict(state)
+
+
+def dexgo_env(args):
+    """DexGO's training environment: the training objects that have grasps in --grasp_library's train split (loaded
+    identity-checked against them), the first --num_objects of them (0: all), in DexGoTaskEnv's train mode (its wrist
+    action in the wrist frame, plan Call 1)."""
+    from .dexgo.grasps import load_library
+    from .dexgo.objects import train_objects
+    from .dexgo.sim import DexGoTaskEnv
+
+    path = os.path.join(args.grasp_library, "train")
+    candidates = train_objects()
+    library = load_library(path, candidates)
+    objects = [o for o in candidates if library.get(o.oid)]
+    if not objects or len(objects) < args.num_objects:
+        raise ValueError(f"{path}: {len(objects)} training objects with grasps, {args.num_objects or 'at least 1'} needed")
+    objects = objects[: args.num_objects or None]
+    env = DexGoTaskEnv(args.num_envs, objects, {o.oid: library[o.oid] for o in objects}, seed=args.seed,
+                       nthread=args.sim_threads)  # fmt: skip
+    if env.env.action_frame != "wrist":
+        raise RuntimeError("DexGO trains with the wrist action in the wrist frame (plan Call 1)")
+    print(f"[dex] {DEXGO_TASK}: {len(objects)} objects, {sum(len(library[o.oid]) for o in objects)} grasps from {path}",
+          flush=True)  # fmt: skip
+    return env
+
+
 def apply_precision(args, L, *actors) -> None:
     """--precision mixed: the actors' and the termination head's MLPs compute in fp32 (cdt None), the world model's and
     the critic's follow the global bf16. ``actors``: the other actor instances the run holds (--pi_ema's average, the
@@ -362,13 +467,17 @@ def main(argv=None):
 
     from .sim import DexEnv
 
-    pen = args.task == PEN_TASK
+    pen, dexgo = args.task == PEN_TASK, args.task == DEXGO_TASK
     max_common = args.warmup_steps + int(args.iterations / args.utd)
     if pen:
         from .pen.learner import PenLearner
         from .pen.sim import PenEnv
 
         env = PenEnv(args.num_envs, seed=args.seed, recipe=args.recipe, nthread=args.sim_threads)
+    elif dexgo:
+        from .dexgo.learner import DexGoLearner
+
+        env = dexgo_env(args)
     else:
         env = DexEnv(args.num_envs, seed=args.seed, max_common_steps=max_common, nthread=args.sim_threads, exact_com=args.exact_com, stagger_starts=args.stagger_starts,
                      release_layout=args.release_layout, task=args.task)  # fmt: skip
@@ -381,6 +490,8 @@ def main(argv=None):
                       **({"critic_hidden": (512, 256, 128)} if args.release_layout else {}))  # fmt: skip
     if pen:
         L = PenLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, ref=env.ref)
+    elif dexgo:  # the head's true branch always on the next memory (L.cfg.head_true_memory), whatever the flag says
+        L = DexGoLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
     else:
         L = Learner(env.task, env.xi.shape[1], lcfg, seed=args.seed)
     apply_precision(args, L)  # --precision mixed puts every actor and the termination head in fp32: new actor copies must go through it
@@ -388,16 +499,20 @@ def main(argv=None):
         tree = load_tree(args.init_from)
         mods = {"pi": L.actor, "wm": L.wm, "fail": L.fail, "critic": L.critic}
         for part in args.init_parts.split(","):
-            mods[part].update(unflat(tree[part]))
+            if part == "curriculum":  # DexGO only (parse)
+                restore_curriculum(env, tree)
+            else:
+                mods[part].update(unflat(tree[part]))
         print(f"[dex] {args.init_parts} from {args.init_from}", flush=True)
     L.freeze_head = args.freeze_head  # read when the compiled updates are traced (first call), after this point
     if args.freeze_head and not (args.init_from and "fail" in args.init_parts.split(",")):
         print("[dex] warning: --freeze_head without --init_from ... fail freezes a randomly initialized head", flush=True)
-    rfields = pen_fields(env) if pen else fields(args.num_envs, env.task.num_contacts)
+    # DexGO: its environment's record (per-step context xi, memory, observation and force pulse)
+    rfields = pen_fields(env) if pen else env.replay_fields() if dexgo else fields(args.num_envs, env.task.num_contacts)
     buf = DexReplay(args.buffer_steps, args.num_envs, rfields, seed=args.seed)
     rng = np.random.default_rng(args.seed + 1)
     hold_rng = np.random.default_rng(args.seed + 2)  # the logged hold-out loss's draws, apart from training's
-    xi_np, bias_np = env.xi, env.bias
+    xi_np, bias_np = env.xi, None if dexgo else env.bias  # DexGO's windows and starts carry their own steps' xi
     rows = buf.train_envs  # held-out worlds never feed training statistics
     xi_train = mx.array(xi_np[rows])
     norm_keys = ("x", "x1", "u", "m", "aux", "action", "c", "contact")
@@ -408,6 +523,10 @@ def main(argv=None):
         norm_keys = ("x", "x1", "u", "m", "action", "c", "wrench", "tau")
         wm_keys = ["x", "x1", "u", "c", "action", "m", "contact", "terminated", "wrench", "tau"]
         start_keys = ["x", "m", "hist", "wrench"]
+    elif dexgo:  # DexGoLearner.update_norms, its windows and starts: the record's force pulse and per-step context
+        norm_keys = ("x", "x1", "u", "m", "action", "contact", "pulse", "xi")
+        wm_keys = ["x", "x1", "u", "action", "m", "contact", "terminated", "pulse", "xi"]
+        start_keys = ["x", "m", "hist", "xi"]
 
     def _norms(*a):
         """The world model's and the termination head's normalizers, from the training worlds' real transitions as
@@ -418,7 +537,8 @@ def main(argv=None):
     _norms_update = mx.compile(_norms, inputs=[L.wm.state, L.fail.state], outputs=[L.wm.state, L.fail.state])
     # --overlap: the collection's actor, a snapshot of the learner's (parameters and input normalizer) taken before
     # each learner job; its normalizer takes the collection's observations and is handed back after the job
-    ACT = Actor(L.actor.norm.mean.shape[0], NJ) if args.overlap else None
+    obs_dim, act_dim = L.actor.norm.mean.shape[0], L.actor.net.layers[-1].weight.shape[0]  # the actor copies' sizes
+    ACT = Actor(obs_dim, act_dim) if args.overlap else None
     if ACT is not None:
         apply_precision(args, L, ACT)
     act_snap = mx.compile(lambda o: ACT(o), inputs=[ACT.state], outputs=[]) if args.overlap else None
@@ -441,14 +561,25 @@ def main(argv=None):
                     mx.eval(eps[0])
                 a = mx.clip(a + noise * noise_mult * eps[0], -1.0, 1.0)
             rec, info_ = env.step(a)
+            if dexgo:  # a broken world's row reaches the replay finite (and invalid)
+                rec = sanitize_record(rec)
             buf.add(rec)
-            ok = mx.array(bool(rec["valid"][rows].all()))
-            norm_in = (*(mx.array(rec[k][rows]) for k in norm_keys), xi_train, ok)
-            if deferred is None:
+            if dexgo:  # the valid training rows (their own xi), every step that has one
+                v = valid_rows(rec, rows)
+                norm_in = (*(mx.array(rec[k][v]) for k in norm_keys), mx.array(True)) if len(v) else None
+            else:
+                ok = mx.array(bool(rec["valid"][rows].all()))
+                norm_in = (*(mx.array(rec[k][rows]) for k in norm_keys), xi_train, ok)
+            if norm_in is None:
+                pass
+            elif deferred is None:
                 mx.eval(_norms_update(*norm_in), L.wm.state, L.fail.state)
             else:
                 deferred.append(norm_in)
-            stats["reward"].append(info_["reward"])
+            if not dexgo or math.isfinite(info_["reward"]):  # DexGO's is NaN when no world was valid
+                stats["reward"].append(info_["reward"])
+            if dexgo:
+                stats["goals"].append(info_["goals"]), stats["unstable"].append(info_["unstable"])
             if info_["ended"]:
                 stats["ep_goals"].extend(info_["episode_goals"].tolist()), stats["ep_len"].extend(info_["episode_len"].tolist())
                 stats["drops"].extend(info_["drops"].tolist())
@@ -456,9 +587,10 @@ def main(argv=None):
 
     def to_mx(w: dict) -> dict:
         out = {k: mx.array(v) for k, v in w.items() if k != "env"}
-        out["xi"] = mx.array(xi_np[w["env"]])
-        if "hist" in out:
-            out["bias"] = mx.array(bias_np[w["env"]])
+        if not dexgo:  # DexGO: the record's xi (the context in force at each step), no bias
+            out["xi"] = mx.array(xi_np[w["env"]])
+            if "hist" in out:
+                out["bias"] = mx.array(bias_np[w["env"]])
         out.update({k: out[k].astype(mx.float32) for k in ("terminated",) if k in out})
         return out
 
@@ -472,8 +604,9 @@ def main(argv=None):
         return w
 
     def push_scale_now() -> float:
-        """Imagination's push scale: the cube's push curriculum now (the pen has no imagined pushes)."""
-        return 0.0 if pen else env.events.linear_progress(env.step_counter) * env.events.curriculum.adaptive.scale
+        """Imagination's push scale: the cube's push curriculum now (the pen has no imagined pushes; DexGO's force
+        pulses are the simulator's distribution, DexGoLearner's)."""
+        return 0.0 if pen or dexgo else env.events.linear_progress(env.step_counter) * env.events.curriculum.adaptive.scale
 
     def learner_inputs(i: int) -> dict:
         """--overlap: iteration i's world-model batches and policy starts, materialized (MLX streams are per thread)."""
@@ -489,7 +622,7 @@ def main(argv=None):
     mx.eval(L.state)  # --overlap: the learner thread cannot evaluate arrays left lazy on this thread's stream
     EMA = None  # --pi_ema: the averaged actor (its input normalizer follows the live one's)
     if args.pi_ema > 0:
-        EMA = Actor(L.actor.norm.mean.shape[0], NJ)
+        EMA = Actor(obs_dim, act_dim)
         apply_precision(args, L, EMA)
         EMA.update(L.actor.parameters())
         mx.eval(EMA.parameters())
@@ -501,9 +634,9 @@ def main(argv=None):
         mx.eval(EMA.parameters())
 
     LEARNER = LearnerThread(args.seed + 101) if args.overlap else None
-    stats = {"reward": [], "ep_goals": [], "ep_len": [], "drops": []}
+    stats = {"reward": [], "ep_goals": [], "ep_len": [], "drops": [], "goals": [], "unstable": []}  # the last two: DexGO
     t_start = time.time()
-    log_step = env.step_counter  # the pen's rates per world-minute: the collection since the last line (+ the warm-up)
+    log_step = env.step_counter  # the pen's and DexGO's rates per world-minute: the collection since the last line (+ the warm-up)
     collect(max(args.warmup_steps, args.wm_window), args.action_noise, stats)
     log_path = os.path.join(args.log_dir, "train_log.csv")
     log_f = open(log_path, "w")
@@ -511,11 +644,15 @@ def main(argv=None):
             "ep_goals", "ep_len", "drop_frac", "curr_adaptive", "lr", "it_per_s", "ms_collect", "ms_wm", "ms_pi"]  # fmt: skip
     if pen:  # clips completed and drops per world-minute of the collection since the last line; the curriculum level
         cols[10:14] = ["clips_per_world_min", "drops_per_world_min", "ep_len", "curriculum"]
+    elif dexgo:  # goals reached and drops per world-minute of the collection since the last line, the ended episodes'
+        # mean length, the curriculum's learned tasks; and the worlds that broke (unstable) since the last line
+        cols[10:14] = ["goals_per_world_min", "drops_per_world_min", "ep_len", "tasks_learned"]
+        cols.append("unstable")
     log_f.write(",".join(cols) + "\n")
     tm = {"collect": 0.0, "wm": 0.0, "pi": 0.0}
     acc, it_t0, last, eval_s = 0.0, time.time(), {}, [0.0]
     eval_csv = os.path.join(args.log_dir, "eval.csv")
-    if not os.path.exists(eval_csv):
+    if not dexgo and not os.path.exists(eval_csv):  # DexGO's checkpoints are evaluated after the run (spec ruling 5)
         open(eval_csv, "w").write(PEN_EVAL_COLS if pen else "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed,goals_per_world_minute,drops_per_world_minute,angle_rad_mean\n")
     for it in range(args.iterations):
         lr = cosine_lr(it, args.lr, args.lr_decay_iters, args.lr_final_ratio)
@@ -612,28 +749,42 @@ def main(argv=None):
                 wmin = max((env.step_counter - log_step) * args.num_envs * env.task.dt / 60, 1e-9)  # 0 steps: utd > 1
                 outcome = [float(np.sum(ep)) / wmin, float(np.sum(stats["drops"])) / wmin,
                            float(np.mean(stats["ep_len"])) if ep else np.nan, float(env.level)]  # fmt: skip
+            elif dexgo:  # goals as they are reached (episodes run 600 steps, chaining goals)
+                wmin = max((env.step_counter - log_step) * args.num_envs * env.task.dt / 60, 1e-9)
+                cur = env.curriculum.summary()
+                outcome = [float(np.sum(stats["goals"])) / wmin, float(np.sum(stats["drops"])) / wmin,
+                           float(np.mean(stats["ep_len"])) if stats["ep_len"] else np.nan, float(len(cur["learned"]))]  # fmt: skip
             else:
                 outcome = [float(np.mean(ep)) if ep else np.nan, float(np.mean(stats["ep_len"])) if ep else np.nan,
                            float(np.mean(stats["drops"])) if ep else np.nan, env.events.curriculum.adaptive.level]  # fmt: skip
             log_step = env.step_counter
+            ms = [1000 * tm[k_] / k for k_ in ("collect", "wm", "pi")]
             row = [it + 1, wall / 3600, env.step_counter * args.num_envs, wm_loss, float(fail_loss), hold,
                    float(last.get("pi_loss", np.nan)), float(last.get("v_loss", np.nan)), float(last.get("surv", np.nan)),
-                   float(np.mean(stats["reward"])) if stats["reward"] else np.nan, *outcome, lr, ips] + [1000 * tm[k_] / k for k_ in ("collect", "wm", "pi")]  # fmt: skip
+                   float(np.mean(stats["reward"])) if stats["reward"] else np.nan, *outcome, lr, ips] + ms  # fmt: skip
+            if dexgo:
+                row.append(int(np.sum(stats["unstable"])))
             log_f.write(",".join(f"{v:.6g}" if isinstance(v, float) else str(v) for v in row) + "\n")
             log_f.flush()
             if pen:
                 res_s = f"clips {row[10]:.2f} drops {row[11]:.2f} /world-min"
+            elif dexgo:
+                res_s = (f"goals {row[10]:.2f} drops {row[11]:.2f} /world-min, tasks {len(cur['learned'])} learned "
+                         f"{len(cur['unlocked'])} unlocked, unstable {row[-1]}")  # fmt: skip
             else:
                 res_s = f"goals/ep {row[10]:.2f} drop {row[12]:.2f}"
             print(f"it {it + 1:5d} {wall / 60:6.1f} min | wm {wm_loss:.4f} (hold-out {hold:.4f}) fail {float(fail_loss):.4f} | pi "
                   f"{float(last.get('pi_loss', np.nan)):.3f} surv {float(last.get('surv', np.nan)):.3f} | {res_s} "
-                  f"| {ips:.2f} it/s, ms collect {row[-3]:.0f} wm {row[-2]:.0f} pi {row[-1]:.0f}", flush=True)  # fmt: skip
+                  f"| {ips:.2f} it/s, ms collect {ms[0]:.0f} wm {ms[1]:.0f} pi {ms[2]:.0f}", flush=True)  # fmt: skip
             stats = {k_: [] for k_ in stats}
             tm = {k_: 0.0 for k_ in tm}
         out_of_time = (args.max_hours is not None and wall >= args.max_hours * 3600) or it + 1 == args.stop_after
         if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or out_of_time:
             t = time.time()
-            save_checkpoint(args, L, env, it + 1, wall, eval_csv, EMA)
+            if dexgo:
+                _save_dexgo(args, L, env, it + 1, wall, EMA)
+            else:
+                save_checkpoint(args, L, env, it + 1, wall, eval_csv, EMA)
             eval_s[0] += time.time() - t
         if out_of_time:
             print(f"stopping at it {it + 1} (--max_hours {args.max_hours}, --stop_after {args.stop_after})", flush=True)
@@ -716,6 +867,38 @@ def save_checkpoint(args, L: Learner, env, it: int, wall: float, eval_csv: str, 
               f"per world-minute", flush=True)  # fmt: skip
     if not args.keep_all_ckpts:
         prune_checkpoints(args.log_dir, strict_best=False)  # the best by goals, not the one with the fewest drops
+
+
+DEXGO_CKPT_COLS = "iteration,train_wall_h,saved_at,sim_steps,tasks_unlocked,tasks_learned,widths\n"
+
+
+def _save_dexgo(args, L, env, it: int, wall: float, ema=None) -> None:
+    """A DexGO checkpoint (spec ruling 5: checkpoints are evaluated after the run, supermimic_mlx.dex.dexgo.evaluate,
+    and the headline is the training wall time of the first that meets the targets): ckpt_NNNNNN with the actor (the
+    averaged one with --pi_ema) and last.* with the full learner state (+ the live actor as pi_live), both with the
+    meta {iteration, wall_time (training seconds: checkpoint writes excluded), sim_steps (all worlds), saved_at, args,
+    curriculum (its state_dict: --init_parts curriculum restores it)}; a row of checkpoints.csv (the curriculum's
+    unlocked and learned task counts and each task's width). No evaluation, no pruning."""
+    pi = ema if ema is not None else L.actor
+    cur = env.curriculum
+    meta = {"iteration": it, "wall_time": wall, "sim_steps": env.step_counter * args.num_envs,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "args": vars(args), "curriculum": cur.state_dict()}  # fmt: skip
+    save_tree(os.path.join(args.log_dir, f"ckpt_{it:06d}"), {"pi": flat(pi.parameters()), "meta": meta})
+    state = {"pi": flat(pi.parameters()), "wm": flat(L.wm.parameters()), "fail": flat(L.fail.parameters()), "critic": flat(L.critic.parameters())}
+    if ema is not None:
+        state["pi_live"] = flat(L.actor.parameters())
+    save_tree(os.path.join(args.log_dir, "last"), state | {"meta": meta})
+    s = cur.summary()
+    path = os.path.join(args.log_dir, "checkpoints.csv")
+    new_file = not os.path.exists(path)
+    with open(path, "a") as f:
+        if new_file:
+            f.write(DEXGO_CKPT_COLS)
+        widths = " ".join(f"{t}:{w:g}" for t, w in s["widths"].items())
+        f.write(f"{it},{wall / 3600:.6f},{meta['saved_at']},{meta['sim_steps']},{len(s['unlocked'])},{len(s['learned'])},"
+                f"{widths}\n")  # fmt: skip
+    print(f"[ckpt] it {it}: {wall / 3600:.3f} h of training, {len(s['unlocked'])} tasks unlocked, {len(s['learned'])} "
+          f"learned", flush=True)  # fmt: skip
 
 
 # eval.csv of the pen: the humanoid layout's columns (norm_return = clips completed per world-minute, n_failed =
