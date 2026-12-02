@@ -704,3 +704,25 @@ trajectory, and a crash may not recur at the same iteration. A kept state cannot
 would cut the run's logs back to its iteration.
 
 Replay from 4.99 h, control vs per-start action-gradient clip 3 (ruling P3-k): policy collapses 3 (iterations 10,201-12,530) vs 0; sim_reward 0.066 vs 0.093; goals per world-minute 0.60 vs 2.26; G width 2.0 vs 0.7; tasks unlocked at ~7 h 8 vs 11. The `dexgo_macmimic` preset now carries `act_grad_clip=3.0`.
+
+#### Phase 3 result at 24 h (2026-12-02)
+
+Run `logs/dexgo/p3c_s0`: elliptic cone, `--act_grad_clip 3` from 4.99 h (the first 4.99 h are `p3i_s0`'s, unclipped),
+one seed, mostly solo (screening evaluations every 3,000 iterations ran beside it). All 15 tasks learned by 17 h (every
+width 0.5). Full evaluation of the 24-hour checkpoint (`ckpt_046383`, `--goals 16`: 46 test objects x 7 types x 16
+goals, 5,152 episodes, 968 s):
+
+| success % | TL | RL | RTL | same-type | GL | TGL | RGL | type change | RTGL |
+|---|---|---|---|---|---|---|---|---|---|
+| ours, default | 86.3 | 73.4 | 75.5 | **78.4** | 66.8 | 64.5 | 70.2 | **67.2** | **64.4** |
+| ours, relaxed | 87.8 | 74.0 | 77.2 | 79.7 | 67.4 | 64.8 | 71.5 | 67.9 | 65.6 |
+| paper, default | | | | 92.1 | | | | 67.8 | 60.5 |
+| target (90 % of paper) | | | | 82.9 | | | | 61.0 | 54.5 |
+
+Type change matches the paper (67.2 vs 67.8) and the full task beats it (64.4 vs 60.5); same-type misses its target by
+4.5 points (paper 92.1). Drops end 24.8 % of episodes (TL 11.8 %, RL / RTL ~22 %, the grasp-change types 25-31 %), the
+main failure. Training objects score 81.1 / 74.7 / 69.3 (a small generalization gap). The 4-goal evaluations of
+36000 / 39000 / 42000 / 46383 gave same-type 76.8 / 78.8 / 74.6 / 79.5. **The targets are not met within the 24-hour
+budget, so there is no headline time yet.** Next (ruling P3-l): the run continues to 30 h (beyond the budget, reported
+separately); then one change at a time aimed at drops, first the grasp library regenerated under the elliptic cone
+(every episode now starts ~0.26 cm / 2.5 deg off its stored grasp, settled under the pyramidal cone).
