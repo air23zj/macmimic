@@ -702,3 +702,5 @@ The replay restores the learner, the optimizers and the curriculum. It does not 
 streams or the running episodes; a warm-up refills the buffer with the restored policy. So a replay is not the original
 trajectory, and a crash may not recur at the same iteration. A kept state cannot be resumed in place, because that
 would cut the run's logs back to its iteration.
+
+Replay from 4.99 h, control vs per-start action-gradient clip 3 (ruling P3-k): policy collapses 3 (iterations 10,201-12,530) vs 0; sim_reward 0.066 vs 0.093; goals per world-minute 0.60 vs 2.26; G width 2.0 vs 0.7; tasks unlocked at ~7 h 8 vs 11. The `dexgo_macmimic` preset now carries `act_grad_clip=3.0`.

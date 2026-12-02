@@ -113,8 +113,13 @@ PRESETS["pen_macmimic12k"] = dict(PRESETS["pen_macmimic"], iterations=12000, pi_
 # ~1.5 cm per axis per step, the per-step chance of E_t < 1 falls ~18x against noise 0, and 5 consecutive steps at
 # widths <= 1.4 become all but impossible (tasks would stall near width 2; combinations never unlock); 0.1 keeps ~80 %
 # of the noise-free per-step pass rate at width 1. The termination head's true branch always takes the next memory there
-# (DexGoLearner sets head_true_memory="next" whatever --head_true_memory says; the preset's value already is "next")
-PRESETS["dexgo_macmimic"] = dict(PRESETS["pen_macmimic"], task=DEXGO_TASK, action_noise=0.1)
+# (DexGoLearner sets head_true_memory="next" whatever --head_true_memory says; the preset's value already is "next").
+# Per-start action-gradient clip 3 (ruling P3-k): unclipped, 1-2 of 2,048 imagined starts (fast object spin / in-hand
+# slip, their gradient exploding back through the world model ~0.15-0.2 decades per step) set each batch's direction
+# (pairwise cosine 0.12) and runs of such steps at the constant actor step crashed the policy (5 collapses in
+# 7,000-12,530 iterations); clipped, batches agree (cosine 0.99) and a replay from 4.99 h had 0 collapses, 3.8x the
+# completed goals and learned grasp change
+PRESETS["dexgo_macmimic"] = dict(PRESETS["pen_macmimic"], task=DEXGO_TASK, action_noise=0.1, act_grad_clip=3.0)
 # each task's preset when --task is given without --preset
 TASK_PRESETS = {PEN_TASK: "pen_dexsupermimic", DEXGO_TASK: "dexgo_macmimic"}
 

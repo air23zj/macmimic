@@ -172,14 +172,15 @@ def test_reorient_presets_unchanged():
 def test_dexgo_preset_is_pen_macmimic_for_dexgo():
     """dexgo_macmimic starts as pen_macmimic's recipe on DexGO's task (Phase 3 tunes it), with collection noise 0.1
     (ruling C1-a)."""
-    assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | {"task": "dexgo", "action_noise": 0.1}
+    assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | {"task": "dexgo", "action_noise": 0.1, "act_grad_clip": 3.0}
     a, b = parse(["--preset", "dexgo_macmimic"]), parse(["--preset", "pen_macmimic"])
     for k, v in PRESETS["pen_macmimic"].items():
-        if k not in ("task", "action_noise"):
+        if k not in ("task", "action_noise", "act_grad_clip"):
             assert getattr(a, k) == v, k
-    same = {"preset": None, "task": None, "action_noise": None}
+    same = {"preset": None, "task": None, "action_noise": None, "act_grad_clip": None}
     assert vars(a) | same == vars(b) | same
     assert a.task == "dexgo" and a.head_true_memory == "next"
+    assert a.act_grad_clip == 3.0 and b.act_grad_clip == 0.0
 
 
 def test_dexgo_task_alone_resolves_to_its_preset():
