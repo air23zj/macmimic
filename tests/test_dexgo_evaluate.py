@@ -210,12 +210,12 @@ def test_table1_layout():
     assert sure["meets_target"]["all"]
 
 
-def _checkpoint(run, it: int, wall, seed: int) -> None:
-    """A random-actor checkpoint; wall None leaves wall_time out of its meta."""
+def _checkpoint(run, it: int, wall, seed: int, **args) -> None:
+    """A random-actor checkpoint; wall None leaves wall_time out of its meta; args: more of the meta's run args."""
     mx.random.seed(seed)
     actor = Actor(141, 26)
     meta = {"iteration": it, "wall_time": wall, "sim_steps": 64 * it, "saved_at": "2026-11-30 12:00:00",
-            "args": {"task": "dexgo"}}  # fmt: skip
+            "args": {"task": "dexgo", **args}}  # fmt: skip
     if wall is None:
         del meta["wall_time"]
     save_tree(str(run / f"ckpt_{it:06d}"), {"pi": flat(actor.parameters()), "meta": meta})
@@ -257,6 +257,7 @@ def test_all_mode_csv(tmp_path, monkeypatch):
         t = res["test"]
         assert t["episodes"] == 14 and len(t["outcomes"]) == 14 and len(t["skipped"]) == 44 * 7
         assert set(t["types"]) == set(GO.EVAL_TYPES) and res["config"]["max_steps"] == 20
+        assert res["config"]["wrist_track"] == "snap"  # a run from before the option (ruling P3-m)
         md = (run / f"ckpt_{it:06d}_dexgo_eval.md").read_text()
         assert "| ours, default |" in md and "roll difference" in md and "U(1, 10)" in md
     text = (run / "dexgo_eval.csv").read_text()
@@ -299,3 +300,26 @@ def test_ckpt_mode_wall_time_and_defaults(tmp_path, monkeypatch):
     with pytest.raises(_Stop):
         EV.main(["--ckpt", str(tmp_path / "ckpt_000004"), "--train_goals", "0"])
     assert calls[-1]["train_goals"] == 0
+
+
+def test_ckpt_mode_uses_the_runs_wrist_track(tmp_path, monkeypatch):
+    """Ruling P3-m: the evaluation simulates the wrist tracking the checkpoint's run trained with (its meta's args),
+    snap for a run from before the option; --wrist_track overrides it."""
+    calls = []
+
+    def stub(*a, **k):
+        calls.append(k)
+        raise _Stop
+
+    monkeypatch.setattr(EV, "evaluate_dexgo", stub)
+    _checkpoint(tmp_path, 1, 60.0, 0)
+    _checkpoint(tmp_path, 2, 60.0, 0, wrist_track="ramp")
+    for argv, want in ((["--ckpt", str(tmp_path / "ckpt_000001")], "snap"),
+                       (["--ckpt", str(tmp_path / "ckpt_000002")], "ramp"),
+                       (["--ckpt", str(tmp_path / "ckpt_000002"), "--wrist_track", "soft"], "soft"),
+                       (["--ckpt", str(tmp_path / "ckpt_000001"), "--wrist_track", "ramp"], "ramp")):  # fmt: skip
+        with pytest.raises(_Stop):
+            EV.main(argv)
+        assert calls[-1]["wrist_track"] == want, argv
+    with pytest.raises(SystemExit):
+        EV.main(["--ckpt", str(tmp_path / "ckpt_000001"), "--wrist_track", "pd"])

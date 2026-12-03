@@ -246,6 +246,18 @@ def test_goal_kernel_wide_changes_only_the_reward():
             S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1, goal_kernel_wide=bad)
 
 
+def test_wrist_track_reaches_the_env():
+    """Ruling P3-m: DexGoTaskEnv hands wrist_track to its DexGoEnv (snap by default), in both modes; an unknown one is
+    an error."""
+    assert _env(1).wrist_track == _env(1).env.wrist_track == "snap"
+    for track in E.WRIST_TRACKS:
+        for mode in S.MODES:
+            env = _env(1, mode=mode, wrist_track=track)
+            assert env.wrist_track == env.env.wrist_track == track
+    with pytest.raises(ValueError, match="wrist_track"):
+        _env(1, wrist_track="pd")
+
+
 def test_goal_chain(monkeypatch):
     """With pinned objects and goals set to the current state at sigma 10, the goal is reached after exactly 5 steps
     and chains: the next goal starts from the old target with G0 = the old G*, its task is unlocked and feasible from

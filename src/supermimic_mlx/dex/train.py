@@ -27,7 +27,9 @@ Presets:
       python -m supermimic_mlx.dex.train --task dexgo --log_dir logs/dexgo/run --max_hours 24 \\
           --init_from logs/dexgo/run --init_parts all
   --goal_kernel_wide W (off by default) adds a wide goal kernel to the paper's in the simulator's and imagination's
-  reward (ruling P3-h, a deviation from the paper); a resumed run may switch it on or change it.
+  reward (ruling P3-h, a deviation from the paper); a resumed run may switch it on or change it. --wrist_track
+  {snap,ramp,soft} sets how the wrist follows its commanded step within a control step (ruling P3-m; the preset's
+  default is its own, snap is the earlier near-rigid weld); a resumed run keeps its checkpoint's unless it is given.
   Ruling P3-i: train_log.csv's last columns are the logged iteration's policy-update diagnostics (DexGoLearner's
   PI_DIAGNOSTICS) and the tasks whose curriculum level changed since the previous line; --keep_full_states keeps the
   full state at every checkpoint (state_NNNNNN.*), and a replay resumes from one into a new directory:
@@ -55,6 +57,7 @@ from ..checkpoint import load_tree, prune_checkpoints, save_tree
 from ..optim import flat, unflat
 from . import kinematics
 from .buffer import DexReplay
+from .dexgo.env import WRIST_TRACKS
 from .learner import AUX_DIM, MEM_DIM, Learner, LearnerCfg, cosine_lr, cube_rotations
 from .networks import Actor
 
@@ -119,7 +122,15 @@ PRESETS["pen_macmimic12k"] = dict(PRESETS["pen_macmimic"], iterations=12000, pi_
 # (pairwise cosine 0.12) and runs of such steps at the constant actor step crashed the policy (5 collapses in
 # 7,000-12,530 iterations); clipped, batches agree (cosine 0.99) and a replay from 4.99 h had 0 collapses, 3.8x the
 # completed goals and learned grasp change
-PRESETS["dexgo_macmimic"] = dict(PRESETS["pen_macmimic"], task=DEXGO_TASK, action_noise=0.1, act_grad_clip=3.0)
+# The wrist tracks its commanded step over the control period (ruling P3-m, --wrist_track ramp): the target moves
+# linearly over the 6 physics steps instead of jumping (snap: ~195-335 m/s^2 peaks in the first 8 ms, the held object
+# slipping 5-37 mm per step; 88 % of the 24 h policy's same-type failures were drops). Ramp cut the wrist's peak
+# acceleration ~5x and the in-hand slip per step ~4x on held library grasps (none dropped, snap 11 of 552), and beat
+# soft (the softer weld) on drops and success in both goal groups. The snap-trained 24 h policy, untrained on it,
+# dropped less (same-type 18.3 -> 13.7 %, grasp change 30.3 -> 20.1 %) but timed out far more (3.0 -> 27.8 %, 3.9 ->
+# 30.3 %): docs/dexgo_hillclimb.md, "Wrist tracking (ruling P3-m)". snap stays selectable (--wrist_track snap).
+PRESETS["dexgo_macmimic"] = dict(PRESETS["pen_macmimic"], task=DEXGO_TASK, action_noise=0.1, act_grad_clip=3.0,
+                                 wrist_track="ramp")  # fmt: skip
 # each task's preset when --task is given without --preset
 TASK_PRESETS = {PEN_TASK: "pen_dexsupermimic", DEXGO_TASK: "dexgo_macmimic"}
 
@@ -208,6 +219,11 @@ def parse(argv=None):
       "imagination's reward alike (ruling P3-h, a deviation from the paper: at the curriculum's narrow widths the "
       "paper's kernel leaves the analytic-gradient actor no slope away from the goal); the curriculum's success test "
       "and the evaluation are unchanged. 0: off, the paper's reward. A resumed run (--init_parts all) may change it")
+    a("--wrist_track", default="snap", choices=WRIST_TRACKS, help=f"--task {DEXGO_TASK}: how the wrist follows its "
+      "commanded target (the measured pose + 3 cm / 0.06 rad x the action) within the 50 ms control step: snap, the "
+      "stiff weld (~45 %% in the first physics step); ramp, the target moved linearly over the 6 physics steps; soft, "
+      "a weld of time constant ~ the control period (ruling P3-m, dexgo.env). The parser's default is snap, the DexGO "
+      "preset's is its own; a resumed run (--init_parts all) keeps its checkpoint's unless the flag is given")
     a("--keep_full_states", action="store_true", help=f"--task {DEXGO_TASK}: every checkpoint also keeps the full "
       "state (last.*'s content) as state_NNNNNN.* beside ckpt_NNNNNN, so a run can be replayed from any checkpoint: "
       "--init_from DIR/state_NNNNNN --init_parts all into a new --log_dir (ruling P3-i; ~24 MB each at the preset's sizes)")
@@ -295,7 +311,21 @@ def parse(argv=None):
     _check_task_options(p, args, given)
     if args.task == DEXGO_TASK:  # DexGoLearner always uses the next memory (ruling T7-c: not an error, recorded as used)
         args.head_true_memory = "next"
+        if args.init_from and args.init_parts == "all" and "wrist_track" not in given:
+            args.wrist_track = resumed_wrist_track(args.init_from, args.wrist_track)
     return args
+
+
+def resumed_wrist_track(init_from: str, default: str) -> str:
+    """A resumed DexGO run's wrist tracking when --wrist_track is not given: the checkpoint's run's (its meta's args;
+    "snap" for a run from before the option, ruling P3-m), not the preset's, so a resume never changes the simulator
+    silently. default where the checkpoint's meta cannot be read (the resume then fails on it)."""
+    try:
+        with open(checkpoint_path(init_from) + ".json") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return default
+    return (meta.get("args") or {}).get("wrist_track", "snap")
 
 
 INIT_PARTS = ("pi", "wm", "fail", "critic")  # --init_parts' learner parts; DexGO also curriculum, or all alone
@@ -335,8 +365,8 @@ def _check_task_options(p: argparse.ArgumentParser, args, given: set) -> None:
             p.error("--goal_kernel_wide must be a finite width >= 0 (0: off, the paper's reward)")
         return
     bad = [f"--preset {args.preset}"] if PRESETS[args.preset].get("task") == DEXGO_TASK else []
-    bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult", "goal_kernel_wide", "keep_full_states")
-            if k in given]  # fmt: skip
+    bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult", "goal_kernel_wide",
+                               "keep_full_states", "wrist_track") if k in given]  # fmt: skip
     bad += [f"--init_parts {q}" for q in ("curriculum", "all") if q in args.init_parts.split(",")]
     if bad:
         p.error(f"{', '.join(bad)}: DexGO options, for --task {DEXGO_TASK} only")
@@ -575,7 +605,8 @@ def episode_lengths(info: dict, dexgo: bool) -> list:
 def dexgo_env(args):
     """DexGO's training environment: the training objects that have grasps in --grasp_library's train split (loaded
     identity-checked against them), the first --num_objects of them (0: all), in DexGoTaskEnv's train mode (its wrist
-    action in the wrist frame, plan Call 1), its reward with --goal_kernel_wide's wide goal kernel."""
+    action in the wrist frame, plan Call 1), its reward with --goal_kernel_wide's wide goal kernel, its wrist tracking
+    --wrist_track's."""
     from .dexgo.grasps import load_library
     from .dexgo.objects import train_objects
     from .dexgo.sim import DexGoTaskEnv
@@ -588,11 +619,13 @@ def dexgo_env(args):
         raise ValueError(f"{path}: {len(objects)} training objects with grasps, {args.num_objects or 'at least 1'} needed")
     objects = objects[: args.num_objects or None]
     env = DexGoTaskEnv(args.num_envs, objects, {o.oid: library[o.oid] for o in objects}, seed=args.seed,
-                       nthread=args.sim_threads, goal_kernel_wide=args.goal_kernel_wide)  # fmt: skip
+                       nthread=args.sim_threads, goal_kernel_wide=args.goal_kernel_wide,
+                       wrist_track=args.wrist_track)  # fmt: skip
     if env.env.action_frame != "wrist":
         raise RuntimeError("DexGO trains with the wrist action in the wrist frame (plan Call 1)")
-    print(f"[dex] {DEXGO_TASK}: {len(objects)} objects, {sum(len(library[o.oid]) for o in objects)} grasps from {path}",
-          flush=True)  # fmt: skip
+    n = sum(len(library[o.oid]) for o in objects)
+    print(f"[dex] {DEXGO_TASK}: {len(objects)} objects, {n} grasps from {path}; wrist tracking {env.wrist_track} "
+          "(--wrist_track, ruling P3-m)", flush=True)  # fmt: skip
     return env
 
 

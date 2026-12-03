@@ -726,3 +726,134 @@ main failure. Training objects score 81.1 / 74.7 / 69.3 (a small generalization 
 budget, so there is no headline time yet.** Next (ruling P3-l): the run continues to 30 h (beyond the budget, reported
 separately); then one change at a time aimed at drops, first the grasp library regenerated under the elliptic cone
 (every episode now starts ~0.26 cm / 2.5 deg off its stored grasp, settled under the pyramidal cone).
+
+#### Wrist tracking (ruling P3-m, 2026-12-02)
+
+**Diagnosis.** The 24 h policy (`ckpt_046383`) under the evaluator's protocol, same-type goals: 88 % of the failures
+are drops, and they come from the wrist's translation step. Each control step the wrist target (the mocap body) jumps
+by up to `WRIST_POS_STEP` (3 cm, the paper's value), and the stiff weld (`scene.WRIST_WELD_SOLREF` = (2 x timestep,
+0.75)) pulls the wrist there in ~8 ms: 190-335 m/s^2 peaks, and the held object slips 5-37 mm per step. Halving the
+translation step (untrained) cut drops from 18.3 to 7.3 % and raised success by 3.7 points on 2,208 paired same-type
+episodes (46 test objects x TL / RL / RTL x 16 goals), while time-outs rose from 67 to 230.
+
+The paper keeps 3 cm / 0.06 rad per control step, "applied to the measured wrist pose", with "PD controllers".
+Controller ruling P3-m keeps the action and its scale, and changes how the wrist follows the target within the 50 ms
+control period: it tracks it over the period, like a PD wrist, instead of snapping there. **This models the paper's
+PD wrist. It is a deviation from our earlier near-rigid weld, not from the paper's action.**
+
+**Change.** `--wrist_track {snap,ramp,soft}` (DexGO only; `DexGoEnv(wrist_track=)`, `DexGoTaskEnv`,
+`evaluate_dexgo`). The target is the same under all three: the measured wrist pose moved by the action. Under ramp and
+soft the wrist may not have reached the previous target when the next step starts. The next target is still anchored
+on where the wrist is measured, which is the paper's definition, not on the previous target. So a zero action stops a
+moving wrist near where it was measured.
+- **snap**: today's behaviour, bit for bit. The target is set once and the stiff weld closes 45 % of the gap in the
+  first physics step. Checked three ways: against HEAD's `env.py` (30 steps, both action frames, randomized, bitwise),
+  by `test_snap_is_the_earlier_step_bitwise`, and end to end, where the paired same-type probe through the new code
+  reproduces the diagnosis's 2,208 outcomes and step counts exactly.
+- **ramp**: the batch steps one physics step at a time. Before physics step k of 6 the target is the previous target
+  (the mocap's pose: the last step's target, or the reset pose) moved k/6 of the way to the new one: linear in
+  position, slerp (the shorter way) in rotation. The new target itself is in force for the last physics step.
+- **soft**: the target is set once, and the wrist weld gets `env.WRIST_SOFT_SOLREF` = (0.04 s, 0.6) instead of the
+  scene's (`object_hold` keeps the stiff weld). The solref's nominal time constant is not the real tracking lag: the
+  stiff weld (16.7 ms) already ends a step at 98 %, while 50 ms ends it at 32 % (ratio 1.0) or 74 % (ratio 0.6).
+  From a grid of time constants 17-50 ms x ratios 0.5-1.0, (0.04, 0.6) is the softest that ends a full step from rest
+  at ~90 % without overshooting the target's position (rotation by at most 6 %). It is a PD wrist of natural frequency 42 rad/s, about 0.8 control periods
+  for its time constant.
+- The run's tracking goes into `args.json` and the checkpoints' meta. `dexgo.evaluate` simulates each checkpoint
+  with its run's tracking (`snap` for a run from before the option; `--wrist_track` overrides it, and the eval JSON's
+  config records it). A resumed run (`--init_parts all`) keeps its checkpoint's tracking unless the flag is given, so
+  `p3c_s0` resumes on snap and its physics does not change silently.
+
+**Measured.** All numbers are untrained (the 24 h snap policy). Free hand, a full step from rest (fractions of 3 cm /
+0.06 rad):
+
+| tracking | at the step's end (pos / rot) | peak lin. / ang. acceleration | per step, constant full action | after one step + zero actions |
+|---|---|---|---|---|
+| snap | 0.98 / 0.96 | 197 m/s^2 / 262 rad/s^2 | 0.98 / 0.97 | 0.98 |
+| ramp | 0.80 / 0.81 | 39 / 62 | 0.83 / 0.83 | 0.83 (peaks at 0.90) |
+| soft (0.04, 0.6) | 0.90 / 0.93 | 53 / 71 | 0.95 / 0.98 | 0.95 (peaks at 1.00) |
+
+Ramp's residual comes from the stiff weld trailing a moving target by ~1.25 physics steps: ~6 mm behind at a full
+step's end. In steady motion the wrist moves 2.5 cm per step instead of 2.9.
+
+Held library grasps, recorded at every physics step: 46 test objects x 4 seeded grasps (184), uniform random palm,
+0.2 s settle, then 3 control steps of one action and 2 zero steps. P1: a_p a random unit vector. P3: a_p = (+-1, +-1,
++-1). PR: a_p and a_r random unit vectors.
+
+| action | tracking | peak acc. median (m/s^2) | slip per step: mean / p90 / max (mm) | spin per step (deg) | dropped of 184 |
+|---|---|---|---|---|---|
+| P1 | snap | 189 | 2.02 / 5.44 / 42.9 | 2.64 | 2 |
+| P1 | ramp | 32 | 0.54 / 1.18 / 7.0 | 0.53 | 0 |
+| P1 | soft | 51 | 0.60 / 1.45 / 6.9 | 0.62 | 0 |
+| P3 | snap | 325 | 4.85 / 12.8 / 56.4 | 7.01 | 9 |
+| P3 | ramp | 55 | 0.92 / 2.42 / 10.3 | 0.97 | 0 |
+| P3 | soft | 88 | 1.17 / 3.03 / 16.8 | 1.35 | 0 |
+| PR | snap | 189 | 2.11 / 5.61 / 17.5 | 2.60 | 0 |
+| PR | ramp | 32 | 0.64 / 1.28 / 17.5 | 0.65 | 0 |
+| PR | soft | 51 | 0.69 / 1.52 / 32.6 | 0.70 | 0 |
+
+The 24 h policy, untrained on the new tracking, under the evaluator's protocol. Paired runs, identical specs and
+seeds, `--envs 276` (same-type) / 184 (grasp change). Success, drops and time-outs in % of episodes; unstable as counts.
+
+| goals | tracking | success | drops | time-outs | unstable | steps to success (median) |
+|---|---|---|---|---|---|---|
+| same-type (2,208) | snap | **78.6** | 18.3 | 3.0 | 2 | 92 |
+| | ramp | 58.4 | **13.7** | 27.8 | 3 | 136 |
+| | soft | 55.5 | 16.0 | 28.3 | 3 | 173 |
+| grasp change (736: GL, TGL, RGL, RTGL x 4 goals) | snap | **65.8** | 30.3 | 3.9 | 0 | 101 |
+| | ramp | 49.2 | **20.1** | 30.3 | 3 | 142 |
+| | soft | 48.5 | 23.2 | 28.1 | 1 | 196 |
+
+Per same-type type, snap / ramp / soft:
+- TL: success 86.1 / 70.4 / 66.8, drops 11.7 / 8.4 / 9.6.
+- RL: success 74.0 / 53.5 / 52.2, drops 22.3 / 16.7 / 18.5.
+- RTL: success 75.5 / 51.4 / 47.6, drops 20.9 / 15.9 / 20.0.
+
+Paired against snap, ramp turns 124 of snap's 404 same-type drops into successes and 108 into time-outs, and 453 of
+its 1,735 successes into time-outs.
+
+**Why the time-outs.** Per-step records of 184 TL / RL episodes (2 goals per pair):
+
+| | snap | soft | ramp |
+|---|---|---|---|
+| wrist speed at control-step ends, median | 1.5 cm/s | 9.7 cm/s | 41.3 cm/s |
+| policy's \|a_p\|, median | 0.16 | 0.28 | 0.69 |
+| a_p reverses between consecutive steps | 25 % | 28 % | 40 % |
+| time-outs | 6 | 45 | 48 |
+| time-outs that held the pose 5 steps and failed only stillness | 1 | 29 | 16 |
+
+The snap-trained actor controls the wrist like a deadbeat controller: it expects each step's target to be reached
+within the step. Its observation has no velocities, so it cannot see a wrist still moving at a step boundary. With a
+lagging wrist its corrections grow and reverse, a limit cycle, most strongly under ramp. Soft's time-outs are mostly the
+evaluation's stillness check (the object slower than 2 cm/s and 0.4 rad/s): a wrist correction ends a soft step still
+moving.
+
+**Simulator cost** (1,024 worlds, 6 threads, `DexGoTaskEnv` train mode with the 24 h policy + 0.1 noise, the three
+interleaved in rounds of 20 steps, 120 steps each, beside a GPC training run). Median control step, physics alone /
+the whole task step: snap 566 / 578 ms, ramp 514 / 523 ms, soft 507 / 516 ms. Ramp's six single-physics-step batch
+calls cost nothing measurable. Each tracking runs on its own trajectory, so ramp's and soft's ~10 % lower cost
+reflects their calmer contacts plus the shared machine's noise, not a cheaper step.
+
+**Choice: ramp is `dexgo_macmimic`'s default; snap stays selectable.** Ramp is the better candidate on drops in both
+groups: same-type -4.6 points against soft's -2.3, grasp change -10.2 against -7.1. It also has the lower physics
+peaks (5-6x below snap, soft 3.7x) and the smaller in-hand slip. Its time-out increase is about soft's: +24.7 vs +25.3
+points same-type, +26.4 vs +24.2 grasp change. Untrained, **neither candidate passes the "no offsetting time-out
+increase" test**: success falls 20 points same-type and 17 points on grasp change, because time-outs rise more than
+drops fall. The rise is the snap-trained actor's limit cycle (above). A run trained under ramp has to learn
+lower-gain wrist corrections and to come to rest for the stillness check; neither the reward nor the curriculum's
+success test asks for stillness. So ramp's net effect is unmeasured until a training run.
+
+`p3c_s0` and every run from before the option resume and evaluate on snap.
+
+**Tests.**
+- `test_dexgo_env.py`: snap bit for bit the earlier step; the option and the soft solref; ramp's linear moving target,
+  starting from the previous target or the reset pose, ending on snap's target.
+- `test_wrist_tracks_step` and `test_rotation_wrap`, now parametrized over the three trackings. A full step reaches
+  snap 97-98 %, ramp 80 % (residual 20 %, ~6 mm), soft 90-93 % (residual 7-10 %), with no overshoot over the next
+  three steps. Peak acceleration: snap ~195, ramp ~38, soft ~53 m/s^2. Under ramp the slerp is checked at every
+  physics step across 180 deg.
+- `test_dexgo_sim.py`: the env option reaches the environment.
+- `test_dexgo_evaluate.py`: the evaluation takes the checkpoint's tracking, or the override.
+- `test_dex_presets.py`: the option is DexGO's; the preset is ramp; a resume keeps the checkpoint's tracking.
+- `test_dexgo_train.py`: args and meta record the tracking, and a resume of a pre-option checkpoint runs snap.
+- R2-2: the cube, Hand 1 and pen record `wrist_track: snap` (the parser's default) and are otherwise unchanged.

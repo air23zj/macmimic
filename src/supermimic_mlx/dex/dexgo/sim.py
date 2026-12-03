@@ -15,7 +15,9 @@ Modes.
         episodes. Episodes are given (start_episodes) and end at default success; no curriculum, no chaining.
 randomize, obs_noise and max_steps override a mode's defaults. goal_kernel_wide W > 0 adds the wide goal kernel to the
 reward (reward.goal_kernel_np; ruling P3-h, --goal_kernel_wide: a deviation from the paper's reward, off by default);
-the success counters and the evaluation criteria do not see it.
+the success counters and the evaluation criteria do not see it. wrist_track (env.WRIST_TRACKS; ruling P3-m,
+--wrist_track) sets how the wrist follows its commanded step within a control step: snap (the default here), ramp or
+soft.
 
 One control step (step()), every world:
     1. the pre-step state x, context xi, memory and the observation the policy saw;
@@ -130,10 +132,12 @@ class DexGoTaskEnv:
 
     def __init__(self, num_envs: int, objects: list[ObjectParams], library: dict, seed: int = 0, mode: str = "train",
                  nthread: int | None = None, randomize: bool | None = None, obs_noise: bool | None = None,
-                 max_steps: int | None = None, goal_kernel_wide: float = rw.GOAL_KERNEL_WIDE_OFF):  # fmt: skip
+                 max_steps: int | None = None, goal_kernel_wide: float = rw.GOAL_KERNEL_WIDE_OFF,
+                 wrist_track: str = "snap"):  # fmt: skip
         """objects: the objects worlds may hold; library: {oid: grasps}, from grasps.load_library(path, objects) (every
         object needs grasps, else ValueError); randomize, obs_noise, max_steps: None for the mode's defaults;
-        goal_kernel_wide: the reward's wide goal kernel W (0: off, the paper's reward; reward.check_wide)."""
+        goal_kernel_wide: the reward's wide goal kernel W (0: off, the paper's reward; reward.check_wide); wrist_track:
+        how the wrist follows its target within a control step (env.WRIST_TRACKS; ruling P3-m)."""
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, not {mode!r}")
         self.goal_kernel_wide = rw.check_wide(goal_kernel_wide)
@@ -146,7 +150,9 @@ class DexGoTaskEnv:
         empty = [p.oid for i, p in enumerate(self.objects) if self.sampler.num_grasps(i) == 0]
         if empty:
             raise ValueError(f"objects without library grasps (oids): {empty}")
-        self.env = DexGoEnv(num_envs, self.objects, seed, nthread=nthread, randomize=randomize, action_frame="wrist")
+        self.env = DexGoEnv(num_envs, self.objects, seed, nthread=nthread, randomize=randomize, action_frame="wrist",
+                            wrist_track=wrist_track)  # fmt: skip
+        self.wrist_track = self.env.wrist_track
         self.task = DexGoTask(self.env.model, self.objects)
         self.curriculum = Curriculum() if self.train else None
         self.rng = np.random.default_rng([seed, 1])  # goals; the env draws its physics from its own stream

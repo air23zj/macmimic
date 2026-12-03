@@ -14,6 +14,24 @@ Both compose as quaternions, so the target never jumps where a rotation vector w
 (position-actuator targets) integrate cmd = clip(cmd + 0.0417 a_q, lo, hi) within the joint ranges, so a command at
 its limit does not wind up. Then 6 physics steps of 1/120 s.
 
+Wrist tracking (wrist_track, WRIST_TRACKS; ruling P3-m): how the wrist follows that target within the 50 ms control
+step. The target is the same under all three, anchored on the measured pose (the paper's increments "applied to the
+measured wrist pose"); the numbers are a free hand's full 3 cm step from rest (docs/dexgo_hillclimb.md, "Wrist
+tracking"):
+    "snap" (the default here; the earlier behaviour, bit for bit): the target set once, the stiff weld
+        (scene.WRIST_WELD_SOLREF) closes 45 % of the gap in the first 8 ms physics step: ~195 m/s^2 peak (~335 at
+        a_p = (1, 1, 1)), 98 % at the step's end;
+    "ramp": the target moves linearly (its rotation by slerp, the shorter way) from the previous target (the mocap's
+        pose: the last step's target, or the reset pose) to the new one over the 6 physics steps, the new one in force
+        in the last; the stiff weld trails the moving target by ~1.25 physics steps: ~38 m/s^2 peak, 80 % at the step's
+        end, 83 % per step under a constant full action;
+    "soft": the target set once, the wrist weld's solref WRIST_SOFT_SOLREF instead of the scene's (a PD wrist that
+        tracks over the control period): ~53 m/s^2 peak, 90 % at the step's end without overshooting the position, 95 %
+        per step under a constant full action.
+Under ramp and soft the wrist can still be moving when the next step starts: its target is anchored on where the wrist
+is measured then, not on the previous target, so a zero action stops it near there (it settles at most ~10 % of a full
+step beyond).
+
 Randomization (randomize=True), redrawn for a world at each of its resets: object mass U(0.15, 0.30) kg (inertia scaled
 with it), friction U(0.5, 1.0) (the object geom's: it has the contact priority, so hand-object and floor-object
 contacts take it), centre of mass on the long axis at U(0.25, 0.75) of the length, finger PD stiffness U(5.8, 6.2)
@@ -71,6 +89,13 @@ NUM_ACTIONS = 26
 WRIST_POS_STEP = 0.03  # m per control step at |a_p| = 1
 WRIST_ROT_STEP = 0.06  # rad per control step at |a_r| = 1
 FINGER_STEP = 0.0417  # rad per control step at |a_q| = 1
+WRIST_TRACKS = ("snap", "ramp", "soft")  # how the wrist follows its target over a control step (module docstring)
+# soft: the wrist weld's solref (time constant 40 ms, ~0.8 control periods; damping ratio 0.6): reference dynamics
+# r'' = -(2 / 0.04) r' - r / (0.04 x 0.6)^2, natural frequency 42 rad/s. Measured, not the solref's nominal lag: from a
+# grid of time constants 17-50 ms x ratios 0.5-1.0 (docs/dexgo_hillclimb.md, "Wrist tracking"), the softest that ends
+# a full step from rest at ~90 % without overshooting the target's position (its rotation by at most 6 %); time
+# constant 50 ms reaches only 32 % (ratio 1.0) or 74 % (0.6), and 50 ms at 0.5 overshoots by 10 %
+WRIST_SOFT_SOLREF = (0.04, 0.6)
 KP_RANGE = (5.8, 6.2)
 KD_RANGE = (0.127, 0.156)
 PULSE_PROB = 0.25
@@ -105,6 +130,17 @@ def rotvec_quat(v: np.ndarray) -> np.ndarray:
     return np.concatenate((np.cos(0.5 * theta), v * (0.5 * np.sinc(theta / (2.0 * np.pi)))), -1)
 
 
+def quat_rotvec(q: np.ndarray) -> np.ndarray:
+    """(..., 3) rotation vectors of unit wxyz quaternions q (..., 4), the shorter way round (|v| <= pi): rotvec_quat's
+    inverse up to the quaternion's sign."""
+    q = np.where(q[..., :1] < 0.0, -q, q)
+    s = np.linalg.norm(q[..., 1:], axis=-1, keepdims=True)
+    angle = 2.0 * np.arctan2(s, q[..., :1])
+    # angle / s -> 2 / w as s -> 0
+    scale = np.divide(angle, s, out=2.0 / np.maximum(q[..., :1], 1e-300), where=s > 1e-12)
+    return q[..., 1:] * scale
+
+
 def _unit(q: np.ndarray) -> np.ndarray:
     return q / np.linalg.norm(q, axis=-1, keepdims=True)
 
@@ -120,16 +156,22 @@ class DexGoEnv:
 
     def __init__(self, num_envs: int, objects: list[ObjectParams], seed: int, nthread: int | None = None,
                  randomize: bool = True, action_frame: str = "world", noslip_iterations: int | None = None,
-                 cone: str | None = None):  # fmt: skip
+                 cone: str | None = None, wrist_track: str = "snap"):  # fmt: skip
         """objects: the objects worlds may hold (reset's object_ids index this list); nthread: simulation threads
         (default SIM_THREADS or the CPU count), at most one per 8 worlds; action_frame: "world" or "wrist", the frame
         of the wrist action's increments (see the module docstring); noslip_iterations, cone: the model's (None: the
-        scene's NOSLIP_ITERATIONS, CONE; the grasp check runs with grasps.CHECK_NOSLIP_ITERATIONS, CHECK_CONE)."""
+        scene's NOSLIP_ITERATIONS, CONE; the grasp check runs with grasps.CHECK_NOSLIP_ITERATIONS, CHECK_CONE);
+        wrist_track: WRIST_TRACKS, how the wrist follows its target within a control step (the module docstring)."""
         if action_frame not in ACTION_FRAMES:
             raise ValueError(f"action_frame must be one of {ACTION_FRAMES}, got {action_frame!r}")
+        if wrist_track not in WRIST_TRACKS:
+            raise ValueError(f"wrist_track must be one of {WRIST_TRACKS}, got {wrist_track!r}")
         self.N, self.objects, self.randomize, self.action_frame = num_envs, list(objects), randomize, action_frame
+        self.wrist_track = wrist_track
         self.rng = np.random.default_rng(seed)
         self.model, self.index = m, ix = sc.build_model(self.objects, noslip_iterations, cone)
+        if wrist_track == "soft":  # the wrist weld only (object_hold keeps the stiff one)
+            m.eq_solref[ix.wrist_eq] = WRIST_SOFT_SOLREF
         self.decimation = sc.DECIMATION
         nthread = nthread if nthread is not None else int(os.environ.get("SIM_THREADS", os.cpu_count() or 8))
         self.batch = b = Batch(m, num_envs, nthread=min(nthread, max(1, num_envs // 8)))
@@ -274,13 +316,19 @@ class DexGoEnv:
             raise ValueError(f"action shape {a.shape}, expected {(self.N, NUM_ACTIONS)}")
         ix, mid = self.index, self.index.mocap_id
         q = self.qpos
+        # the target, anchored on the measured wrist pose (also under ramp / soft, where the wrist may still lag the
+        # previous target)
         p, wq, dq = q[:, self._wq[:3]], _unit(q[:, self._wq[3:]]), rotvec_quat(WRIST_ROT_STEP * a[:, 3:6])
         if self.action_frame == "wrist":  # increments in the wrist's own frame: p + R dp, q (x) dq
-            self.mocap_pos[:, mid] = p + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), WRIST_POS_STEP * a[:, :3])
-            self.mocap_quat[:, mid] = _unit(quat_mul(wq, dq))
+            pos = p + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), WRIST_POS_STEP * a[:, :3])
+            quat = _unit(quat_mul(wq, dq))
         else:  # in the world frame: p + dp, dq (x) q
-            self.mocap_pos[:, mid] = p + WRIST_POS_STEP * a[:, :3]
-            self.mocap_quat[:, mid] = _unit(quat_mul(dq, wq))
+            pos, quat = p + WRIST_POS_STEP * a[:, :3], _unit(quat_mul(dq, wq))
+        ramp = self.wrist_track == "ramp"
+        if ramp:  # from the previous target (the mocap's pose: the last step's target, or the reset pose)
+            prev = self.mocap_pos[:, mid].copy(), self.mocap_quat[:, mid].copy()
+        else:
+            self.mocap_pos[:, mid], self.mocap_quat[:, mid] = pos, quat
         self.cmd = np.clip(self.cmd + FINGER_STEP * a[:, 6:], self.finger_lo, self.finger_hi)
         self.ctrl[:, ix.finger_act] = self.cmd
         if self.randomize:
@@ -290,11 +338,29 @@ class DexGoEnv:
         else:  # no pulses: also none left over from steps taken while randomize was on
             self.pulse = np.zeros((self.N, 3))
         self.xfrc[:, ix.object_body, :3] = self.pulse
-        self.batch.step(nstep=self.decimation)
+        if ramp:
+            self._ramp(*prev, pos, quat)
+        else:
+            self.batch.step(nstep=self.decimation)
         self.xfrc[:, ix.object_body, :3] = 0.0  # the pulse ends with the step (also for direct batch.step calls)
         for _ in range(self.decimation):  # as mj_step advances the clock: one timestep at a time
             self._clock += self._dt
         return self.state()
+
+    def _ramp(self, p0: np.ndarray, q0: np.ndarray, p1: np.ndarray, q1: np.ndarray) -> None:
+        """wrist_track "ramp": the control step's physics steps one at a time, the wrist target moved before physics
+        step k of n from the previous target (p0, q0) towards the new one (p1, q1): p0 + (k / n) (p1 - p0) and the
+        slerp q0 (x) exp((k / n) log(q0^-1 (x) q1)), the shorter way round; before the last it is (p1, q1) itself."""
+        mid, n = self.index.mocap_id, self.decimation
+        rv = quat_rotvec(quat_mul(q0 * np.array([1.0, -1.0, -1.0, -1.0]), q1))
+        for k in range(1, n + 1):
+            if k < n:
+                f = k / n
+                self.mocap_pos[:, mid] = p0 + f * (p1 - p0)
+                self.mocap_quat[:, mid] = _unit(quat_mul(q0, rotvec_quat(f * rv)))
+            else:
+                self.mocap_pos[:, mid], self.mocap_quat[:, mid] = p1, q1
+            self.batch.step(nstep=1)
 
     def unstable(self) -> np.ndarray:
         """(N,) bool: the worlds whose simulation broke (see the module docstring): a non-finite qpos or qvel, the

@@ -60,7 +60,9 @@ FINGER_KP, FINGER_KV, FINGER_TORQUE_LIMIT = 6.0, 0.14, 2.0
 # 0.99. Measured (free hand, the target re-anchored on the measured pose each control step): a 3 cm target step along
 # any axis is tracked to 97-98 % and a 0.06 rad step to 94-96 % in one control step, with no overshoot over the next
 # three. Ratio 0.7 overshoots 0.1 %, ratio 1.0 reaches only 82 %; MuJoCo's default impedance (0.95) overshoots a
-# rotation step by 13 % at ratio 0.7.
+# rotation step by 13 % at ratio 0.7. It closes 45 % of a step in the first 8 ms physics step (~195 m/s^2 for 3 cm):
+# env.DexGoEnv's wrist_track "ramp" moves the target over the control step instead, "soft" gives the wrist weld
+# env.WRIST_SOFT_SOLREF (ruling P3-m); object_hold keeps this one.
 WRIST_WELD_SOLREF = (2.0 * TIMESTEP, 0.75)
 WRIST_WELD_SOLIMP = (0.99, 0.99, 0.001, 0.5, 2.0)
 MAXHULLVERT = 64

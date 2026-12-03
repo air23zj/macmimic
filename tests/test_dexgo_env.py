@@ -1,13 +1,16 @@
 """DexGO environment (supermimic_mlx.dex.dexgo.env): the incremental wrist action (tracking, rotation across pi), finger
 command clipping, grasp resets (object placement, no penetration after an object swap), Table S1 randomization, force
 pulses and seed determinism; Phase 2's wrist-frame action option, resets into the grasp's finger command and
-instability detection."""
+instability detection; ruling P3-m's wrist tracking (snap bit for bit the earlier step, ramp's moving target, soft's
+weld)."""
 
 import mujoco
 import numpy as np
 import pytest
 
+from supermimic_mlx import nprot
 from supermimic_mlx.dex.dexgo import env as E
+from supermimic_mlx.dex.events import quat_mul
 from supermimic_mlx.dex.dexgo import scene as sc
 from supermimic_mlx.dex.dexgo.objects import COM_RANGE, FRICTION_RANGE, MASS_RANGE, com
 from supermimic_mlx.dex.dexgo.objects import test_objects as _test_objects
@@ -54,12 +57,48 @@ def _reset(env, ids, wrist_quat, finger_q=None, object_in_wrist=FAR, object_ids=
               np.broadcast_to(object_in_wrist, (k, 7)))  # fmt: skip
 
 
-def test_wrist_tracks_step():
-    """A full action along one axis moves the (tilted, free) wrist 3 cm / 0.06 rad in the world frame within 10 % in one
-    control step, with no overshoot over the next three zero-action steps."""
-    env = E.DexGoEnv(6, OBJ[:1], seed=0, nthread=1, randomize=False)
+class _Substeps:
+    """env.batch's stand-in: the control step's physics steps one at a time, recording after each the wrist's velocity
+    (N, 6) and the wrist target in force during it (mocap_pos, mocap_quat)."""
+
+    def __init__(self, env):
+        self.batch, self.env, self.vel, self.target = env.batch, env, [], []
+
+    def __getattr__(self, k):
+        return getattr(self.batch, k)
+
+    def step(self, ids=None, nstep=1, stage=0):
+        assert ids is None and stage == 0
+        for _ in range(nstep):
+            mid = self.env.index.mocap_id
+            self.target.append((self.env.mocap_pos[:, mid].copy(), self.env.mocap_quat[:, mid].copy()))
+            self.batch.step(nstep=1)
+            self.vel.append(self.env.state()["wrist_vel"].copy())
+
+    def peak_acc(self) -> np.ndarray:
+        """(N, 2): each world's largest linear (m/s^2) and angular (rad/s^2) acceleration over the recorded steps."""
+        v = np.concatenate([np.zeros_like(self.vel[:1]), self.vel])
+        dv = np.diff(v, axis=0) / sc.TIMESTEP
+        return np.stack([np.linalg.norm(dv[..., :3], axis=-1).max(0), np.linalg.norm(dv[..., 3:], axis=-1).max(0)], -1)
+
+
+# ruling P3-m (docs/dexgo_hillclimb.md, "Wrist tracking"): a full step's reach from rest at the control step's end, as
+# fractions of 3 cm / 0.06 rad, and the wrist's peak linear acceleration in it (m/s^2)
+TRACK_REACH = {"snap": (0.9, 1.1), "ramp": (0.75, 0.85), "soft": (0.85, 0.97)}
+TRACK_PEAK_ACC = {"snap": (150.0, 250.0), "ramp": (25.0, 45.0), "soft": (40.0, 65.0)}
+
+
+@pytest.mark.parametrize("track", E.WRIST_TRACKS)
+def test_wrist_tracks_step(track):
+    """A full action along one axis moves the (tilted, free) wrist 3 cm / 0.06 rad in the world frame in one control
+    step: snap within 10 % (97-98 %), its peak acceleration ~195 m/s^2 in the first physics step; ramp to 80 % (the
+    stiff weld trails the moving target by ~1.25 physics steps, ~6 mm at a full step) at ~38 m/s^2; soft to 90-93 %
+    at ~53 m/s^2 (TRACK_REACH, TRACK_PEAK_ACC); with no overshoot over the next three zero-action steps (each
+    re-anchored on the measured pose) and little off-axis motion."""
+    env = E.DexGoEnv(6, OBJ[:1], seed=0, nthread=1, randomize=False, wrist_track=track)
     q0 = _axis_quat([1.0, 1.0, 0.0], np.deg2rad(40.0))
     _reset(env, np.arange(6), q0)
+    env.batch = rec = _Substeps(env)
     s0 = env.state()
     a = np.zeros((6, 26))
     a[np.arange(6), np.arange(6)] = 1.0  # worlds 0-2: a_p = e_x, e_y, e_z; worlds 3-5: a_r = e_x, e_y, e_z
@@ -70,8 +109,11 @@ def test_wrist_tracks_step():
         rot = [_rotvec(_qmul(s["wrist_quat"][w], _qconj(s0["wrist_quat"][w])))[w - 3] / 0.06 for w in range(3, 6)]
         reached.append(pos + rot)
     reached = np.array(reached)
-    assert np.all((reached[0] >= 0.9) & (reached[0] <= 1.1)), reached[0]
+    lo, hi = TRACK_REACH[track]
+    assert np.all((reached[0] >= lo) & (reached[0] <= hi)), reached[0]
     assert reached[1:].max() <= 1.0, reached
+    acc = rec.peak_acc()[:3, 0]  # the translation worlds
+    assert np.all((acc >= TRACK_PEAK_ACC[track][0]) & (acc <= TRACK_PEAK_ACC[track][1])), acc
     # off-axis motion stays small: translation worlds keep their orientation, rotation worlds their position
     s = env.state()
     for w in range(3):
@@ -84,10 +126,13 @@ def test_wrist_tracks_step():
         assert np.abs(s["wrist_pos"][w] - s0["wrist_pos"][w]).max() < 1e-3
 
 
-def test_rotation_wrap():
+@pytest.mark.parametrize("track", E.WRIST_TRACKS)
+def test_rotation_wrap(track):
     """Rotating steadily through 180 deg (about the axis the wrist is already turned 170 deg about, and about another):
-    the target is always exactly 0.06 rad from the measured pose and never jumps more than 0.061 rad between steps."""
-    env = E.DexGoEnv(2, OBJ[:1], seed=0, nthread=1, randomize=False)
+    the target is always exactly 0.06 rad from the measured pose and never jumps more than 0.061 rad between steps;
+    under ramp the target in force at each physics step turns the shorter way from the previous target, 1/6 of the way
+    per physics step, also across 180 deg."""
+    env = E.DexGoEnv(2, OBJ[:1], seed=0, nthread=1, randomize=False, wrist_track=track)
     axis = np.array([1.0, -2.0, 0.5]) / np.linalg.norm([1.0, -2.0, 0.5])
     q0 = _axis_quat(axis, np.deg2rad(170.0))
     _reset(env, np.arange(2), q0)
@@ -96,12 +141,23 @@ def test_rotation_wrap():
     a[1, 3:6] = (1.0, 0.0, 0.0)
     prev_target, prev_meas = None, env.state()["wrist_quat"].copy()
     swept, w0 = np.zeros(2), []
+    env.batch = rec = _Substeps(env)
     for _ in range(80):
         meas = env.state()["wrist_quat"].copy()
+        start = env.mocap_quat[:, env.index.mocap_id].copy()
+        rec.target.clear()
         s = env.step(a)
         target = env.mocap_quat[:, env.index.mocap_id].copy()
         for w in range(2):
             assert abs(_angle(target[w], meas[w]) - 0.06) < 1e-9
+            sub = [q[w] for _, q in rec.target]  # the targets in force during the 6 physics steps
+            if track == "ramp":
+                total = _angle(start[w], target[w])
+                for k, qk in enumerate(sub, 1):
+                    assert abs(_angle(start[w], qk) - k / 6 * total) < 1e-9, (k, total)
+                    assert abs(_angle(qk, target[w]) - (6 - k) / 6 * total) < 1e-9, (k, total)
+            else:
+                assert all(np.array_equal(qk, target[w]) for qk in sub)
             if prev_target is not None:
                 assert _angle(target[w], prev_target[w]) <= 0.061
             step = _angle(s["wrist_quat"][w], prev_meas[w])
@@ -487,6 +543,106 @@ def test_wrist_frame_target_composes_on_the_right():
             assert min(np.abs(got - want).max(), np.abs(got + want).max()) < 1e-9, (frame, w)
             dp = _wrist_mat(q) @ (0.03 * a[w, :3]) if frame == "wrist" else 0.03 * a[w, :3]
             assert np.abs(env.mocap_pos[w, mid] - (s0["wrist_pos"][w] + dp)).max() < 1e-12, (frame, w)
+
+
+# ---------------------------------------------------------------- ruling P3-m: wrist tracking
+def _earlier_step(env, action):
+    """DexGoEnv.step as it was before ruling P3-m (commit 279a258), verbatim: the reference snap must match bit for
+    bit."""
+    a = np.clip(np.asarray(action, np.float64), -1.0, 1.0)
+    ix, mid = env.index, env.index.mocap_id
+    q = env.qpos
+    p, wq, dq = q[:, env._wq[:3]], E._unit(q[:, env._wq[3:]]), E.rotvec_quat(E.WRIST_ROT_STEP * a[:, 3:6])
+    if env.action_frame == "wrist":
+        env.mocap_pos[:, mid] = p + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), E.WRIST_POS_STEP * a[:, :3])
+        env.mocap_quat[:, mid] = E._unit(quat_mul(wq, dq))
+    else:
+        env.mocap_pos[:, mid] = p + E.WRIST_POS_STEP * a[:, :3]
+        env.mocap_quat[:, mid] = E._unit(quat_mul(dq, wq))
+    env.cmd = np.clip(env.cmd + E.FINGER_STEP * a[:, 6:], env.finger_lo, env.finger_hi)
+    env.ctrl[:, ix.finger_act] = env.cmd
+    if env.randomize:
+        on = env.rng.random(env.N) < E.PULSE_PROB
+        std = E.PULSE_STD_PER_KG * env._ctx[:, 0]
+        env.pulse = env.rng.standard_normal((env.N, 3)) * (std * on)[:, None]
+    else:
+        env.pulse = np.zeros((env.N, 3))
+    env.xfrc[:, ix.object_body, :3] = env.pulse
+    env.batch.step(nstep=env.decimation)
+    env.xfrc[:, ix.object_body, :3] = 0.0
+    for _ in range(env.decimation):
+        env._clock += env._dt
+    return env.state()
+
+
+def test_wrist_track_option():
+    """snap is the default; an unknown tracking is rejected; soft gives the wrist weld WRIST_SOFT_SOLREF (object_hold
+    keeps the scene's stiff weld), snap and ramp keep the scene's WRIST_WELD_SOLREF."""
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1).wrist_track == "snap"
+    with pytest.raises(ValueError, match="wrist_track"):
+        E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, wrist_track="pd")
+    for track in E.WRIST_TRACKS:
+        env = E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, wrist_track=track)
+        m, ix = env.model, env.index
+        want = E.WRIST_SOFT_SOLREF if track == "soft" else sc.WRIST_WELD_SOLREF
+        assert np.allclose(m.eq_solref[ix.wrist_eq], want), track
+        assert np.allclose(m.eq_solref[ix.object_hold_eq], sc.WRIST_WELD_SOLREF), track
+
+
+def test_snap_is_the_earlier_step_bitwise():
+    """wrist_track snap (the default) steps bit for bit as DexGoEnv.step did before the option (_earlier_step), in both
+    action frames, with randomization and force pulses, objects in a grasp and a reset midway: every state field, the
+    wrist targets, the finger commands, the pulses and the clocks identical."""
+    q0 = _axis_quat([1.0, 0.5, -0.2], 0.7)
+    for frame in E.ACTION_FRAMES:
+        envs = [E.DexGoEnv(4, OBJ, seed=3, nthread=1, randomize=True, action_frame=frame) for _ in range(2)]
+        for env in envs:
+            _reset(env, np.arange(4), q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), np.arange(4) % 4)
+        rng = np.random.default_rng(0)
+        for t in range(10):
+            a = rng.uniform(-1.0, 1.0, (4, 26))
+            s_new, s_old = envs[0].step(a), _earlier_step(envs[1], a)
+            for k in s_new:
+                assert np.array_equal(s_new[k], s_old[k]), (frame, t, k)
+            for k in ("qpos", "qvel", "mocap_pos", "mocap_quat", "ctrl", "xfrc", "time", "_clock", "cmd", "pulse"):
+                assert np.array_equal(getattr(envs[0], k), getattr(envs[1], k)), (frame, t, k)
+            if t == 4:
+                for env in envs:
+                    _reset(env, [1, 2], q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), [3, 0])
+
+
+def test_ramp_moves_the_target_linearly():
+    """ramp: before physics step k of 6 the wrist target is the previous target moved k / 6 of the way to the new one
+    (position linear, to 1e-12; rotation checked in test_rotation_wrap); the new target is snap's from the same
+    measured pose, bit for bit, and in force during the last physics step; the next step's ramp starts from it, and
+    after a reset from the reset pose."""
+    n, rng = 4, np.random.default_rng(5)
+    q0 = _axis_quat([0.2, 1.0, 0.4], 1.1)
+    envs = {t: E.DexGoEnv(n, OBJ[:1], seed=0, nthread=1, randomize=False, action_frame="wrist", wrist_track=t)
+            for t in ("snap", "ramp")}  # fmt: skip
+    for env in envs.values():
+        _reset(env, np.arange(n), q0)
+    ramp, mid = envs["ramp"], envs["ramp"].index.mocap_id
+    ramp.batch = rec = _Substeps(ramp)
+    prev = np.broadcast_to(CENTRE, (n, 3)).copy()  # the reset pose's
+    for t in range(4):
+        a = rng.uniform(-1.0, 1.0, (n, 26))
+        rec.target.clear()
+        if t == 0:
+            envs["snap"].step(a)
+        ramp.step(a)
+        new = ramp.mocap_pos[:, mid].copy()
+        if t == 0:  # from the same measured (reset) pose: snap's target
+            assert np.array_equal(new, envs["snap"].mocap_pos[:, mid])
+            assert np.array_equal(ramp.mocap_quat[:, mid], envs["snap"].mocap_quat[:, mid])
+        assert len(rec.target) == 6
+        for k, (pk, _) in enumerate(rec.target, 1):
+            assert np.abs(pk - (prev + k / 6 * (new - prev))).max() < 1e-12, (t, k)
+        assert np.array_equal(rec.target[-1][0], new)
+        prev = new
+        if t == 2:  # a reset: the next ramp starts from the reset pose
+            _reset(ramp, [1], q0, wrist_pos=CENTRE + 0.05)
+            prev[1] = CENTRE + 0.05
 
 
 def test_unstable_flags_only_bad_worlds():

@@ -1,6 +1,8 @@
 """A preset fills in only the flags the command line left out: a flag set explicitly wins, even when it is set to the
 parser's default (e.g. `--preset macmimic --pi_batch 1024` reproduces MacMimic at the faithful policy batch)."""
 
+import json
+
 import pytest
 
 from supermimic_mlx.dex.train import PRESETS, parse
@@ -160,7 +162,8 @@ MACMIMIC25_81686F2 = {
 }  # fmt: skip
 ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
             "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0,
-            "wrist_noise_mult": 1.0, "goal_kernel_wide": 0.0, "keep_full_states": False}  # fmt: skip
+            "wrist_noise_mult": 1.0, "goal_kernel_wide": 0.0, "keep_full_states": False,
+            "wrist_track": "snap"}  # fmt: skip
 
 
 def test_reorient_presets_unchanged():
@@ -171,16 +174,18 @@ def test_reorient_presets_unchanged():
 # ------------------------------------------------------------------ DexGO (--task dexgo)
 def test_dexgo_preset_is_pen_macmimic_for_dexgo():
     """dexgo_macmimic starts as pen_macmimic's recipe on DexGO's task (Phase 3 tunes it), with collection noise 0.1
-    (ruling C1-a)."""
-    assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | {"task": "dexgo", "action_noise": 0.1, "act_grad_clip": 3.0}
+    (ruling C1-a), the per-start action-gradient clip 3 (ruling P3-k) and the wrist ramp (ruling P3-m)."""
+    own = {"task": "dexgo", "action_noise": 0.1, "act_grad_clip": 3.0, "wrist_track": "ramp"}
+    assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | own
     a, b = parse(["--preset", "dexgo_macmimic"]), parse(["--preset", "pen_macmimic"])
     for k, v in PRESETS["pen_macmimic"].items():
         if k not in ("task", "action_noise", "act_grad_clip"):
             assert getattr(a, k) == v, k
-    same = {"preset": None, "task": None, "action_noise": None, "act_grad_clip": None}
+    same = {"preset": None, "task": None, "action_noise": None, "act_grad_clip": None, "wrist_track": None}
     assert vars(a) | same == vars(b) | same
     assert a.task == "dexgo" and a.head_true_memory == "next"
     assert a.act_grad_clip == 3.0 and b.act_grad_clip == 0.0
+    assert (a.wrist_track, b.wrist_track) == ("ramp", "snap")
 
 
 def test_dexgo_task_alone_resolves_to_its_preset():
@@ -205,8 +210,9 @@ def test_dexgo_options_checked(flag, capsys):
 
 
 def test_dexgo_presets_and_options_on_other_tasks(capsys):
-    """DexGO's preset and options on the reorient and pen tasks (--goal_kernel_wide even at 0, --keep_full_states),
-    another task's preset on DexGO, a negative or non-finite --goal_kernel_wide: errors."""
+    """DexGO's preset and options on the reorient and pen tasks (--goal_kernel_wide even at 0, --keep_full_states,
+    --wrist_track even at snap), another task's preset on DexGO, a negative or non-finite --goal_kernel_wide, an unknown
+    --wrist_track: errors."""
     for argv, name in ((["--task", "hand2-reorient", "--grasp_library", "data/dexgo/grasps"], "--grasp_library"),
                        (["--task", "hand1-reorient", "--num_objects", "2"], "--num_objects"),
                        (["--preset", "pen_macmimic", "--grasp_library", "x"], "--grasp_library"),
@@ -222,7 +228,11 @@ def test_dexgo_presets_and_options_on_other_tasks(capsys):
                        (["--task", "dexgo", "--goal_kernel_wide", "nan"], "--goal_kernel_wide"),
                        (["--task", "dexgo", "--goal_kernel_wide", "inf"], "--goal_kernel_wide"),
                        (["--preset", "macmimic25", "--keep_full_states"], "--keep_full_states"),
-                       (["--preset", "pen_macmimic", "--keep_full_states"], "--keep_full_states")):  # fmt: skip
+                       (["--preset", "pen_macmimic", "--keep_full_states"], "--keep_full_states"),
+                       (["--task", "hand2-reorient", "--wrist_track", "ramp"], "--wrist_track"),
+                       (["--preset", "macmimic25", "--wrist_track", "snap"], "--wrist_track"),
+                       (["--preset", "pen_macmimic", "--wrist_track", "soft"], "--wrist_track"),
+                       (["--task", "dexgo", "--wrist_track", "pd"], "--wrist_track")):  # fmt: skip
         with pytest.raises(SystemExit):
             parse(argv)
         assert name in _error(capsys), argv
@@ -238,6 +248,29 @@ def test_dexgo_wide_goal_kernel_option():
     assert parse(["--task", "dexgo"]).goal_kernel_wide == 0.0
     assert parse(["--task", "dexgo", "--goal_kernel_wide", "4"]).goal_kernel_wide == 4.0
     assert parse(["--preset", "dexgo_macmimic", "--goal_kernel_wide", "2.5"]).goal_kernel_wide == 2.5
+
+
+def test_dexgo_wrist_track_option(tmp_path):
+    """Ruling P3-m: --wrist_track is DexGO's (an error on the other tasks, above, which record snap, the parser's
+    default); the dexgo preset sets its own default and the flag overrides it. A resumed run (--init_parts all) keeps
+    its checkpoint's tracking unless the flag is given: a checkpoint from before the option resumes with snap, one
+    that recorded ramp with ramp; a partial init (--init_parts wm) takes the preset's."""
+    preset = PRESETS["dexgo_macmimic"]["wrist_track"]
+    assert parse(["--task", "dexgo"]).wrist_track == preset
+    for t in ("snap", "ramp", "soft"):
+        assert parse(["--task", "dexgo", "--wrist_track", t]).wrist_track == t
+    assert parse(["--preset", "pen_macmimic"]).wrist_track == "snap"
+    old, new = tmp_path / "old", tmp_path / "new"
+    for d, args in ((old, {"task": "dexgo"}), (new, {"task": "dexgo", "wrist_track": "ramp"})):
+        d.mkdir()
+        (d / "last.json").write_text(json.dumps({"iteration": 3, "args": args}))
+    resume = ["--task", "dexgo", "--init_parts", "all", "--init_from"]
+    assert parse([*resume, str(old)]).wrist_track == "snap"
+    assert parse([*resume, str(old / "last")]).wrist_track == "snap"
+    assert parse([*resume, str(new)]).wrist_track == "ramp"
+    assert parse([*resume, str(old), "--wrist_track", "soft"]).wrist_track == "soft"
+    assert parse([*resume, str(tmp_path / "missing")]).wrist_track == preset  # the resume itself fails on it
+    assert parse(["--task", "dexgo", "--init_from", str(old), "--init_parts", "wm"]).wrist_track == preset
 
 
 def test_dexgo_records_the_head_memory_it_uses():
