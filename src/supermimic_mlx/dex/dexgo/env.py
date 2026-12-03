@@ -15,7 +15,7 @@ Both compose as quaternions, so the target never jumps where a rotation vector w
 its limit does not wind up. Then 6 physics steps of 1/120 s.
 
 Wrist tracking (wrist_track, WRIST_TRACKS; ruling P3-m): how the wrist follows that target within the 50 ms control
-step. The target is the same under all three, anchored on the measured pose (the paper's increments "applied to the
+step. The target is the same under all of them, anchored on the measured pose (the paper's increments "applied to the
 measured wrist pose"); the numbers are a free hand's full 3 cm step from rest (docs/dexgo_hillclimb.md, "Wrist
 tracking"):
     "snap" (the default here; the earlier behaviour, bit for bit): the target set once, the stiff weld
@@ -25,12 +25,15 @@ tracking"):
         pose: the last step's target, or the reset pose) to the new one over the 6 physics steps, the new one in force
         in the last; the stiff weld trails the moving target by ~1.25 physics steps: ~38 m/s^2 peak, 80 % at the step's
         end, 83 % per step under a constant full action;
+    "ramp2" .. "ramp5" (ruling P3-n): the same ramp over the first k = 2 .. 5 physics steps, the new target then held
+        for the rest of the control step, so the wrist lands within the step ("ramp" is k = 6): ramp2 / 3 / 4 peak at
+        ~98 / 66 / 49 m/s^2 and reach 96 / 94 / 91 % at the step's end (the DexGO preset's is ramp2);
     "soft": the target set once, the wrist weld's solref WRIST_SOFT_SOLREF instead of the scene's (a PD wrist that
         tracks over the control period): ~53 m/s^2 peak, 90 % at the step's end without overshooting the position, 95 %
         per step under a constant full action.
-Under ramp and soft the wrist can still be moving when the next step starts: its target is anchored on where the wrist
-is measured then, not on the previous target, so a zero action stops it near there (it settles at most ~10 % of a full
-step beyond).
+Under the ramps and soft the wrist can still be moving when the next step starts: its target is anchored on where the
+wrist is measured then, not on the previous target, so a zero action stops it near there (it settles at most ~10 % of
+a full step beyond).
 
 Randomization (randomize=True), redrawn for a world at each of its resets: object mass U(0.15, 0.30) kg (inertia scaled
 with it), friction U(0.5, 1.0) (the object geom's: it has the contact priority, so hand-object and floor-object
@@ -89,7 +92,9 @@ NUM_ACTIONS = 26
 WRIST_POS_STEP = 0.03  # m per control step at |a_p| = 1
 WRIST_ROT_STEP = 0.06  # rad per control step at |a_r| = 1
 FINGER_STEP = 0.0417  # rad per control step at |a_q| = 1
-WRIST_TRACKS = ("snap", "ramp", "soft")  # how the wrist follows its target over a control step (module docstring)
+# how the wrist follows its target over a control step (module docstring); rampK: the ramp over the first K physics
+# steps
+WRIST_TRACKS = ("snap", "ramp", "ramp2", "ramp3", "ramp4", "ramp5", "soft")
 # soft: the wrist weld's solref (time constant 40 ms, ~0.8 control periods; damping ratio 0.6): reference dynamics
 # r'' = -(2 / 0.04) r' - r / (0.04 x 0.6)^2, natural frequency 42 rad/s. Measured, not the solref's nominal lag: from a
 # grid of time constants 17-50 ms x ratios 0.5-1.0 (docs/dexgo_hillclimb.md, "Wrist tracking"), the softest that ends
@@ -141,6 +146,16 @@ def quat_rotvec(q: np.ndarray) -> np.ndarray:
     return q[..., 1:] * scale
 
 
+def ramp_steps(wrist_track: str) -> int | None:
+    """The physics steps a wrist_track's ramp takes (of scene.DECIMATION; the target then holds): "ramp" all of them,
+    "rampK" K; None for the trackings that set the target once (snap, soft)."""
+    if wrist_track not in WRIST_TRACKS:
+        raise ValueError(f"wrist_track must be one of {WRIST_TRACKS}, got {wrist_track!r}")
+    if wrist_track == "ramp":
+        return sc.DECIMATION
+    return int(wrist_track[4:]) if wrist_track.startswith("ramp") else None
+
+
 def _unit(q: np.ndarray) -> np.ndarray:
     return q / np.linalg.norm(q, axis=-1, keepdims=True)
 
@@ -164,8 +179,7 @@ class DexGoEnv:
         wrist_track: WRIST_TRACKS, how the wrist follows its target within a control step (the module docstring)."""
         if action_frame not in ACTION_FRAMES:
             raise ValueError(f"action_frame must be one of {ACTION_FRAMES}, got {action_frame!r}")
-        if wrist_track not in WRIST_TRACKS:
-            raise ValueError(f"wrist_track must be one of {WRIST_TRACKS}, got {wrist_track!r}")
+        self._ramp_steps = ramp_steps(wrist_track)  # ValueError for an unknown tracking
         self.N, self.objects, self.randomize, self.action_frame = num_envs, list(objects), randomize, action_frame
         self.wrist_track = wrist_track
         self.rng = np.random.default_rng(seed)
@@ -324,7 +338,7 @@ class DexGoEnv:
             quat = _unit(quat_mul(wq, dq))
         else:  # in the world frame: p + dp, dq (x) q
             pos, quat = p + WRIST_POS_STEP * a[:, :3], _unit(quat_mul(dq, wq))
-        ramp = self.wrist_track == "ramp"
+        ramp = self._ramp_steps is not None
         if ramp:  # from the previous target (the mocap's pose: the last step's target, or the reset pose)
             prev = self.mocap_pos[:, mid].copy(), self.mocap_quat[:, mid].copy()
         else:
@@ -348,12 +362,13 @@ class DexGoEnv:
         return self.state()
 
     def _ramp(self, p0: np.ndarray, q0: np.ndarray, p1: np.ndarray, q1: np.ndarray) -> None:
-        """wrist_track "ramp": the control step's physics steps one at a time, the wrist target moved before physics
-        step k of n from the previous target (p0, q0) towards the new one (p1, q1): p0 + (k / n) (p1 - p0) and the
-        slerp q0 (x) exp((k / n) log(q0^-1 (x) q1)), the shorter way round; before the last it is (p1, q1) itself."""
-        mid, n = self.index.mocap_id, self.decimation
+        """wrist_track "ramp" / "rampK": the control step's physics steps one at a time, the wrist target moved before
+        physics step k (of the ramp's n = K, or all 6) from the previous target (p0, q0) towards the new one (p1, q1):
+        p0 + (k / n) (p1 - p0) and the slerp q0 (x) exp((k / n) log(q0^-1 (x) q1)), the shorter way round; from
+        physics step n on it is (p1, q1) itself."""
+        mid, n = self.index.mocap_id, self._ramp_steps
         rv = quat_rotvec(quat_mul(q0 * np.array([1.0, -1.0, -1.0, -1.0]), q1))
-        for k in range(1, n + 1):
+        for k in range(1, self.decimation + 1):
             if k < n:
                 f = k / n
                 self.mocap_pos[:, mid] = p0 + f * (p1 - p0)

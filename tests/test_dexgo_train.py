@@ -234,11 +234,12 @@ def test_dexgo_resume_in_place(tmp_path):
     resume it, and to a resume from another run's checkpoint. Ruling P3-h: the resume switches the wide goal kernel on
     (--goal_kernel_wide 4, the first run had the paper's reward): accepted, given to the simulator and imagination
     alike, recorded in args_resumed_*.json and the new checkpoints' meta (args.json keeps the first run's 0). Ruling
-    P3-m: the checkpoint's meta is made one from before --wrist_track (no wrist_track in its args): the resumed run
-    tracks the wrist with snap, as that run did, not with the preset's default, and records it."""
+    P3-m: the first run tracks the wrist with a ramp that is not the preset's (--wrist_track); the resume, without the
+    flag, keeps the run's tracking, not the preset's default, and records it."""
     argv = _library(tmp_path)
     d = str(tmp_path / "run")
-    _run(d, *argv, "--stop_after", "3")
+    track = next(t for t in ("ramp3", "ramp2") if t != PRESETS["dexgo_macmimic"]["wrist_track"])
+    _run(d, *argv, "--stop_after", "3", "--wrist_track", track)
     first = load_tree(os.path.join(d, "last"))
     m1, steps1 = first["meta"], 16 + 2 + 3 + 2  # the warm-up, then iterations 0-2 (2.5 steps each)
     assert m1["iteration"] == 3 and m1["sim_steps"] == steps1 * 64 and "resumed_from" not in m1
@@ -246,15 +247,14 @@ def test_dexgo_resume_in_place(tmp_path):
     assert "is not empty" in _fails(d, *argv)  # a fresh run into it
     assert "is not empty" in _fails(d, *argv, "--init_from", str(tmp_path / "other"), "--init_parts", "all")
     wall0 = m1["wall_time"] + 3600.0
-    assert m1["args"]["wrist_track"] == PRESETS["dexgo_macmimic"]["wrist_track"] != "snap"
-    pre_option = {k: v for k, v in m1["args"].items() if k != "wrist_track"}
-    json.dump(m1 | {"wall_time": wall0, "args": pre_option}, open(os.path.join(d, "last.json"), "w"))
+    assert m1["args"]["wrist_track"] == json.loads(args1)["wrist_track"] == track
+    json.dump(m1 | {"wall_time": wall0}, open(os.path.join(d, "last.json"), "w"))
 
     t0 = time.time()
     out = _run_out(d, *argv, "--init_from", d, "--init_parts", "all", "--goal_kernel_wide", "4")
     elapsed = time.time() - t0
     assert "wide goal kernel W = 4 beside the paper's (simulator 4, imagination 4;" in out, out[-2000:]
-    assert "wrist tracking snap (--wrist_track" in out, out[-2000:]
+    assert f"wrist tracking {track} (--wrist_track" in out, out[-2000:]
     t = load_tree(os.path.join(d, "last"))
     m = t["meta"]
     assert m["iteration"] == 6 and m["sim_steps"] == 2 * steps1 * 64
@@ -283,8 +283,8 @@ def test_dexgo_resume_in_place(tmp_path):
     resumed_args = [f for f in os.listdir(d) if f.startswith("args_resumed_")]
     assert len(resumed_args) == 1
     ra = json.load(open(os.path.join(d, resumed_args[0])))
-    assert (ra["init_parts"], ra["goal_kernel_wide"], ra["wrist_track"]) == ("all", 4.0, "snap")
-    assert m["args"]["goal_kernel_wide"] == 4.0 and m["args"]["wrist_track"] == "snap"
+    assert (ra["init_parts"], ra["goal_kernel_wide"], ra["wrist_track"]) == ("all", 4.0, track)
+    assert m["args"]["goal_kernel_wide"] == 4.0 and m["args"]["wrist_track"] == track
     assert "is not empty" in _fails(d, *argv, "--init_from", os.path.join(d, "last"), "--init_parts", "wm")
 
 

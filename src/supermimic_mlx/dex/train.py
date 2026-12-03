@@ -28,8 +28,9 @@ Presets:
           --init_from logs/dexgo/run --init_parts all
   --goal_kernel_wide W (off by default) adds a wide goal kernel to the paper's in the simulator's and imagination's
   reward (ruling P3-h, a deviation from the paper); a resumed run may switch it on or change it. --wrist_track
-  {snap,ramp,soft} sets how the wrist follows its commanded step within a control step (ruling P3-m; the preset's
-  default is its own, snap is the earlier near-rigid weld); a resumed run keeps its checkpoint's unless it is given.
+  {snap,ramp,ramp2..ramp5,soft} sets how the wrist follows its commanded step within a control step (rulings P3-m,
+  P3-n; the preset's default is ramp2, snap is the earlier near-rigid weld); a resumed run keeps its checkpoint's unless
+  it is given.
   Ruling P3-i: train_log.csv's last columns are the logged iteration's policy-update diagnostics (DexGoLearner's
   PI_DIAGNOSTICS) and the tasks whose curriculum level changed since the previous line; --keep_full_states keeps the
   full state at every checkpoint (state_NNNNNN.*), and a replay resumes from one into a new directory:
@@ -122,15 +123,14 @@ PRESETS["pen_macmimic12k"] = dict(PRESETS["pen_macmimic"], iterations=12000, pi_
 # (pairwise cosine 0.12) and runs of such steps at the constant actor step crashed the policy (5 collapses in
 # 7,000-12,530 iterations); clipped, batches agree (cosine 0.99) and a replay from 4.99 h had 0 collapses, 3.8x the
 # completed goals and learned grasp change
-# The wrist tracks its commanded step over the control period (ruling P3-m, --wrist_track ramp): the target moves
-# linearly over the 6 physics steps instead of jumping (snap: ~195-335 m/s^2 peaks in the first 8 ms, the held object
-# slipping 5-37 mm per step; 88 % of the 24 h policy's same-type failures were drops). Ramp cut the wrist's peak
-# acceleration ~5x and the in-hand slip per step ~4x on held library grasps (none dropped, snap 11 of 552), and beat
-# soft (the softer weld) on drops and success in both goal groups. The snap-trained 24 h policy, untrained on it,
-# dropped less (same-type 18.3 -> 13.7 %, grasp change 30.3 -> 20.1 %) but timed out far more (3.0 -> 27.8 %, 3.9 ->
-# 30.3 %): docs/dexgo_hillclimb.md, "Wrist tracking (ruling P3-m)". snap stays selectable (--wrist_track snap).
+# The wrist ramps to its commanded step over the first 2 of the 6 physics steps, then holds (rulings P3-m, P3-n;
+# --wrist_track ramp2): snap's jump pulled the wrist there at ~195-335 m/s^2 and the held object slipped 5-37 mm per
+# step (88 % of the 24 h policy's same-type failures were drops); the full 6-step ramp and the soft weld cut drops but
+# left the wrist moving at each step's end, and the snap-trained policy timed out ~25 points more. ramp2 lands each
+# step: untrained, the 24 h policy keeps its success (same-type 78.6 -> 79.5 %, grasp change 65.8 -> 71.6 %) with fewer
+# drops (18.3 -> 16.2 %, 30.3 -> 23.9 %): docs/dexgo_hillclimb.md, "Wrist tracking". snap stays selectable.
 PRESETS["dexgo_macmimic"] = dict(PRESETS["pen_macmimic"], task=DEXGO_TASK, action_noise=0.1, act_grad_clip=3.0,
-                                 wrist_track="ramp")  # fmt: skip
+                                 wrist_track="ramp2")  # fmt: skip
 # each task's preset when --task is given without --preset
 TASK_PRESETS = {PEN_TASK: "pen_dexsupermimic", DEXGO_TASK: "dexgo_macmimic"}
 
@@ -221,9 +221,10 @@ def parse(argv=None):
       "and the evaluation are unchanged. 0: off, the paper's reward. A resumed run (--init_parts all) may change it")
     a("--wrist_track", default="snap", choices=WRIST_TRACKS, help=f"--task {DEXGO_TASK}: how the wrist follows its "
       "commanded target (the measured pose + 3 cm / 0.06 rad x the action) within the 50 ms control step: snap, the "
-      "stiff weld (~45 %% in the first physics step); ramp, the target moved linearly over the 6 physics steps; soft, "
-      "a weld of time constant ~ the control period (ruling P3-m, dexgo.env). The parser's default is snap, the DexGO "
-      "preset's is its own; a resumed run (--init_parts all) keeps its checkpoint's unless the flag is given")
+      "stiff weld (~45 %% in the first physics step); ramp, the target moved linearly over the 6 physics steps; rampK "
+      "(K = 2..5), that ramp over the first K physics steps, then held (ruling P3-n); soft, a weld of time constant ~ "
+      "the control period (ruling P3-m, dexgo.env). The parser's default is snap, the DexGO preset's is its own "
+      "(ramp2); a resumed run (--init_parts all) keeps its checkpoint's unless the flag is given")
     a("--keep_full_states", action="store_true", help=f"--task {DEXGO_TASK}: every checkpoint also keeps the full "
       "state (last.*'s content) as state_NNNNNN.* beside ckpt_NNNNNN, so a run can be replayed from any checkpoint: "
       "--init_from DIR/state_NNNNNN --init_parts all into a new --log_dir (ruling P3-i; ~24 MB each at the preset's sizes)")

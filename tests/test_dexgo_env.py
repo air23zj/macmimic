@@ -84,15 +84,18 @@ class _Substeps:
 
 # ruling P3-m (docs/dexgo_hillclimb.md, "Wrist tracking"): a full step's reach from rest at the control step's end, as
 # fractions of 3 cm / 0.06 rad, and the wrist's peak linear acceleration in it (m/s^2)
-TRACK_REACH = {"snap": (0.9, 1.1), "ramp": (0.75, 0.85), "soft": (0.85, 0.97)}
-TRACK_PEAK_ACC = {"snap": (150.0, 250.0), "ramp": (25.0, 45.0), "soft": (40.0, 65.0)}
+TRACK_REACH = {"snap": (0.9, 1.1), "ramp": (0.75, 0.85), "ramp2": (0.93, 1.0), "ramp3": (0.9, 1.0),
+               "ramp4": (0.88, 0.98), "ramp5": (0.84, 0.93), "soft": (0.85, 0.97)}  # fmt: skip
+TRACK_PEAK_ACC = {"snap": (150.0, 250.0), "ramp": (25.0, 45.0), "ramp2": (80.0, 115.0), "ramp3": (50.0, 80.0),
+                  "ramp4": (40.0, 60.0), "ramp5": (30.0, 48.0), "soft": (40.0, 65.0)}  # fmt: skip
 
 
 @pytest.mark.parametrize("track", E.WRIST_TRACKS)
 def test_wrist_tracks_step(track):
     """A full action along one axis moves the (tilted, free) wrist 3 cm / 0.06 rad in the world frame in one control
     step: snap within 10 % (97-98 %), its peak acceleration ~195 m/s^2 in the first physics step; ramp to 80 % (the
-    stiff weld trails the moving target by ~1.25 physics steps, ~6 mm at a full step) at ~38 m/s^2; soft to 90-93 %
+    stiff weld trails the moving target by ~1.25 physics steps, ~6 mm at a full step) at ~38 m/s^2; the ramps that
+    land (ruling P3-n) ramp2 / 3 / 4 / 5 to 96 / 94-97 / 91-96 / 87-90 % at ~97 / 64 / 48 / 39 m/s^2; soft to 90-93 %
     at ~53 m/s^2 (TRACK_REACH, TRACK_PEAK_ACC); with no overshoot over the next three zero-action steps (each
     re-anchored on the measured pose) and little off-axis motion."""
     env = E.DexGoEnv(6, OBJ[:1], seed=0, nthread=1, randomize=False, wrist_track=track)
@@ -114,15 +117,17 @@ def test_wrist_tracks_step(track):
     assert reached[1:].max() <= 1.0, reached
     acc = rec.peak_acc()[:3, 0]  # the translation worlds
     assert np.all((acc >= TRACK_PEAK_ACC[track][0]) & (acc <= TRACK_PEAK_ACC[track][1])), acc
-    # off-axis motion stays small: translation worlds keep their orientation, rotation worlds their position
+    # off-axis motion stays small: translation worlds keep their orientation (within 0.6 deg; the landing ramps tip
+    # the free hand up to 0.7 deg), rotation worlds their position and axis (off-axis 1e-3 rad; the landing ramps up
+    # to 1.2e-3)
     s = env.state()
     for w in range(3):
         d = s["wrist_pos"][w] - s0["wrist_pos"][w]
         assert np.abs(np.delete(d, w)).max() < 1e-3
-        assert _angle(s["wrist_quat"][w], q0) < 0.01
+        assert _angle(s["wrist_quat"][w], q0) < (0.01 if track == "snap" else 0.015)
     for w in range(3, 6):
         rv = _rotvec(_qmul(s["wrist_quat"][w], _qconj(s0["wrist_quat"][w])))
-        assert np.abs(np.delete(rv, w - 3)).max() < 1e-3
+        assert np.abs(np.delete(rv, w - 3)).max() < (1e-3 if track == "snap" else 2e-3)
         assert np.abs(s["wrist_pos"][w] - s0["wrist_pos"][w]).max() < 1e-3
 
 
@@ -131,7 +136,7 @@ def test_rotation_wrap(track):
     """Rotating steadily through 180 deg (about the axis the wrist is already turned 170 deg about, and about another):
     the target is always exactly 0.06 rad from the measured pose and never jumps more than 0.061 rad between steps;
     under ramp the target in force at each physics step turns the shorter way from the previous target, 1/6 of the way
-    per physics step, also across 180 deg."""
+    per physics step (rampK: 1/K, then the target itself), also across 180 deg."""
     env = E.DexGoEnv(2, OBJ[:1], seed=0, nthread=1, randomize=False, wrist_track=track)
     axis = np.array([1.0, -2.0, 0.5]) / np.linalg.norm([1.0, -2.0, 0.5])
     q0 = _axis_quat(axis, np.deg2rad(170.0))
@@ -151,11 +156,14 @@ def test_rotation_wrap(track):
         for w in range(2):
             assert abs(_angle(target[w], meas[w]) - 0.06) < 1e-9
             sub = [q[w] for _, q in rec.target]  # the targets in force during the 6 physics steps
-            if track == "ramp":
+            n = E.ramp_steps(track)
+            if n is not None:  # the ramp's k / n of the way, then the target itself
                 total = _angle(start[w], target[w])
                 for k, qk in enumerate(sub, 1):
-                    assert abs(_angle(start[w], qk) - k / 6 * total) < 1e-9, (k, total)
-                    assert abs(_angle(qk, target[w]) - (6 - k) / 6 * total) < 1e-9, (k, total)
+                    f = min(k / n, 1.0)
+                    assert abs(_angle(start[w], qk) - f * total) < 1e-9, (k, total)
+                    assert abs(_angle(qk, target[w]) - (1.0 - f) * total) < 1e-9, (k, total)
+                assert all(np.array_equal(qk, target[w]) for qk in sub[n - 1 :])
             else:
                 assert all(np.array_equal(qk, target[w]) for qk in sub)
             if prev_target is not None:
@@ -611,18 +619,31 @@ def test_snap_is_the_earlier_step_bitwise():
                     _reset(env, [1, 2], q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), [3, 0])
 
 
-def test_ramp_moves_the_target_linearly():
-    """ramp: before physics step k of 6 the wrist target is the previous target moved k / 6 of the way to the new one
-    (position linear, to 1e-12; rotation checked in test_rotation_wrap); the new target is snap's from the same
-    measured pose, bit for bit, and in force during the last physics step; the next step's ramp starts from it, and
-    after a reset from the reset pose."""
-    n, rng = 4, np.random.default_rng(5)
+RAMPS = [t for t in E.WRIST_TRACKS if E.ramp_steps(t) is not None]
+
+
+def test_ramp_steps():
+    """ramp takes all 6 physics steps, rampK the first K (ruling P3-n); snap and soft set the target once; an unknown
+    tracking is an error."""
+    assert [E.ramp_steps(t) for t in E.WRIST_TRACKS] == [None, 6, 2, 3, 4, 5, None]
+    with pytest.raises(ValueError, match="wrist_track"):
+        E.ramp_steps("ramp7")
+
+
+@pytest.mark.parametrize("track", RAMPS)
+def test_ramp_moves_the_target_linearly(track):
+    """ramp (rampK): before physics step k of the ramp's n (6, or K) the wrist target is the previous target moved
+    k / n of the way to the new one (position linear, to 1e-12; rotation checked in test_rotation_wrap); from physics
+    step n on it is the new target itself, bit for bit, and holds there (rampK lands the target at physics step K); the
+    new target is snap's from the same measured pose, bit for bit; the next step's ramp starts from it, and after a
+    reset from the reset pose."""
+    n, rng, steps = 4, np.random.default_rng(5), E.ramp_steps(track)
     q0 = _axis_quat([0.2, 1.0, 0.4], 1.1)
     envs = {t: E.DexGoEnv(n, OBJ[:1], seed=0, nthread=1, randomize=False, action_frame="wrist", wrist_track=t)
-            for t in ("snap", "ramp")}  # fmt: skip
+            for t in ("snap", track)}  # fmt: skip
     for env in envs.values():
         _reset(env, np.arange(n), q0)
-    ramp, mid = envs["ramp"], envs["ramp"].index.mocap_id
+    ramp, mid = envs[track], envs[track].index.mocap_id
     ramp.batch = rec = _Substeps(ramp)
     prev = np.broadcast_to(CENTRE, (n, 3)).copy()  # the reset pose's
     for t in range(4):
@@ -636,13 +657,50 @@ def test_ramp_moves_the_target_linearly():
             assert np.array_equal(new, envs["snap"].mocap_pos[:, mid])
             assert np.array_equal(ramp.mocap_quat[:, mid], envs["snap"].mocap_quat[:, mid])
         assert len(rec.target) == 6
-        for k, (pk, _) in enumerate(rec.target, 1):
-            assert np.abs(pk - (prev + k / 6 * (new - prev))).max() < 1e-12, (t, k)
-        assert np.array_equal(rec.target[-1][0], new)
+        for k, (pk, qk) in enumerate(rec.target, 1):
+            assert np.abs(pk - (prev + min(k / steps, 1.0) * (new - prev))).max() < 1e-12, (t, k)
+            if k >= steps:  # landed: the target itself, held
+                assert np.array_equal(pk, new) and np.array_equal(qk, ramp.mocap_quat[:, mid]), (t, k)
         prev = new
         if t == 2:  # a reset: the next ramp starts from the reset pose
             _reset(ramp, [1], q0, wrist_pos=CENTRE + 0.05)
             prev[1] = CENTRE + 0.05
+
+
+def _committed_ramp(env, p0, q0, p1, q1):
+    """DexGoEnv._ramp as committed in e0fb8b1 (ruling P3-m, the 6-step ramp), verbatim."""
+    mid, n = env.index.mocap_id, env.decimation
+    rv = E.quat_rotvec(quat_mul(q0 * np.array([1.0, -1.0, -1.0, -1.0]), q1))
+    for k in range(1, n + 1):
+        if k < n:
+            f = k / n
+            env.mocap_pos[:, mid] = p0 + f * (p1 - p0)
+            env.mocap_quat[:, mid] = E._unit(quat_mul(q0, E.rotvec_quat(f * rv)))
+        else:
+            env.mocap_pos[:, mid], env.mocap_quat[:, mid] = p1, q1
+        env.batch.step(nstep=1)
+
+
+def test_ramp_is_the_committed_ramp_bitwise():
+    """Ruling P3-n's rampK leaves ramp (k = 6) bit for bit as ruling P3-m committed it (_committed_ramp): two envs,
+    randomized, a grasp and a reset midway, every state field and target identical over 10 steps."""
+    q0 = _axis_quat([1.0, 0.5, -0.2], 0.7)
+    envs = [E.DexGoEnv(4, OBJ, seed=3, nthread=1, randomize=True, action_frame="wrist", wrist_track="ramp")
+            for _ in range(2)]  # fmt: skip
+    envs[1]._ramp = lambda *args: _committed_ramp(envs[1], *args)
+    for env in envs:
+        _reset(env, np.arange(4), q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), np.arange(4) % 4)
+    rng = np.random.default_rng(0)
+    for t in range(10):
+        a = rng.uniform(-1.0, 1.0, (4, 26))
+        s0, s1 = envs[0].step(a), envs[1].step(a)
+        for k in s0:
+            assert np.array_equal(s0[k], s1[k]), (t, k)
+        for k in ("qpos", "qvel", "mocap_pos", "mocap_quat", "time", "_clock"):
+            assert np.array_equal(getattr(envs[0], k), getattr(envs[1], k)), (t, k)
+        if t == 4:
+            for env in envs:
+                _reset(env, [1, 2], q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), [3, 0])
 
 
 def test_unstable_flags_only_bad_worlds():

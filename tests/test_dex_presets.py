@@ -172,10 +172,13 @@ def test_reorient_presets_unchanged():
 
 
 # ------------------------------------------------------------------ DexGO (--task dexgo)
+DEXGO_WRIST_TRACK = "ramp2"  # dexgo_macmimic's (ruling P3-n's decision rule, docs/dexgo_hillclimb.md "Wrist tracking")
+
+
 def test_dexgo_preset_is_pen_macmimic_for_dexgo():
     """dexgo_macmimic starts as pen_macmimic's recipe on DexGO's task (Phase 3 tunes it), with collection noise 0.1
-    (ruling C1-a), the per-start action-gradient clip 3 (ruling P3-k) and the wrist ramp (ruling P3-m)."""
-    own = {"task": "dexgo", "action_noise": 0.1, "act_grad_clip": 3.0, "wrist_track": "ramp"}
+    (ruling C1-a), the per-start action-gradient clip 3 (ruling P3-k) and its wrist tracking (rulings P3-m, P3-n)."""
+    own = {"task": "dexgo", "action_noise": 0.1, "act_grad_clip": 3.0, "wrist_track": DEXGO_WRIST_TRACK}
     assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | own
     a, b = parse(["--preset", "dexgo_macmimic"]), parse(["--preset", "pen_macmimic"])
     for k, v in PRESETS["pen_macmimic"].items():
@@ -185,7 +188,7 @@ def test_dexgo_preset_is_pen_macmimic_for_dexgo():
     assert vars(a) | same == vars(b) | same
     assert a.task == "dexgo" and a.head_true_memory == "next"
     assert a.act_grad_clip == 3.0 and b.act_grad_clip == 0.0
-    assert (a.wrist_track, b.wrist_track) == ("ramp", "snap")
+    assert (a.wrist_track, b.wrist_track) == (DEXGO_WRIST_TRACK, "snap")
 
 
 def test_dexgo_task_alone_resolves_to_its_preset():
@@ -254,20 +257,20 @@ def test_dexgo_wrist_track_option(tmp_path):
     """Ruling P3-m: --wrist_track is DexGO's (an error on the other tasks, above, which record snap, the parser's
     default); the dexgo preset sets its own default and the flag overrides it. A resumed run (--init_parts all) keeps
     its checkpoint's tracking unless the flag is given: a checkpoint from before the option resumes with snap, one
-    that recorded ramp with ramp; a partial init (--init_parts wm) takes the preset's."""
+    that recorded ramp3 with ramp3; a partial init (--init_parts wm) takes the preset's."""
     preset = PRESETS["dexgo_macmimic"]["wrist_track"]
     assert parse(["--task", "dexgo"]).wrist_track == preset
-    for t in ("snap", "ramp", "soft"):
+    for t in ("snap", "ramp", "ramp2", "ramp3", "ramp4", "ramp5", "soft"):
         assert parse(["--task", "dexgo", "--wrist_track", t]).wrist_track == t
     assert parse(["--preset", "pen_macmimic"]).wrist_track == "snap"
     old, new = tmp_path / "old", tmp_path / "new"
-    for d, args in ((old, {"task": "dexgo"}), (new, {"task": "dexgo", "wrist_track": "ramp"})):
+    for d, args in ((old, {"task": "dexgo"}), (new, {"task": "dexgo", "wrist_track": "ramp3"})):
         d.mkdir()
         (d / "last.json").write_text(json.dumps({"iteration": 3, "args": args}))
     resume = ["--task", "dexgo", "--init_parts", "all", "--init_from"]
     assert parse([*resume, str(old)]).wrist_track == "snap"
     assert parse([*resume, str(old / "last")]).wrist_track == "snap"
-    assert parse([*resume, str(new)]).wrist_track == "ramp"
+    assert parse([*resume, str(new)]).wrist_track == "ramp3"
     assert parse([*resume, str(old), "--wrist_track", "soft"]).wrist_track == "soft"
     assert parse([*resume, str(tmp_path / "missing")]).wrist_track == preset  # the resume itself fails on it
     assert parse(["--task", "dexgo", "--init_from", str(old), "--init_parts", "wm"]).wrist_track == preset

@@ -834,26 +834,97 @@ the whole task step: snap 566 / 578 ms, ramp 514 / 523 ms, soft 507 / 516 ms. Ra
 calls cost nothing measurable. Each tracking runs on its own trajectory, so ramp's and soft's ~10 % lower cost
 reflects their calmer contacts plus the shared machine's noise, not a cheaper step.
 
-**Choice: ramp is `dexgo_macmimic`'s default; snap stays selectable.** Ramp is the better candidate on drops in both
-groups: same-type -4.6 points against soft's -2.3, grasp change -10.2 against -7.1. It also has the lower physics
-peaks (5-6x below snap, soft 3.7x) and the smaller in-hand slip. Its time-out increase is about soft's: +24.7 vs +25.3
-points same-type, +26.4 vs +24.2 grasp change. Untrained, **neither candidate passes the "no offsetting time-out
-increase" test**: success falls 20 points same-type and 17 points on grasp change, because time-outs rise more than
-drops fall. The rise is the snap-trained actor's limit cycle (above). A run trained under ramp has to learn
-lower-gain wrist corrections and to come to rest for the stillness check; neither the reward nor the curriculum's
-success test asks for stillness. So ramp's net effect is unmeasured until a training run.
+**P3-m's choice, superseded by P3-n below.** Ramp was the better of the two: it cut drops more in both groups (same-type
+-4.6 points against soft's -2.3, grasp change -10.2 against -7.1), had the lower physics peaks (5-6x below snap, soft
+3.7x) and the smaller in-hand slip, and its time-out increase was about soft's (+24.7 vs +25.3 points same-type,
++26.4 vs +24.2 grasp change). Untrained, though, **neither passed the "no offsetting time-out increase" test**:
+success fell 20 points same-type and 17 points on grasp change. The rise is the snap-trained actor's limit cycle
+(above). Neither the reward nor the curriculum's success test asks for stillness, so whether a trained run would learn
+to settle under ramp is unmeasured.
 
-`p3c_s0` and every run from before the option resume and evaluate on snap.
+##### Landing ramps (ruling P3-n)
+
+Controller ruling P3-n: neither the full ramp nor soft becomes the default. A variant lands each step instead: the
+target ramps from the previous target to the new one over the first k of the 6 physics steps, then holds. It is
+`--wrist_track rampK` for K = 2..5 (`env.ramp_steps`); `ramp` stays k = 6. Snap and `ramp` are bit for bit as
+committed in e0fb8b1: checked against that commit's `env.py` (30 steps, randomized, both frames), and by
+`test_ramp_is_the_committed_ramp_bitwise` and `test_snap_is_the_earlier_step_bitwise`. The policy runs below also
+count, per time-out, whether the episode ever met the evaluation's default criteria without the stillness check for 5
+consecutive steps: "time-outs, stillness only" is the time-outs that held the pose but never came to rest. The count
+checks out: every success held the pose. Rerunning snap and ramp with the counter reproduced their earlier outcomes
+exactly.
+
+Free hand, a full step from rest:
+
+| tracking | reached at the step's end (pos / rot) | wrist speed at the step's end | peak lin. / ang. acceleration |
+|---|---|---|---|
+| snap | 0.98 / 0.96 | 11 cm/s | 197 m/s^2 / 262 rad/s^2 |
+| ramp (k = 6) | 0.80 / 0.81 | 59 cm/s | 39 / 62 |
+| ramp2 | 0.96 / 0.97 | 15 cm/s | 98 / 161 |
+| ramp3 | 0.94 / 0.98 | 20 cm/s | 66 / 110 |
+| ramp4 | 0.91 / 0.96 | 26 cm/s | 49 / 86 |
+
+Held library grasps, the same 184 grasps x 3 actions as above:
+
+| tracking | peak acc. median, P1 / P3 (m/s^2) | slip per step, mean (mm), P1 / P3 | spin per step (deg), P1 / P3 | dropped of 552 |
+|---|---|---|---|---|
+| snap | 189 / 325 | 2.02 / 4.85 | 2.64 / 7.01 | 11 |
+| ramp (k = 6) | 32 / 55 | 0.54 / 0.92 | 0.53 / 0.97 | 0 |
+| ramp2 | 94 / 163 | 1.43 / 3.43 | 1.95 / 4.64 | 9 |
+| ramp3 | 63 / 109 | 1.04 / 2.56 | 1.32 / 3.38 | 6 |
+| ramp4 | 47 / 82 | 0.65 / 1.34 | 0.84 / 1.88 | 2 |
+
+The 24 h policy, untrained on each, paired with the snap rows (the same specs, seeds and `--envs`):
+
+| goals | tracking | success % | drops % | time-outs % | time-outs, stillness only | unstable | median steps to success |
+|---|---|---|---|---|---|---|---|
+| same-type (2,208) | snap | 78.6 | 18.3 | 3.0 | 19 | 2 | 92 |
+| | ramp (k = 6) | 58.4 | 13.7 | 27.8 | 168 | 3 | 136 |
+| | **ramp2** | **79.5** | 16.2 | 4.2 | 25 | 2 | 101 |
+| | ramp3 | 77.0 | 14.9 | 8.0 | 61 | 3 | 111 |
+| | ramp4 | 71.1 | 15.0 | 13.8 | 116 | 2 | 124 |
+| grasp change (736) | snap | 65.8 | 30.3 | 3.9 | 4 | 0 | 101 |
+| | ramp (k = 6) | 49.2 | 20.1 | 30.3 | 52 | 3 | 142 |
+| | **ramp2** | **71.6** | 23.9 | 4.5 | 9 | 0 | 109 |
+| | ramp3 | 67.9 | 21.1 | 10.9 | 25 | 1 | 120 |
+| | ramp4 | 63.0 | 23.2 | 13.7 | 28 | 0 | 135 |
+
+Per same-type type for ramp2 (snap in brackets):
+- TL: success 88.3 (86.1), drops 8.7 (11.7).
+- RL: success 75.5 (74.0), drops 18.9 (22.3).
+- RTL: success 74.6 (75.5), drops 21.1 (20.9).
+
+Paired against snap, same-type ramp2 turns 177 of snap's 404 drops into successes and 145 of its 1,735 successes into
+drops. The drop cut is significant (McNemar, 200 vs 154 discordant pairs: p ~ 0.01); the +0.9 success is not. On grasp
+change, ramp2 turns 92 drops into successes against 46 successes into drops (success 102 vs 59 discordant pairs:
+p < 0.001).
+
+**Decision rule (P3-n):** the best k whose untrained same-type success is within ~2 points of snap's 78.6, while it cuts
+drops and peak acceleration, becomes the default.
+- ramp2 (79.5, +0.9) and ramp3 (77.0, -1.6) qualify; ramp4 (71.1) does not.
+- **ramp2 is the best of the two, so it is `dexgo_macmimic`'s default.** It has the higher success in both groups
+  (same-type +0.9 and grasp change +5.8 points over snap, against ramp3's -1.6 / +2.1) and the smaller time-out cost
+  (+1.2 / +0.6 points, against +5.0 / +7.0).
+- It still cuts drops: same-type 18.3 -> 16.2 %, grasp change 30.3 -> 23.9 %.
+- It halves the peak acceleration: 189 -> 94 m/s^2 for P1, 325 -> 163 for P3.
+- ramp3 cuts drops and peaks further (14.9 % / 21.1 %, 63 m/s^2) at 2.5-3.7 points of success against ramp2.
+
+`--wrist_track snap` stays selectable. `p3c_s0` and every run from before the option resume and evaluate on snap. With
+ramp2 the wrist's speed at the step's end (15 cm/s on a full step) is close to snap's (11 cm/s), so the actor's
+observation, which has no velocities, stays about as Markov as under snap.
 
 **Tests.**
-- `test_dexgo_env.py`: snap bit for bit the earlier step; the option and the soft solref; ramp's linear moving target,
-  starting from the previous target or the reset pose, ending on snap's target.
-- `test_wrist_tracks_step` and `test_rotation_wrap`, now parametrized over the three trackings. A full step reaches
-  snap 97-98 %, ramp 80 % (residual 20 %, ~6 mm), soft 90-93 % (residual 7-10 %), with no overshoot over the next
-  three steps. Peak acceleration: snap ~195, ramp ~38, soft ~53 m/s^2. Under ramp the slerp is checked at every
-  physics step across 180 deg.
-- `test_dexgo_sim.py`: the env option reaches the environment.
+- `test_dexgo_env.py`, bit for bit: snap against the step before the option; ramp (k = 6) against the e0fb8b1 ramp.
+- `test_dexgo_env.py`, the variants: `ramp_steps`; for every ramp, the target moves linearly k/n of the way and from
+  physics step n on is the new target itself, bit for bit, and holds (rampK lands at physics step K); the option and
+  the soft solref.
+- `test_wrist_tracks_step` and `test_rotation_wrap`, parametrized over all seven trackings. A full step reaches snap
+  97-98 %, ramp 80 % (residual 20 %), ramp2 96 %, ramp3 94-97 %, ramp4 91-96 %, ramp5 87-90 %, soft 90-93 %, with no
+  overshoot over the next three steps. The peak acceleration falls from ~195 m/s^2 (snap) to ~97 / 64 / 48 / 39
+  (ramp2-5) and ~38 (ramp). The slerp is checked at every physics step across 180 deg.
+- `test_dexgo_sim.py`: the option reaches the environment.
 - `test_dexgo_evaluate.py`: the evaluation takes the checkpoint's tracking, or the override.
-- `test_dex_presets.py`: the option is DexGO's; the preset is ramp; a resume keeps the checkpoint's tracking.
-- `test_dexgo_train.py`: args and meta record the tracking, and a resume of a pre-option checkpoint runs snap.
+- `test_dex_presets.py`: the option is DexGO's; the preset is ramp2; a resume keeps the checkpoint's tracking.
+- `test_dexgo_train.py`: args and meta record the preset's tracking; a run started with a ramp other than the preset's
+  resumes with its own.
 - R2-2: the cube, Hand 1 and pen record `wrist_track: snap` (the parser's default) and are otherwise unchanged.
