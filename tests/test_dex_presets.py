@@ -163,7 +163,7 @@ MACMIMIC25_81686F2 = {
 ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
             "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0,
             "wrist_noise_mult": 1.0, "goal_kernel_wide": 0.0, "keep_full_states": False,
-            "wrist_track": "snap", "wrist_pos_step": 0.03}  # fmt: skip
+            "wrist_track": "snap", "wrist_pos_step": 0.03, "torque_weight": 0.01}  # fmt: skip
 
 
 def test_reorient_presets_unchanged():
@@ -239,6 +239,11 @@ def test_dexgo_presets_and_options_on_other_tasks(capsys):
                        (["--preset", "pen_macmimic", "--wrist_track", "soft"], "--wrist_track"),
                        (["--task", "hand2-reorient", "--wrist_pos_step", "0.015"], "--wrist_pos_step"),
                        (["--preset", "pen_macmimic", "--wrist_pos_step", "0.03"], "--wrist_pos_step"),
+                       (["--task", "hand2-reorient", "--torque_weight", "0.0025"], "--torque_weight"),
+                       (["--preset", "pen_macmimic", "--torque_weight", "0.01"], "--torque_weight"),
+                       (["--task", "dexgo", "--torque_weight", "-0.01"], "--torque_weight"),
+                       (["--task", "dexgo", "--torque_weight", "nan"], "--torque_weight"),
+                       (["--task", "dexgo", "--torque_weight", "inf"], "--torque_weight"),
                        (["--task", "dexgo", "--wrist_pos_step", "0"], "--wrist_pos_step"),
                        (["--task", "dexgo", "--wrist_pos_step", "0.06"], "--wrist_pos_step"),
                        (["--task", "dexgo", "--wrist_track", "pd"], "--wrist_track")):  # fmt: skip
@@ -303,6 +308,31 @@ def test_dexgo_wrist_pos_step_option(tmp_path):
     assert parse([*resume, str(old), "--wrist_pos_step", "0.02"]).wrist_pos_step == 0.02
     assert parse([*resume, str(tmp_path / "missing")]).wrist_pos_step == 0.015  # the resume itself fails on it
     assert parse(["--task", "dexgo", "--init_from", str(old), "--init_parts", "wm"]).wrist_pos_step == 0.015
+
+
+def test_dexgo_torque_weight_option(tmp_path):
+    """Ruling P3-t: --torque_weight is DexGO's (an error on the other tasks, above, which record 0.01, the parser's
+    default and the paper's); the preset leaves it at 0.01 and the flag overrides it. A resumed run (--init_parts all)
+    keeps its checkpoint's weight unless the flag is given: a meta without the key resumes 0.01, one with 0.0025
+    resumes 0.0025; a partial init takes the default."""
+    assert "torque_weight" not in PRESETS["dexgo_macmimic"]
+    assert parse(["--task", "dexgo"]).torque_weight == 0.01
+    assert parse(["--task", "dexgo", "--torque_weight", "0.0025"]).torque_weight == 0.0025
+    assert parse(["--task", "dexgo", "--torque_weight", "0"]).torque_weight == 0.0
+    assert parse(["--preset", "pen_macmimic"]).torque_weight == 0.01
+    assert parse([]).torque_weight == 0.01
+    old, new = tmp_path / "old", tmp_path / "new"
+    for d, args in ((old, {"task": "dexgo"}), (new, {"task": "dexgo", "torque_weight": 0.0025})):
+        d.mkdir()
+        (d / "last.json").write_text(json.dumps({"iteration": 3, "args": args}))
+    resume = ["--task", "dexgo", "--init_parts", "all", "--init_from"]
+    assert parse([*resume, str(old)]).torque_weight == 0.01
+    assert parse([*resume, str(new)]).torque_weight == 0.0025
+    assert parse([*resume, str(new / "last")]).torque_weight == 0.0025
+    assert parse([*resume, str(new), "--torque_weight", "0.005"]).torque_weight == 0.005
+    assert parse([*resume, str(new), "--torque_weight", "0.01"]).torque_weight == 0.01
+    assert parse([*resume, str(tmp_path / "missing")]).torque_weight == 0.01  # the resume itself fails on it
+    assert parse(["--task", "dexgo", "--init_from", str(new), "--init_parts", "wm"]).torque_weight == 0.01
 
 
 def test_dexgo_records_the_head_memory_it_uses():

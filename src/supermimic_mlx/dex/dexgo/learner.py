@@ -59,8 +59,9 @@ its goal started, up to a replay's span of levels ago); the critic's input, the 
     d_rule = soft_drop(x1, memory, p)
     memory' = advance(memory, a, cmd1, p)
     d = 1 - (1 - d_rule)(1 - min(P_head(head_state(x1), critic_obs(x1, memory')), failure_clip) x use_fail)
-    r = reward(x1, memory, a, p, tau, d, goal_kernel_wide): a drop costs -30 x the step's termination probability
-          (goal_kernel_wide: the simulator's wide goal kernel W, 0 = the paper's kernel alone; ruling P3-h)
+    r = reward(x1, memory, a, p, tau, d, goal_kernel_wide, torque_weight): a drop costs -30 x the step's termination probability
+          (goal_kernel_wide: the simulator's wide goal kernel W, 0 = the paper's kernel alone; ruling P3-h;
+          torque_weight: the simulator's torque term's weight, the paper's 0.01; ruling P3-t)
     observation = actor_obs(x1, memory', the U(+-0.02 rad) finger noise if imag_obs_noise)
 
 Each start keeps its goal for the whole horizon (advance leaves the goal fields); rewards are per control step. Each
@@ -68,7 +69,7 @@ start's object's surface points (task.points[obj]) are gathered once per batch, 
 state serves the world model's inputs, the critic and the head (the noisy observation takes its own: the noise moves
 the links). The trainer sets `use_fail` and `widths` (the curriculum's per-task widths, Curriculum.widths) before a
 policy update (compiled inputs, as in the base class; `widths` starts at the curriculum's first, WIDTHS[0]).
-goal_kernel_wide is fixed at construction (a constant of the compiled updates), the environment's (--goal_kernel_wide).
+goal_kernel_wide is fixed at construction (a constant of the compiled updates), the environment's (--goal_kernel_wide); so is torque_weight (--torque_weight).
 
 Diagnostics (ruling P3-i; no change to the update): the compiled policy update also returns PI_DIAGNOSTICS, from the
 forward pass it already makes: the actor's pre-clip gradient norm; the objective's parts, each the mean over the starts
@@ -123,10 +124,12 @@ PI_DIAGNOSTICS = ("pi_gradnorm", *(f"imag_{k}" for k in OBJECTIVE_PARTS), "imag_
 
 class DexGoLearner(Learner):
     def __init__(self, task: DexGoTask, xi_dim: int, cfg: LearnerCfg, seed: int = 0,
-                 goal_kernel_wide: float = rw.GOAL_KERNEL_WIDE_OFF):  # fmt: skip
+                 goal_kernel_wide: float = rw.GOAL_KERNEL_WIDE_OFF, torque_weight: float = rw.W_TORQUE):  # fmt: skip
         """goal_kernel_wide: imagination's wide goal kernel W (reward.goal_kernel; 0: off, the paper's reward), the
-        simulator's (DexGoTaskEnv's goal_kernel_wide)."""
+        simulator's (DexGoTaskEnv's goal_kernel_wide); torque_weight: imagination's reward's torque term's weight
+        (0.01, the paper's), the simulator's (DexGoTaskEnv's torque_weight; ruling P3-t)."""
         self._goal_kernel_wide = rw.check_wide(goal_kernel_wide)  # read when the policy update is traced
+        self._torque_weight = rw.check_torque_weight(torque_weight)  # likewise
         on = [f for f in MACMIMIC_WM if getattr(cfg, f)]
         if on:
             raise ValueError(f"DexGoLearner: {', '.join(on)}: MacMimic's reorient world-model options (the cube's "
@@ -150,6 +153,11 @@ class DexGoLearner(Learner):
     def goal_kernel_wide(self) -> float:
         """The wide goal kernel's width W of imagination's reward (0: off), fixed at construction."""
         return self._goal_kernel_wide
+
+    @property
+    def torque_weight(self) -> float:
+        """The torque term's weight of imagination's reward, fixed at construction."""
+        return self._torque_weight
 
     @property
     def widths(self) -> mx.array:
@@ -330,7 +338,8 @@ class DexGoLearner(Learner):
             ctx = self.context(x1, nxt, xi, points, geo)  # also the next step's critic input
             p_fail = mx.minimum(mx.sigmoid(self.fail(self.head_features(x1, ctx))), c.failure_clip)
             d = 1 - (1 - d) * (1 - p_fail * self.use_fail)
-            r, terms, _ = rw.reward(x1, mem, a, p, tau, d, wide=self._goal_kernel_wide)
+            r, terms, _ = rw.reward(x1, mem, a, p, tau, d, wide=self._goal_kernel_wide,
+                                   torque_weight=self._torque_weight)
             weight = ((c.gamma * lam) ** t) * mx.stop_gradient(survival)
             for k, names in OBJECTIVE_PARTS.items():
                 parts[k] = parts[k] + weight * mx.stop_gradient(sum((terms[n] for n in names[1:]), terms[names[0]]))

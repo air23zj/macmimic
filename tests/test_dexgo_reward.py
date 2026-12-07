@@ -531,6 +531,60 @@ def test_goal_kernel_wide():
             R.check_wide(bad)
 
 
+def test_torque_weight():
+    """Ruling P3-t, --torque_weight: the default and an explicit 0.01 (the paper's W_TORQUE) are bit for bit the reward
+    as before the option, in reward_np and the MLX reward; 0.0025 scales the torque term by exactly 0.25 and leaves
+    every other term and E alone; 0 removes the term; negative, NaN and infinite weights are errors."""
+    rng = np.random.default_rng(62)
+    n = 32
+    x1, goal, _ = _random_worlds(rng, n)
+    sigma = rng.choice(WIDTHS, n)
+    action, a1, a2 = rng.uniform(-1, 1, (3, n, 26))
+    contact = (rng.random((n, 26)) < 0.3).astype(np.float64)
+    tau = np.clip(rng.normal(0, 0.8, (n, 20)), -2, 2)
+    drop = (rng.random(n) < 0.3).astype(np.float64)
+    args = (x1, goal, sigma, action, a1, a2, contact, tau, drop)
+    assert R.W_TORQUE == 0.01
+    r_ref, t_ref, E_ref = _paper_reward_np(*args)
+    for out in (R.reward_np(*args), R.reward_np(*args, torque_weight=0.01)):
+        np.testing.assert_array_equal(out[0], r_ref)
+        np.testing.assert_array_equal(out[2], E_ref)
+        for k in R.REWARD_TERMS:
+            np.testing.assert_array_equal(out[1][k], t_ref[k], err_msg=k)
+    f32 = lambda a: mx.array(np.asarray(a, np.float32))  # noqa: E731
+    mem = _mx(goal) | {"sigma": f32(sigma), "a1": f32(a1), "a2": f32(a2)}
+    xm, margs = f32(x1), (f32(action), f32(contact), f32(tau), f32(drop))
+    rm_ref, tm_ref, _ = _paper_reward_mx(xm, mem, *margs)
+    for out in (R.reward(xm, mem, *margs), R.reward(xm, mem, *margs, torque_weight=0.01)):
+        np.testing.assert_array_equal(_np(out[0]), _np(rm_ref))
+        for k in R.REWARD_TERMS:
+            np.testing.assert_array_equal(_np(out[1][k]), _np(tm_ref[k]), err_msg=k)
+    assert np.abs(t_ref["torque"]).min() > 0
+    for w in (0.0025, 0.0):
+        r, t, E = R.reward_np(*args, torque_weight=w)
+        np.testing.assert_array_equal(E, E_ref)
+        np.testing.assert_allclose(t["torque"], t_ref["torque"] * (w / 0.01), rtol=1e-12, atol=0)
+        for k in R.REWARD_TERMS:
+            if k != "torque":
+                np.testing.assert_array_equal(t[k], t_ref[k], err_msg=k)
+        np.testing.assert_allclose(r - r_ref, t["torque"] - t_ref["torque"], rtol=0, atol=1e-12)
+        rm, tm, _ = R.reward(xm, mem, *margs, torque_weight=w)
+        np.testing.assert_allclose(_np(tm["torque"]), _np(tm_ref["torque"]) * (w / 0.01), rtol=1e-6, atol=0)
+        for k in R.REWARD_TERMS:
+            if k != "torque":
+                np.testing.assert_array_equal(_np(tm[k]), _np(tm_ref[k]), err_msg=k)
+    assert (R.reward_np(*args, torque_weight=0.0)[1]["torque"] == 0).all()
+    assert R.check_torque_weight(0) == 0.0 and R.check_torque_weight(0.0025) == 0.0025
+    assert isinstance(R.check_torque_weight(1), float)
+    for bad in (-0.01, math.nan, math.inf):
+        with pytest.raises(ValueError, match="torque_weight"):
+            R.check_torque_weight(bad)
+        with pytest.raises(ValueError, match="torque_weight"):
+            R.reward_np(*args, torque_weight=bad)
+        with pytest.raises(ValueError, match="torque_weight"):
+            R.reward(xm, mem, *margs, torque_weight=bad)
+
+
 # ------------------------------------------------------------------ drop rule (Review Focus 4)
 def _x_obj(pC):
     """A state that differs only in the object's wrist-frame position."""

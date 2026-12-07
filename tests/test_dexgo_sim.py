@@ -246,6 +246,35 @@ def test_goal_kernel_wide_changes_only_the_reward():
             S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1, goal_kernel_wide=bad)
 
 
+def test_torque_weight_scales_the_torque_term():
+    """Ruling P3-t: DexGoTaskEnv(torque_weight=w) stores it (0.01, the paper's, by default) and hands it to reward_np.
+    Three environments (weights 0.01, 0.0025, 0) stepped from the same seed with the same actions: every record field
+    but the reward is identical, and with the torque term T of the default's reward the others' are r - T + w/0.01 T,
+    i.e. r(0.0025) - r(0) = 0.25 (r(0.01) - r(0)), the difference being negative somewhere. Bad weights are errors."""
+    n = 4
+    assert S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1).torque_weight == 0.01
+    envs = [_env(n, torque_weight=w) for w in (0.01, 0.0025, 0.0)]
+    assert [e.torque_weight for e in envs] == [0.01, 0.0025, 0.0]
+    for e in envs:
+        _pin(e, np.arange(n))
+    rng = np.random.default_rng(5)
+    gap = 0.0
+    for _ in range(4):
+        a = rng.uniform(-0.3, 0.3, (n, 26)).astype(np.float32)
+        (r0, _), (r1, _), (rz, _) = (e.step(a) for e in envs)
+        for k in r0:
+            if k != "reward":
+                np.testing.assert_array_equal(r0[k], r1[k], err_msg=k)
+                np.testing.assert_array_equal(r0[k], rz[k], err_msg=k)
+        t0 = r0["reward"].astype(np.float64) - rz["reward"]  # the default's torque term
+        np.testing.assert_allclose(r1["reward"].astype(np.float64) - rz["reward"], 0.25 * t0, rtol=0, atol=1e-5)
+        gap = max(gap, np.abs(t0).max())
+    assert gap > 1e-3, gap
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="torque_weight"):
+            S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1, torque_weight=bad)
+
+
 def test_wrist_track_reaches_the_env():
     """Ruling P3-m: DexGoTaskEnv hands wrist_track to its DexGoEnv (snap by default), in both modes; an unknown one is
     an error."""

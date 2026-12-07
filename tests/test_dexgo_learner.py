@@ -47,9 +47,10 @@ def _env(n, **kw) -> S.DexGoTaskEnv:
     return S.DexGoTaskEnv(n, OBJ, _lib(), seed=kw.pop("seed", 0), nthread=2, **kw)
 
 
-def _learner(task, wide: float = 0.0, **kw) -> DL.DexGoLearner:
-    """A tiny learner; wide: its goal_kernel_wide (0: the paper's reward)."""
-    return DL.DexGoLearner(task, T.XI_DIM, LearnerCfg(**{**TINY, **kw}), seed=0, goal_kernel_wide=wide)
+def _learner(task, wide: float = 0.0, torque_weight: float = R.W_TORQUE, **kw) -> DL.DexGoLearner:
+    """A tiny learner; wide: its goal_kernel_wide (0: the paper's reward); torque_weight: its torque term's weight."""
+    return DL.DexGoLearner(task, T.XI_DIM, LearnerCfg(**{**TINY, **kw}), seed=0, goal_kernel_wide=wide,
+                           torque_weight=torque_weight)
 
 
 def _pinned_records(env, steps: int, scale: float = 0.3, seed: int = 1, taus: list | None = None) -> list[dict]:
@@ -196,6 +197,10 @@ def test_options_rejected():
     for bad in (-1.0, math.nan, math.inf):  # the wide goal kernel's width (ruling P3-h): finite, >= 0
         with pytest.raises(ValueError, match="goal_kernel_wide"):
             _learner(task, wide=bad)
+    for bad in (-0.01, math.nan, math.inf):  # the torque term's weight (ruling P3-t): finite, >= 0
+        with pytest.raises(ValueError, match="torque_weight"):
+            _learner(task, torque_weight=bad)
+    assert _learner(task).torque_weight == R.W_TORQUE == 0.01 and _learner(task, torque_weight=0.0025).torque_weight == 0.0025
     _learner(task, imag_obs_noise=False, imag_obs_outliers=False)
     L = _learner(task, imag_push=False)
     with pytest.raises(NotImplementedError):
@@ -312,6 +317,32 @@ def test_imagined_step_matches_simulator(wide):
                                np.array(env.task.critic_obs(x1, env_next, xi1, pts))[keep], atol=1e-5)  # fmt: skip
     np.testing.assert_allclose(np.array(conts[0])[keep], 0.9, atol=1e-4)
     np.testing.assert_allclose(np.array(rs[0])[keep], r[keep] + 0.1 * R.R_DROP, atol=1e-3)
+
+
+def test_imagined_reward_takes_the_torque_weight():
+    """Ruling P3-t: the learner's torque_weight is imagination's reward's (default 0.01): on the same recorded step
+    (the world model returning the recorded x1 and contact, the actor the recorded action), weights 0.01 and 0.0025
+    give imagined rewards differing by exactly 0.75 x the 0.01 torque term (reward_np on the analytic torque), the
+    0.0025 reward being the higher."""
+    n = 16
+    env = _env(n, obs_noise=False)
+    rec = _pinned_records(env, 3)[2]
+    keep = ~rec["done"]
+    rs = {}
+    for w in (0.01, 0.0025):
+        L = _learner(env.task, horizon=2, imag_obs_noise=False, torque_weight=w)
+        a = mx.array(rec["action"])
+        L.actor = lambda obs, a=a: a
+        L.wm = _TrueWorld(rec["x1"], rec["contact"])
+        _, (_, r, _, _, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+        rs[w] = np.array(r[0], np.float64)
+    mem = {k: _np64(v) for k, v in T.unflatten_memory(mx.array(rec["m"])).items()}
+    x1, u, xi = (rec[k].astype(np.float64) for k in ("x1", "u", "xi"))
+    tau = np.clip(xi[:, 3:4] * (u[:, 6:] - x1[:, :20]) - xi[:, 4:5] * x1[:, 20:40], -2.0, 2.0)
+    t0 = R.reward_np(rec["x1"], mem, mem["sigma"], rec["action"], mem["a1"], mem["a2"], rec["contact"], tau,
+                     np.zeros(n, bool))[1]["torque"]  # fmt: skip
+    assert np.abs(t0[keep]).max() > 0.01
+    np.testing.assert_allclose((rs[0.0025] - rs[0.01])[keep], -0.75 * t0[keep], rtol=0, atol=2e-3)
 
 
 def test_imagined_observation_noise():

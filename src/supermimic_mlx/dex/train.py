@@ -30,7 +30,8 @@ Presets:
   reward (ruling P3-h, a deviation from the paper); a resumed run may switch it on or change it. --wrist_track
   {snap,ramp,ramp2..ramp5,soft} sets how the wrist follows its commanded step within a control step (rulings P3-m,
   P3-n; the preset's default is ramp2, snap is the earlier near-rigid weld); a resumed run keeps its checkpoint's unless
-  it is given.
+  it is given. --torque_weight W (default 0.01, the paper's) sets the reward's torque term's weight, in both rewards
+  (ruling P3-t); a resumed run keeps its checkpoint's unless it is given.
   Ruling P3-i: train_log.csv's last columns are the logged iteration's policy-update diagnostics (DexGoLearner's
   PI_DIAGNOSTICS) and the tasks whose curriculum level changed since the previous line; --keep_full_states keeps the
   full state at every checkpoint (state_NNNNNN.*), and a replay resumes from one into a new directory:
@@ -231,6 +232,10 @@ def parse(argv=None):
     a("--wrist_pos_step", type=float, default=0.03, help=f"--task {DEXGO_TASK}: the wrist's translation, metres per "
       "control step at |a_p| = 1 (0 < step <= 0.05); 0.03 the paper's; the DexGO preset's 0.015 (ruling P3-p: drops "
       "halve, a recorded deviation). A resumed run (--init_parts all) keeps its checkpoint's unless the flag is given")
+    a("--torque_weight", type=float, default=0.01, help=f"--task {DEXGO_TASK}: the weight of the reward's torque term "
+      "-w ||tau||^2, in the simulator's and imagination's reward alike (finite, >= 0); 0.01 the paper's (ruling P3-t: "
+      "a lower one lets the policy hold its grip harder, a recorded deviation). A resumed run (--init_parts all) "
+      "keeps its checkpoint's unless the flag is given")
     a("--keep_full_states", action="store_true", help=f"--task {DEXGO_TASK}: every checkpoint also keeps the full "
       "state (last.*'s content) as state_NNNNNN.* beside ckpt_NNNNNN, so a run can be replayed from any checkpoint: "
       "--init_from DIR/state_NNNNNN --init_parts all into a new --log_dir (ruling P3-i; ~24 MB each at the preset's sizes)")
@@ -322,6 +327,8 @@ def parse(argv=None):
             args.wrist_track = resumed_wrist_track(args.init_from, args.wrist_track)
         if args.init_from and args.init_parts == "all" and "wrist_pos_step" not in given:
             args.wrist_pos_step = resumed_wrist_pos_step(args.init_from, args.wrist_pos_step)
+        if args.init_from and args.init_parts == "all" and "torque_weight" not in given:
+            args.torque_weight = resumed_torque_weight(args.init_from, args.torque_weight)
     return args
 
 
@@ -347,6 +354,18 @@ def resumed_wrist_pos_step(init_from: str, default: float) -> float:
     except (OSError, ValueError):
         return default
     return (meta.get("args") or {}).get("wrist_pos_step", 0.03)
+
+
+def resumed_torque_weight(init_from: str, default: float) -> float:
+    """A resumed DexGO run's torque weight when --torque_weight is not given: the checkpoint's run's (its meta's args;
+    0.01, the paper's, for a run from before the option, ruling P3-t). default where the checkpoint's meta cannot be
+    read (the resume then fails on it)."""
+    try:
+        with open(checkpoint_path(init_from) + ".json") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return default
+    return (meta.get("args") or {}).get("torque_weight", 0.01)
 
 
 INIT_PARTS = ("pi", "wm", "fail", "critic")  # --init_parts' learner parts; DexGO also curriculum, or all alone
@@ -386,10 +405,12 @@ def _check_task_options(p: argparse.ArgumentParser, args, given: set) -> None:
             p.error("--wrist_pos_step must be in (0, 0.05] m per control step")
         if not (math.isfinite(args.goal_kernel_wide) and args.goal_kernel_wide >= 0):
             p.error("--goal_kernel_wide must be a finite width >= 0 (0: off, the paper's reward)")
+        if not (math.isfinite(args.torque_weight) and args.torque_weight >= 0):
+            p.error("--torque_weight must be a finite weight >= 0 (0.01: the paper's)")
         return
     bad = [f"--preset {args.preset}"] if PRESETS[args.preset].get("task") == DEXGO_TASK else []
     bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult", "goal_kernel_wide",
-                               "keep_full_states", "wrist_track", "wrist_pos_step") if k in given]  # fmt: skip
+                               "keep_full_states", "wrist_track", "wrist_pos_step", "torque_weight") if k in given]  # fmt: skip
     bad += [f"--init_parts {q}" for q in ("curriculum", "all") if q in args.init_parts.split(",")]
     if bad:
         p.error(f"{', '.join(bad)}: DexGO options, for --task {DEXGO_TASK} only")
@@ -629,7 +650,7 @@ def dexgo_env(args):
     """DexGO's training environment: the training objects that have grasps in --grasp_library's train split (loaded
     identity-checked against them), the first --num_objects of them (0: all), in DexGoTaskEnv's train mode (its wrist
     action in the wrist frame, plan Call 1), its reward with --goal_kernel_wide's wide goal kernel, its wrist tracking
-    --wrist_track's, its wrist translation step --wrist_pos_step's."""
+    --wrist_track's, its wrist translation step --wrist_pos_step's, its torque weight --torque_weight's."""
     from .dexgo.grasps import load_library
     from .dexgo.objects import train_objects
     from .dexgo.sim import DexGoTaskEnv
@@ -643,7 +664,8 @@ def dexgo_env(args):
     objects = objects[: args.num_objects or None]
     env = DexGoTaskEnv(args.num_envs, objects, {o.oid: library[o.oid] for o in objects}, seed=args.seed,
                        nthread=args.sim_threads, goal_kernel_wide=args.goal_kernel_wide,
-                       wrist_track=args.wrist_track, wrist_pos_step=args.wrist_pos_step)  # fmt: skip
+                       wrist_track=args.wrist_track, wrist_pos_step=args.wrist_pos_step,
+                       torque_weight=args.torque_weight)  # fmt: skip
     if env.env.action_frame != "wrist":
         raise RuntimeError("DexGO trains with the wrist action in the wrist frame (plan Call 1)")
     n = sum(len(library[o.oid]) for o in objects)
@@ -714,7 +736,11 @@ def main(argv=None):
         L = PenLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, ref=env.ref)
     elif dexgo:  # the head's true branch always on the next memory (L.cfg.head_true_memory), whatever the flag says
         # imagination's reward takes the simulator's wide goal kernel (--goal_kernel_wide; 0: the paper's reward)
-        L = DexGoLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, goal_kernel_wide=env.goal_kernel_wide)
+        L = DexGoLearner(env.task, env.xi.shape[1], lcfg, seed=args.seed, goal_kernel_wide=env.goal_kernel_wide,
+                        torque_weight=env.torque_weight)  # fmt: skip
+        if L.torque_weight != 0.01:  # reward.W_TORQUE, the paper's
+            print(f"[dex] {DEXGO_TASK}: torque weight {env.torque_weight:g} (simulator {env.torque_weight:g}, "
+                  f"imagination {L.torque_weight:g}; --torque_weight, ruling P3-t; the paper's 0.01)", flush=True)
         if L.goal_kernel_wide > 0:
             print(f"[dex] {DEXGO_TASK}: wide goal kernel W = {env.goal_kernel_wide:g} beside the paper's (simulator "
                   f"{env.goal_kernel_wide:g}, imagination {L.goal_kernel_wide:g}; --goal_kernel_wide, ruling P3-h)",
