@@ -928,3 +928,59 @@ observation, which has no velocities, stays about as Markov as under snap.
 - `test_dexgo_train.py`: args and meta record the preset's tracking; a run started with a ramp other than the preset's
   resumes with its own.
 - R2-2: the cube, Hand 1 and pen record `wrist_track: snap` (the parser's default) and are otherwise unchanged.
+
+#### The fresh run with the final recipe (`p3f_s0`, 2026-12-02 22:28 to 12-03 22:27)
+
+The first from-scratch run of the whole recipe: the elliptic cone, `--act_grad_clip 3`, `--wrist_track ramp2`, action
+noise 0.1 (`--preset dexgo_macmimic` at 09d6973), 24 h, solo, `--keep_full_states`.
+
+- **Learning.** All 15 tasks learned at 4.49 h (iteration 8960). The composite `p3c_s0` had them all unlocked at
+  8.2 h. No collapses (sim reward under 0.03 for 20 logged rows). The training metrics are flat from ~10 h: sim
+  reward ~0.16, 2.4-2.7 goals and ~1.0 drops per world-minute.
+- **Screens** (`--goals 1` every 3,000 iterations): same-type 68-79 at every checkpoint but one, 027000 (13.7 h):
+  82.6 / 74.6 / 69.6, drops 14.9 %. That one was a lucky draw (below).
+- **`--goals 4`** (1,288 test episodes each; default success, same-type / type change / full, drops):
+
+  | checkpoint | hours | same-type | type change | full | drops % |
+  |---|---|---|---|---|---|
+  | 021000 | 10.6 | 70.8 | 65.8 | 66.8 | 21.4 |
+  | **027000** | 13.7 | **78.4** | **71.0** | **74.5** | 20.0 |
+  | 036000 | 18.2 | 75.9 | 68.5 | 67.9 | 22.8 |
+  | 047269 | 24.0 | 74.3 | 71.2 | 65.2 | 21.4 |
+  | `p3c_s0` 046383 (snap, for comparison) | 24.0 | 79.5 | 68.5 | 67.9 | 23.8 |
+
+  027000 per type: TL 84.2, RL 79.9, RTL 71.2 / GL 75.0, TGL 67.9, RGL 70.1 / RTGL 74.5; training objects 79.9 /
+  78.1 / 72.8 with 15.2 % drops.
+- **Verdict.** Type change and full meet their targets (61.0 / 54.5) and beat the paper (67.8 / 60.5). Same-type
+  misses: 78.4 against 82.9, ~4 standard errors short, so the 16-goal evaluation was not run (ruling P3-o). Trained
+  under ramp2, drops fell from ~24 % to 20-21 % and same-type did not move. Drops are still ~80 % of the failures;
+  time-outs ~1-6 %.
+
+##### Is the translation step still the cause? (paired probe on 027000)
+
+The drop diagnosis's counterfactual, rerun on the ramp2-trained policy: the same 2,208 same-type episodes (16 goals,
+ramp2), as trained and with the policy's translation output halved (the wrist moves at most 1.5 cm per control step).
+
+| condition | success % | drops % | time-outs % | time-outs, stillness only | median steps to success |
+|---|---|---|---|---|---|
+| as trained | 77.3 | 16.1 | 6.6 | 91 | 87 |
+| translation x 0.5 | 76.4 | **8.1** | 15.6 | 150 | 136 |
+| (snap policy, as trained / x 0.5) | 78.6 / 82.2 | 18.3 / 7.3 | | | |
+
+Per type, drops TL 10.7 -> 5.4, RL 17.3 -> 8.2, RTL 20.2 -> 10.6. Halving the step turns 186 drops into successes
+and 74 successes into drops; the policy, trained for 3 cm steps, pays the rest back in time-outs. **Drops halve on
+both policies**, so the step's speed causes them, and training under ramp2 learned to avoid only part of it.
+
+A second failure mode for later: ~4 % of same-type episodes time out holding the goal pose without coming to rest
+(the evaluation's object speed under 2 cm/s). The reward and the curriculum's success test do not ask for stillness.
+
+**Ruling P3-p: the next run halves the translation step to 0.015 m** (`--wrist_pos_step`, the DexGO preset's;
+rotation 0.06 rad and everything else unchanged), a deviation from the paper's 3 cm. A fresh 24 h run, solo,
+screened every 3,000 iterations with `--goals 4` on the test objects (`--train_goals 0`): a standard error of ~1.2
+points against `--goals 1`'s ~2.3, whose best-of-13 draw misled at 027000.
+
+`--wrist_pos_step` (030de20): metres per control step at |a_p| = 1, 0.03 (the paper's) by default everywhere, 0.015
+in `dexgo_macmimic`. The simulator and the world model's executed action (`DexGoTask.executed`, imagination) read
+the same value. A resume keeps its checkpoint's step (0.03 for runs from before the option), and the evaluation uses
+the checkpoint's unless overridden and records it. The grasp-library tool stays at 0.03. With the default, stepping
+is bit for bit as before (tested in both action frames, snap and ramp2).
