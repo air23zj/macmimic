@@ -984,3 +984,80 @@ in `dexgo_macmimic`. The simulator and the world model's executed action (`DexGo
 the same value. A resume keeps its checkpoint's step (0.03 for runs from before the option), and the evaluation uses
 the checkpoint's unless overridden and records it. The grasp-library tool stays at 0.03. With the default, stepping
 is bit for bit as before (tested in both action frames, snap and ramp2).
+
+#### The halved translation step (`p3h_s0`, 2026-12-06 23:56 to 12-07 08:34): refuted
+
+**Run.** `dexgo_macmimic` at 87fde6b (ramp2, elliptic, clip 3, noise 0.1, translation step 0.015 m), solo apart
+from the user's own workloads from ~00:00 (load ~30-45; hours are inflated against a solo run). It stopped at
+iteration 8,000 because the launch command left out `--iterations 100000` (the default is 8,000). It was resumed in
+place from its full state (ruling P3-r: learner, optimizers, curriculum, iteration count and training clock; the
+replay refilled on the clock). DexGO's schedules do not depend on `--iterations`, so the procedure is unchanged.
+Lesson: copy a run's command from its `args.json`.
+
+**Equal-iteration comparison** (`--goals 4`, test objects; `p3f_s0`'s earlier checkpoints re-evaluated with goals 4
+for this, their goals-1 copies kept as `*_g1`):
+
+  | iteration | `p3h_s0` same / change / full, drops | `p3f_s0` same / change / full, drops |
+  |---|---|---|
+  | 3,000 | 13.6 / 13.4 / 9.8, 40.7 | |
+  | 6,000 | 39.3 / 37.9 / 34.2, 25.4 | |
+  | 9,000 | 48.4 / 47.6 / 42.4, 22.0 | 62.7 / 58.5 / 53.8, 28.8 |
+  | 12,000 | 49.1 / 49.5 / 44.6, 21.7 | 63.8 / 60.0 / 57.1, 26.5 |
+  | 15,000 | 58.5 / 58.3 / 58.2, 22.5 | 72.1 / 61.8 / 62.0, 24.5 |
+
+**Ruling P3-s** (set before the 12,000 screen): stop if it trails `p3f_s0` by more than 5 points same-type at both
+12,000 and 15,000. It trailed by 14.7 and 13.6 and was stopped at 15,000 (8.5 h). The halved step cuts drops a few
+points, but time-outs nearly triple (~30 % against ~11 % per type at 9,000) and learning is slower. The trained
+policy did not re-learn the timing as P3-p bet. The option stays; the preset goes back to 0.03 with the next recipe.
+
+**Where the time-outs were** (paired probes on both 9,000 checkpoints, same-type, goals 4, each at its own step).
+The halved step had 121 time-outs that never reached the pose, against 42. They are not the speed limit: in the last
+200 steps the translation output was small (|a_p| 0.14, saturated 3 % of steps) and the wrist moved 0.7 cm net. They
+stall far off, a median 3.3 cm and 62 deg away (`p3f_s0`'s are near misses, 0.6 cm and 15 deg). RL accounts for most:
+the rotation error grows from 58 deg at the start to 113 deg a quarter in, and ends at 106 deg (`p3f_s0`: 24 / 23).
+
+**The previous run plateaus.** `p3f_s0`'s goals-4 curve is 62.7 (9k), 63.8 (12k), 72.1 (15k), 70.8 (21k), 78.4 (27k),
+75.9 (36k), 74.3 (47k, 24 h) same-type, with every kernel width at 0.5 from ~27k. More hours do not reach 82.9.
+Drops (~20 %) are the ceiling.
+
+#### What the drops are (diagnosis on `p3f_s0` 027000, 2026-12-07)
+
+- **Where.** Same-type drops by start family: pinch 16.6 %, envelop_side 20.9 %, envelop_wrap 9.0 % (wrap to wrap
+  5.7 %). By length: under 15 cm 26.8 %, over 25 cm 9.0 %. Heavier objects (> 0.25 kg) 20.1 % against 13-14 %.
+  Friction makes no difference. The worst objects are all 10-16 cm (33-40 %).
+- **Does the learner see them coming?** One step ahead, both the termination head and the world model are calibrated
+  on real episodes: mean head p_fail 0.00081 per step against a real drop rate of 0.00076. 32-step imagined rollouts
+  from real states along the real actions and pulses agree in aggregate (P(drop within 32) imagined 0.025, real
+  0.023, AUC 0.98), but foresight is short:
+
+  | real drop in (steps) | 1-4 | 5-8 | 9-16 | 17-24 | 25-32 | 33-64 |
+  |---|---|---|---|---|---|---|
+  | imagined P(termination within 32) | 0.98 | 0.75 | 0.56 | 0.42 | 0.36 | 0.10-0.18 |
+
+  The slip that ends in a drop starts a median 54 steps (2.7 s) before it, longer than the 32-step horizon. The world
+  model's one-step slip is about 1.2x under the real one across the range (partly the norm of a noisy quantity, not a
+  blind spot). The head adds almost nothing over the drop rule on the predicted state.
+- **Untrained counterfactuals** (552 same-type episodes, goals 4):
+
+  | change | success % | drops % | time-outs % |
+  |---|---|---|---|
+  | as trained | 77.5 | 15.9 | 6.5 |
+  | translation command may change at most 0.5 / 0.25 per step | 69.0 / 56.7 | 14.0 / 13.2 | 17.0 / 30.1 |
+  | whole wrist command at most 0.5 per step | 68.5 | 12.9 | 18.7 |
+  | translation dead zone 0.03 / 0.05 / 0.10 (top speed kept) | 76.6 / 78.1 / 77.7 | 16.1 / 14.7 / 15.4 | 7.3 / 7.3 / 6.9 |
+  | finger PD stiffness x 1.5 (physics only) | 60.0 | 25.5 | 14.5 |
+
+  Every slowing lever buys a few drop points with many more time-outs. The dead zone does not touch the
+  stillness-only time-outs, so they are not small wrist commands. Stiffer fingers confuse a policy tuned to its own
+  finger dynamics, so that probe cannot say whether grip matters.
+- **Grip.** The policy loosens its grip after the start: summed squared finger torque 3.0 in the first quarter, 1.9
+  in the middle (drops and successes alike; the 2 N m limit is reached in under 5 % of steps). The torque penalty is
+  -0.02 to -0.03 per step against ~0.35 of goal kernel.
+
+**Ruling P3-t: the next run lowers the torque penalty's weight from 0.01 to 0.0025** (`--torque_weight`, 404df2c; the
+paper's 0.01 stays the default) on the paper's 3 cm step, otherwise `p3f_s0`'s recipe. Drops cap the policy and are
+slip-driven. Imagination cannot plan against most of them, so the policy needs a margin, and this lever costs no
+speed. MuJoCo's softer contacts plausibly need a firmer grip than the paper's simulator for the same hold. A recorded
+deviation from the paper's reward. `p3t_s0` started 2026-12-07 08:34 at 404df2c (its args diffed against `p3f_s0`'s:
+only the log directory, `--wrist_pos_step 0.03` and `--torque_weight 0.0025` differ). It is screened like `p3h_s0`
+and stopped by the same equal-iteration rule.
