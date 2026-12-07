@@ -1061,3 +1061,44 @@ speed. MuJoCo's softer contacts plausibly need a firmer grip than the paper's si
 deviation from the paper's reward. `p3t_s0` started 2026-12-07 08:34 at 404df2c (its args diffed against `p3f_s0`'s:
 only the log directory, `--wrist_pos_step 0.03` and `--torque_weight 0.0025` differ). It is screened like `p3h_s0`
 and stopped by the same equal-iteration rule.
+
+#### The lower torque weight (`p3t_s0`, 2026-12-07 08:34 to 13:49): refuted
+
+Goals-4 screens (same-type / type change / full, drops %), against `p3f_s0` at equal iterations:
+
+| it | `p3t_s0` | `p3f_s0` | `p3h_s0` (halved step) |
+|---|---|---|---|
+| 3,000 (1.50 h) | 10.0 / 17.2 / 8.2, 39.4 | not screened | 13.6 / 13.4 / 9.8, 40.7 |
+| 6,000 (3.04 h) | 37.1 / 38.4 / 32.6, 31.0 | not screened | 39.3 / 37.9 / 34.2, 25.4 |
+| 9,000 (4.70 h; `p3f` 4.51 h) | 45.5 / 46.6 / 44.0, 27.3 | 62.7 / 58.5 / 53.8, 28.8 | 48.4 / 47.6 / 42.4, 22.0 |
+
+Stopped at it 9,950 (ruling P3-u), before the equal-iteration rule's 12k / 15k checks: 17 points behind at 9k, and a
+probe of the 9k checkpoint (same-type, goals 4, every step recorded) shows why:
+
+| 9k checkpoint | success | drops | time-outs | stillness-only time-outs | finger \|tau\|^2, drop episodes (first quarter / middle / last 20 steps) |
+|---|---|---|---|---|---|
+| `p3t_s0` (0.0025) | 46.4 | 26.8 | 26.8 | 108 of 552 | 3.79 / 3.84 / 3.18 |
+| `p3f_s0` (0.01) | 61.4 | 25.9 | 12.7 | 28 of 552 | 3.04 / 1.92 / 1.57 |
+
+The lower weight did what it was meant to (twice the mid-episode finger torque), and drops did not move. The extra
+time-outs are episodes that reach the goal but never hold still for the evaluator: training's success has no
+stillness check, and the torque penalty was what kept the fingers calm. In both runs the drop episodes lose finger
+contacts on the way down (fingers in contact 2.9 -> 2.5 -> 1.9; contact force 52 -> 42 -> 27 N). Grip torque is not
+what drops depend on.
+
+Two more probes on `p3f_s0` 027000 rule out the other cheap explanations:
+
+- **The critic already sees drops coming.** Its value on the real states of 552 recorded same-type episodes falls
+  before a drop: AUC (lower value = drop episode, against never-drop episodes) 0.96 at 1-8 steps before, 0.78 at 17-32,
+  0.70 at 49-64, 0.63 at 97-128, 0.50 beyond (position-matched: 0.76 / 0.65 / 0.59). That is as good as a classifier
+  trained directly on the same data (0.73 at 1-16 steps). A critic fit on real returns would add little.
+- **Harder friction does not hold better.** The same checkpoint under impratio 30: 62.9 % / drops 34.6 %; impratio 100:
+  18.7 % / 75.7 % (10: 77.5 / 15.9). Not a lever.
+
+In imagination the drop term is about 1 % of the objective (its 26-27k: kernel +11.6, cover +0.8, torque and
+smoothness -1.2, drop -0.5, the critic's bootstrap +43.6). The policy is warned and pays little for ignoring it.
+
+**Ruling P3-u: P3-t refuted (the torque weight stays 0.01, the paper's); the next lever is the drop penalty, -30 ->
+-90** (`--drop_penalty`, a recorded deviation from the paper). It is screened as a fine-tune of `p3f_s0` from its
+27,000 full state (`--init_parts all`) for about 6,000 iterations against `p3f_s0`'s own continuation (goals-4
+same-type 78.4 at 27k, 75.9 at 36k, 74.3 at 47k). Only a lever that lifts that plateau earns a fresh 24 h run.
