@@ -134,17 +134,19 @@ class DexGoTaskEnv:
                  nthread: int | None = None, randomize: bool | None = None, obs_noise: bool | None = None,
                  max_steps: int | None = None, goal_kernel_wide: float = rw.GOAL_KERNEL_WIDE_OFF,
                  wrist_track: str = "snap", wrist_pos_step: float = WRIST_POS_STEP,
-                 torque_weight: float = rw.W_TORQUE):  # fmt: skip
+                 torque_weight: float = rw.W_TORQUE, drop_penalty: float = rw.R_DROP):  # fmt: skip
         """objects: the objects worlds may hold; library: {oid: grasps}, from grasps.load_library(path, objects) (every
         object needs grasps, else ValueError); randomize, obs_noise, max_steps: None for the mode's defaults;
         goal_kernel_wide: the reward's wide goal kernel W (0: off, the paper's reward; reward.check_wide); wrist_track:
         how the wrist follows its target within a control step (env.WRIST_TRACKS; ruling P3-m); wrist_pos_step: its
         translation per control step at |a_p| = 1, m (env.DexGoEnv; ruling P3-p), also the task's executed action;
-        torque_weight: the reward's torque term's weight (0.01, the paper's; reward.check_torque_weight; ruling P3-t)."""
+        torque_weight: the reward's torque term's weight (0.01, the paper's; reward.check_torque_weight; ruling P3-t);
+        drop_penalty: the reward of a drop (-30, the paper's; <= 0; reward.check_drop_penalty; ruling P3-u)."""
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, not {mode!r}")
         self.goal_kernel_wide = rw.check_wide(goal_kernel_wide)
         self.torque_weight = rw.check_torque_weight(torque_weight)
+        self.drop_penalty = rw.check_drop_penalty(drop_penalty)
         self.N, self.mode, self.objects = num_envs, mode, list(objects)
         self.train = mode == "train"
         randomize = self.train if randomize is None else bool(randomize)
@@ -396,7 +398,8 @@ class DexGoTaskEnv:
             nc1 = rw.no_contact_np(m0["no_contact"], contact)
             drop = rw.drop_np(x1, m0["anchor"], m0["C_p"], nc1)
             r, _, E = rw.reward_np(x1, m0, m0["sigma"], a, m0["a1"], m0["a2"], contact, s1["finger_tau"], drop,
-                                   wide=self.goal_kernel_wide, torque_weight=self.torque_weight)  # fmt: skip
+                                   wide=self.goal_kernel_wide, torque_weight=self.torque_weight,
+                                   drop_penalty=self.drop_penalty)  # fmt: skip
             self.succ = np.where(E < m0["sigma"], self.succ + 1, 0)
             self.succ1 = np.where(E < TOLERANCE, self.succ1 + 1, 0)
             if not self.train:

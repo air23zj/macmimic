@@ -47,10 +47,12 @@ def _env(n, **kw) -> S.DexGoTaskEnv:
     return S.DexGoTaskEnv(n, OBJ, _lib(), seed=kw.pop("seed", 0), nthread=2, **kw)
 
 
-def _learner(task, wide: float = 0.0, torque_weight: float = R.W_TORQUE, **kw) -> DL.DexGoLearner:
-    """A tiny learner; wide: its goal_kernel_wide (0: the paper's reward); torque_weight: its torque term's weight."""
+def _learner(task, wide: float = 0.0, torque_weight: float = R.W_TORQUE, drop_penalty: float = R.R_DROP,
+             **kw) -> DL.DexGoLearner:
+    """A tiny learner; wide: its goal_kernel_wide (0: the paper's reward); torque_weight: its torque term's weight;
+    drop_penalty: its drop's reward."""
     return DL.DexGoLearner(task, T.XI_DIM, LearnerCfg(**{**TINY, **kw}), seed=0, goal_kernel_wide=wide,
-                           torque_weight=torque_weight)
+                           torque_weight=torque_weight, drop_penalty=drop_penalty)
 
 
 def _pinned_records(env, steps: int, scale: float = 0.3, seed: int = 1, taus: list | None = None) -> list[dict]:
@@ -201,6 +203,10 @@ def test_options_rejected():
         with pytest.raises(ValueError, match="torque_weight"):
             _learner(task, torque_weight=bad)
     assert _learner(task).torque_weight == R.W_TORQUE == 0.01 and _learner(task, torque_weight=0.0025).torque_weight == 0.0025
+    for bad in (0.01, math.nan, math.inf, -math.inf):  # the drop's reward (ruling P3-u): finite, <= 0
+        with pytest.raises(ValueError, match="drop_penalty"):
+            _learner(task, drop_penalty=bad)
+    assert _learner(task).drop_penalty == R.R_DROP == -30.0 and _learner(task, drop_penalty=-90.0).drop_penalty == -90.0
     _learner(task, imag_obs_noise=False, imag_obs_outliers=False)
     L = _learner(task, imag_push=False)
     with pytest.raises(NotImplementedError):
@@ -343,6 +349,30 @@ def test_imagined_reward_takes_the_torque_weight():
                      np.zeros(n, bool))[1]["torque"]  # fmt: skip
     assert np.abs(t0[keep]).max() > 0.01
     np.testing.assert_allclose((rs[0.0025] - rs[0.01])[keep], -0.75 * t0[keep], rtol=0, atol=2e-3)
+
+
+def test_imagined_reward_takes_the_drop_penalty():
+    """Ruling P3-u: the learner's drop_penalty is imagination's reward's (default -30): on the same recorded step (the
+    world model returning the recorded x1 and contact, the actor the recorded action, the termination head saturated so
+    the drop probability is the failure clip 0.1), penalties -30 (the default) and -90 give imagined rewards differing
+    by exactly 0.1 x 60 = 6, every other term alike, the -90 reward being the lower."""
+    n = 16
+    env = _env(n, obs_noise=False)
+    rec = _pinned_records(env, 3)[2]
+    keep = ~rec["done"]
+    rs = {}
+    for pen in (None, -30.0, -90.0):
+        L = _learner(env.task, horizon=2, imag_obs_noise=False, **({} if pen is None else {"drop_penalty": pen}))
+        a = mx.array(rec["action"])
+        L.actor = lambda obs, a=a: a
+        L.wm = _TrueWorld(rec["x1"], rec["contact"])
+        L.fail = lambda f: mx.full(f.shape[:-1], 10.0)
+        L.use_fail = 1.0
+        _, (_, r, _, _, _) = L._rollout(_start(rec), mx.array(0.0), mx.random.key(0))
+        rs[pen] = np.array(r[0], np.float64)
+    np.testing.assert_array_equal(rs[None], rs[-30.0])
+    assert keep.any()
+    np.testing.assert_allclose((rs[-30.0] - rs[-90.0])[keep], 0.1 * 60.0, rtol=0, atol=2e-3)
 
 
 def test_imagined_observation_noise():

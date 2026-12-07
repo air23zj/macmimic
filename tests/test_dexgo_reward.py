@@ -585,6 +585,62 @@ def test_torque_weight():
             R.reward(xm, mem, *margs, torque_weight=bad)
 
 
+def test_drop_penalty():
+    """Ruling P3-u, --drop_penalty: the default and an explicit -30 (R_DROP, the paper's) are bit for bit the reward as
+    before the option, in reward_np and the MLX reward; -90 triples the drop term and leaves every other term and E
+    alone; 0 removes it; positive, NaN and infinite penalties are errors."""
+    rng = np.random.default_rng(63)
+    n = 32
+    x1, goal, _ = _random_worlds(rng, n)
+    sigma = rng.choice(WIDTHS, n)
+    action, a1, a2 = rng.uniform(-1, 1, (3, n, 26))
+    contact = (rng.random((n, 26)) < 0.3).astype(np.float64)
+    tau = np.clip(rng.normal(0, 0.8, (n, 20)), -2, 2)
+    drop = (rng.random(n) < 0.3).astype(np.float64)
+    drop[:2] = (0.0, 1.0)
+    drop[2:6] = rng.random(4)  # probabilities, as in imagination
+    args = (x1, goal, sigma, action, a1, a2, contact, tau, drop)
+    assert R.R_DROP == -30.0
+    r_ref, t_ref, E_ref = _paper_reward_np(*args)
+    for out in (R.reward_np(*args), R.reward_np(*args, drop_penalty=-30.0)):
+        np.testing.assert_array_equal(out[0], r_ref)
+        np.testing.assert_array_equal(out[2], E_ref)
+        for k in R.REWARD_TERMS:
+            np.testing.assert_array_equal(out[1][k], t_ref[k], err_msg=k)
+    f32 = lambda a: mx.array(np.asarray(a, np.float32))  # noqa: E731
+    mem = _mx(goal) | {"sigma": f32(sigma), "a1": f32(a1), "a2": f32(a2)}
+    xm, margs = f32(x1), (f32(action), f32(contact), f32(tau), f32(drop))
+    rm_ref, tm_ref, _ = _paper_reward_mx(xm, mem, *margs)
+    for out in (R.reward(xm, mem, *margs), R.reward(xm, mem, *margs, drop_penalty=-30.0)):
+        np.testing.assert_array_equal(_np(out[0]), _np(rm_ref))
+        for k in R.REWARD_TERMS:
+            np.testing.assert_array_equal(_np(out[1][k]), _np(tm_ref[k]), err_msg=k)
+    assert np.abs(t_ref["drop"]).min() == 0 and np.abs(t_ref["drop"]).max() > 0
+    for pen in (-90.0, 0.0):
+        r, t, E = R.reward_np(*args, drop_penalty=pen)
+        np.testing.assert_array_equal(E, E_ref)
+        np.testing.assert_allclose(t["drop"], t_ref["drop"] * (pen / -30.0), rtol=1e-12, atol=0)
+        for k in R.REWARD_TERMS:
+            if k != "drop":
+                np.testing.assert_array_equal(t[k], t_ref[k], err_msg=k)
+        np.testing.assert_allclose(r - r_ref, t["drop"] - t_ref["drop"], rtol=0, atol=1e-12)
+        rm, tm, _ = R.reward(xm, mem, *margs, drop_penalty=pen)
+        np.testing.assert_allclose(_np(tm["drop"]), _np(tm_ref["drop"]) * (pen / -30.0), rtol=1e-6, atol=0)
+        for k in R.REWARD_TERMS:
+            if k != "drop":
+                np.testing.assert_array_equal(_np(tm[k]), _np(tm_ref[k]), err_msg=k)
+    assert (R.reward_np(*args, drop_penalty=0.0)[1]["drop"] == 0).all()
+    assert R.check_drop_penalty(0) == 0.0 and R.check_drop_penalty(-90) == -90.0
+    assert isinstance(R.check_drop_penalty(-1), float)
+    for bad in (30.0, 1e-9, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="drop_penalty"):
+            R.check_drop_penalty(bad)
+        with pytest.raises(ValueError, match="drop_penalty"):
+            R.reward_np(*args, drop_penalty=bad)
+        with pytest.raises(ValueError, match="drop_penalty"):
+            R.reward(xm, mem, *margs, drop_penalty=bad)
+
+
 # ------------------------------------------------------------------ drop rule (Review Focus 4)
 def _x_obj(pC):
     """A state that differs only in the object's wrist-frame position."""

@@ -32,6 +32,9 @@ simulator and imagination take the same W (DexGoTaskEnv's and DexGoLearner's goa
 The torque weight (ruling P3-t; --torque_weight, default W_TORQUE = 0.01, the paper's): r_torque = -torque_weight
 ||tau||^2 in the simulator's and imagination's reward alike; a lower one lets the policy hold its grip harder, which
 MuJoCo's softer contacts plausibly need more than the paper's simulator (a recorded deviation, not the default).
+The drop penalty (ruling P3-u; --drop_penalty, default R_DROP = -30, the paper's; <= 0): r_drop = drop_penalty drop in
+both rewards; drops cap the trained policy and in imagination the term is a small part of the objective, so a larger
+penalty (a recorded deviation, not the default) makes the policy weigh them.
 
 Drop (my call, plan Call 2): the object centre more than 15 cm (wrist frame) from the segment [anchor, C*_p], the anchor
 being its position when the current goal started, or 10 steps without any contact. Imagination's soft version replaces
@@ -304,6 +307,14 @@ def check_torque_weight(w) -> float:
     return v
 
 
+def check_drop_penalty(r) -> float:
+    """The drop's reward as a float: finite and <= 0 (0: no drop cost), else ValueError."""
+    v = float(r)
+    if not (math.isfinite(v) and v <= 0):
+        raise ValueError(f"drop_penalty: a finite reward <= 0 (the paper's: {R_DROP}), got {r!r}")
+    return v
+
+
 def goal_kernel_np(E, sigma, wide: float = GOAL_KERNEL_WIDE_OFF) -> np.ndarray:
     """The goal term r_kernel of errors E at the width sigma: the paper's exp(-E^2 / (2 sigma^2)); with wide W > 0
     (ruling P3-h, a deviation from the paper) the mean of it and exp(-E^2 / (2 W^2)). Float64."""
@@ -324,12 +335,15 @@ def goal_kernel(E: mx.array, sigma, wide: float = GOAL_KERNEL_WIDE_OFF) -> mx.ar
 
 def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop,
               wide: float = GOAL_KERNEL_WIDE_OFF,
-              torque_weight: float = W_TORQUE) -> tuple[np.ndarray, dict, np.ndarray]:  # fmt: skip
+              torque_weight: float = W_TORQUE,
+              drop_penalty: float = R_DROP) -> tuple[np.ndarray, dict, np.ndarray]:  # fmt: skip
     """Step reward at the post-step state x1: the kernel width sigma, this step's action and the two before (a1, a2),
     the 26 contact flags, the finger torques (20) and the drop flag; wide: the wide goal kernel's width (goal_kernel_np;
-    0: the paper's reward); torque_weight: the torque term's weight (check_torque_weight). Returns (r, terms, E), float64 (N,): terms holds the REWARD_TERMS, whose sum is r; E is
-    E_t (for the curriculum's checks, not a reward term; wide leaves it alone)."""
+    0: the paper's reward); torque_weight: the torque term's weight (check_torque_weight); drop_penalty: the
+    drop's reward (check_drop_penalty). Returns (r, terms, E), float64 (N,): terms holds the REWARD_TERMS, whose sum is
+    r; E is E_t (for the curriculum's checks, not a reward term; wide leaves it alone)."""
     torque_weight = check_torque_weight(torque_weight)
+    drop_penalty = check_drop_penalty(drop_penalty)
     E = kernel_error_np(errors_np(x1, goal))
     sigma = np.asarray(sigma, np.float64)
     a, a1, a2, tau = (np.asarray(v, np.float64) for v in (action, a1, a2, tau))
@@ -338,15 +352,18 @@ def reward_np(x1, goal: dict, sigma, action, a1, a2, contact, tau, drop,
              "cover": W_COVER * np.asarray(contact, np.float64)[..., :NUM_TIPS].mean(-1),
              "torque": -torque_weight * (tau * tau).sum(-1),
              "smooth": -W_SMOOTH * (jerk * jerk).sum(-1),
-             "drop": R_DROP * np.asarray(drop, np.float64)}  # fmt: skip
+             "drop": drop_penalty * np.asarray(drop, np.float64)}  # fmt: skip
     return sum(terms[k] for k in REWARD_TERMS), terms, E
 
 
 def reward(x1: mx.array, mem: dict, action: mx.array, contact: mx.array, tau: mx.array, drop: mx.array,
-           wide: float = GOAL_KERNEL_WIDE_OFF, torque_weight: float = W_TORQUE):  # fmt: skip
+           wide: float = GOAL_KERNEL_WIDE_OFF, torque_weight: float = W_TORQUE,
+           drop_penalty: float = R_DROP):  # fmt: skip
     """MLX reward_np: sigma, a1 and a2 from mem; contact (..., 26) flags or probabilities, drop a flag or probability;
-    wide and torque_weight Python floats (goal_kernel; check_torque_weight). Returns (r, terms, E)."""
+    wide, torque_weight and drop_penalty Python floats (goal_kernel; check_torque_weight;
+    check_drop_penalty). Returns (r, terms, E)."""
     torque_weight = check_torque_weight(torque_weight)
+    drop_penalty = check_drop_penalty(drop_penalty)
     E = kernel_error(errors(x1, mem))
     sigma = mem["sigma"]
     jerk = action - 2 * mem["a1"] + mem["a2"]
@@ -354,7 +371,7 @@ def reward(x1: mx.array, mem: dict, action: mx.array, contact: mx.array, tau: mx
              "cover": W_COVER * contact[..., :NUM_TIPS].astype(x1.dtype).mean(-1),
              "torque": -torque_weight * (tau * tau).sum(-1),
              "smooth": -W_SMOOTH * (jerk * jerk).sum(-1),
-             "drop": R_DROP * drop.astype(x1.dtype)}  # fmt: skip
+             "drop": drop_penalty * drop.astype(x1.dtype)}  # fmt: skip
     return sum(terms[k] for k in REWARD_TERMS), terms, E
 
 

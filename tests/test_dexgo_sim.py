@@ -275,6 +275,30 @@ def test_torque_weight_scales_the_torque_term():
             S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1, torque_weight=bad)
 
 
+def test_drop_penalty_reaches_reward_np(monkeypatch):
+    """Ruling P3-u: DexGoTaskEnv(drop_penalty=p) stores it (-30, the paper's, by default) and hands it to reward_np, as
+    the keyword drop_penalty, on every step; positive, NaN and infinite penalties are errors."""
+    assert S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1).drop_penalty == -30.0
+    n, seen = 4, []
+    real = S.rw.reward_np
+
+    def spy(*a, **kw):
+        seen.append(kw.get("drop_penalty"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(S.rw, "reward_np", spy)
+    for pen in (-30.0, -90.0, 0.0):
+        env = _env(n, drop_penalty=pen)
+        assert env.drop_penalty == pen
+        _pin(env, np.arange(n))
+        seen.clear()
+        env.step(np.zeros((n, 26), np.float32))
+        assert seen and set(seen) == {pen}, (pen, seen)
+    for bad in (1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="drop_penalty"):
+            S.DexGoTaskEnv(2, OBJ, _lib(), nthread=1, drop_penalty=bad)
+
+
 def test_wrist_track_reaches_the_env():
     """Ruling P3-m: DexGoTaskEnv hands wrist_track to its DexGoEnv (snap by default), in both modes; an unknown one is
     an error."""

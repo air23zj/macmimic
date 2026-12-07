@@ -81,6 +81,7 @@ def test_dexgo_smoke_run(tmp_path, extra):
     # ruling P3-p: the preset's wrist translation step, recorded likewise
     assert args["wrist_pos_step"] == meta["args"]["wrist_pos_step"] == PRESETS["dexgo_macmimic"]["wrist_pos_step"]
     assert args["torque_weight"] == meta["args"]["torque_weight"] == 0.01  # ruling P3-t: the paper's, recorded
+    assert args["drop_penalty"] == meta["args"]["drop_penalty"] == -30.0  # ruling P3-u: the paper's, recorded
     Curriculum().load_state_dict(meta["curriculum"])
     assert json.load(open(os.path.join(d, "last.json"))) == meta
     rows = list(csv.DictReader(open(os.path.join(d, "checkpoints.csv"))))
@@ -243,7 +244,7 @@ def test_dexgo_resume_in_place(tmp_path):
     d = str(tmp_path / "run")
     track = next(t for t in ("ramp3", "ramp2") if t != PRESETS["dexgo_macmimic"]["wrist_track"])
     _run(d, *argv, "--stop_after", "3", "--wrist_track", track, "--wrist_pos_step", "0.02",
-         "--torque_weight", "0.0025")
+         "--torque_weight", "0.0025", "--drop_penalty", "-90")
     first = load_tree(os.path.join(d, "last"))
     m1, steps1 = first["meta"], 16 + 2 + 3 + 2  # the warm-up, then iterations 0-2 (2.5 steps each)
     assert m1["iteration"] == 3 and m1["sim_steps"] == steps1 * 64 and "resumed_from" not in m1
@@ -254,6 +255,7 @@ def test_dexgo_resume_in_place(tmp_path):
     assert m1["args"]["wrist_track"] == json.loads(args1)["wrist_track"] == track
     assert m1["args"]["wrist_pos_step"] == json.loads(args1)["wrist_pos_step"] == 0.02  # not the preset's 0.015
     assert m1["args"]["torque_weight"] == json.loads(args1)["torque_weight"] == 0.0025
+    assert m1["args"]["drop_penalty"] == json.loads(args1)["drop_penalty"] == -90.0
     json.dump(m1 | {"wall_time": wall0}, open(os.path.join(d, "last.json"), "w"))
 
     t0 = time.time()
@@ -263,6 +265,7 @@ def test_dexgo_resume_in_place(tmp_path):
     assert f"wrist tracking {track} (--wrist_track" in out, out[-2000:]
     assert "translation step 0.02 m (--wrist_pos_step" in out, out[-2000:]  # the resume kept the run's, not 0.015
     assert "torque weight 0.0025 (simulator 0.0025, imagination 0.0025; --torque_weight" in out, out[-2000:]
+    assert "drop penalty -90 (simulator -90, imagination -90; --drop_penalty" in out, out[-2000:]
     t = load_tree(os.path.join(d, "last"))
     m = t["meta"]
     assert m["iteration"] == 6 and m["sim_steps"] == 2 * steps1 * 64
@@ -294,6 +297,7 @@ def test_dexgo_resume_in_place(tmp_path):
     assert (ra["init_parts"], ra["goal_kernel_wide"], ra["wrist_track"]) == ("all", 4.0, track)
     assert ra["wrist_pos_step"] == m["args"]["wrist_pos_step"] == 0.02
     assert ra["torque_weight"] == m["args"]["torque_weight"] == 0.0025
+    assert ra["drop_penalty"] == m["args"]["drop_penalty"] == -90.0
     assert m["args"]["goal_kernel_wide"] == 4.0 and m["args"]["wrist_track"] == track
     assert "is not empty" in _fails(d, *argv, "--init_from", os.path.join(d, "last"), "--init_parts", "wm")
 

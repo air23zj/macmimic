@@ -163,7 +163,7 @@ MACMIMIC25_81686F2 = {
 ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
             "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0,
             "wrist_noise_mult": 1.0, "goal_kernel_wide": 0.0, "keep_full_states": False,
-            "wrist_track": "snap", "wrist_pos_step": 0.03, "torque_weight": 0.01}  # fmt: skip
+            "wrist_track": "snap", "wrist_pos_step": 0.03, "torque_weight": 0.01, "drop_penalty": -30.0}  # fmt: skip
 
 
 def test_reorient_presets_unchanged():
@@ -244,6 +244,11 @@ def test_dexgo_presets_and_options_on_other_tasks(capsys):
                        (["--task", "dexgo", "--torque_weight", "-0.01"], "--torque_weight"),
                        (["--task", "dexgo", "--torque_weight", "nan"], "--torque_weight"),
                        (["--task", "dexgo", "--torque_weight", "inf"], "--torque_weight"),
+                       (["--task", "hand2-reorient", "--drop_penalty", "-90"], "--drop_penalty"),
+                       (["--preset", "pen_macmimic", "--drop_penalty", "-30"], "--drop_penalty"),
+                       (["--task", "dexgo", "--drop_penalty", "1"], "--drop_penalty"),
+                       (["--task", "dexgo", "--drop_penalty", "nan"], "--drop_penalty"),
+                       (["--task", "dexgo", "--drop_penalty", "-inf"], "--drop_penalty"),
                        (["--task", "dexgo", "--wrist_pos_step", "0"], "--wrist_pos_step"),
                        (["--task", "dexgo", "--wrist_pos_step", "0.06"], "--wrist_pos_step"),
                        (["--task", "dexgo", "--wrist_track", "pd"], "--wrist_track")):  # fmt: skip
@@ -333,6 +338,41 @@ def test_dexgo_torque_weight_option(tmp_path):
     assert parse([*resume, str(new), "--torque_weight", "0.01"]).torque_weight == 0.01
     assert parse([*resume, str(tmp_path / "missing")]).torque_weight == 0.01  # the resume itself fails on it
     assert parse(["--task", "dexgo", "--init_from", str(new), "--init_parts", "wm"]).torque_weight == 0.01
+
+
+def test_dexgo_drop_penalty_option(tmp_path):
+    """Ruling P3-u: --drop_penalty is DexGO's (an error on the other tasks, above, which record -30, the parser's
+    default and the paper's); the preset leaves it at -30 and the flag overrides it. A resumed run (--init_parts all)
+    keeps its checkpoint's penalty unless the flag is given: a meta without the key resumes -30, one with -90 resumes
+    -90 (from the run directory, its last.* or a state_* file, which carry the same meta); a partial init takes the
+    default; a resumed value that is not a finite reward <= 0 is an error too."""
+    assert "drop_penalty" not in PRESETS["dexgo_macmimic"]
+    assert parse(["--task", "dexgo"]).drop_penalty == -30.0
+    assert parse(["--task", "dexgo", "--drop_penalty", "-90"]).drop_penalty == -90.0
+    assert parse(["--task", "dexgo", "--drop_penalty", "0"]).drop_penalty == 0.0
+    assert parse(["--preset", "pen_macmimic"]).drop_penalty == -30.0
+    assert parse([]).drop_penalty == -30.0
+    old, new = tmp_path / "old", tmp_path / "new"
+    for d, args in ((old, {"task": "dexgo"}), (new, {"task": "dexgo", "drop_penalty": -90.0})):
+        d.mkdir()
+        for stem in ("last", "state_000003"):
+            (d / f"{stem}.json").write_text(json.dumps({"iteration": 3, "args": args}))
+    resume = ["--task", "dexgo", "--init_parts", "all", "--init_from"]
+    assert parse([*resume, str(old)]).drop_penalty == -30.0
+    assert parse([*resume, str(new)]).drop_penalty == -90.0
+    assert parse([*resume, str(new / "last")]).drop_penalty == -90.0
+    assert parse([*resume, str(new / "state_000003")]).drop_penalty == -90.0
+    assert parse([*resume, str(old / "state_000003")]).drop_penalty == -30.0
+    assert parse([*resume, str(new), "--drop_penalty", "-60"]).drop_penalty == -60.0
+    assert parse([*resume, str(new), "--drop_penalty", "-30"]).drop_penalty == -30.0
+    assert parse([*resume, str(tmp_path / "missing")]).drop_penalty == -30.0  # the resume itself fails on it
+    assert parse(["--task", "dexgo", "--init_from", str(new), "--init_parts", "wm"]).drop_penalty == -30.0
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "last.json").write_text(json.dumps({"iteration": 3, "args": {"task": "dexgo", "drop_penalty": 5.0}}))
+    with pytest.raises(SystemExit):
+        parse([*resume, str(bad)])
+    assert parse([*resume, str(bad), "--drop_penalty", "-90"]).drop_penalty == -90.0
 
 
 def test_dexgo_records_the_head_memory_it_uses():
