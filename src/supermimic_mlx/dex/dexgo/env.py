@@ -35,6 +35,11 @@ Under the ramps and soft the wrist can still be moving when the next step starts
 wrist is measured then, not on the previous target, so a zero action stops it near there (it settles at most ~10 % of
 a full step beyond).
 
+Translation step (wrist_pos_step, ruling P3-p): the 0.03 above is the default and the paper's; it is configurable per
+environment (0 < step <= 0.05 m). The DexGO preset halves it to 0.015: drops are 80 % of the trained policy's failures
+and a halved translation output halves them on two trained policies (18.3 -> 7.3 %, 16.1 -> 8.1 %), a recorded
+deviation from the paper. The rotation and finger steps are unchanged.
+
 Randomization (randomize=True), redrawn for a world at each of its resets: object mass U(0.15, 0.30) kg (inertia scaled
 with it), friction U(0.5, 1.0) (the object geom's: it has the contact priority, so hand-object and floor-object
 contacts take it), centre of mass on the long axis at U(0.25, 0.75) of the length, finger PD stiffness U(5.8, 6.2)
@@ -89,7 +94,8 @@ from . import scene as sc
 from .objects import COM_RANGE, FRICTION_RANGE, MASS_RANGE, ObjectParams, com
 
 NUM_ACTIONS = 26
-WRIST_POS_STEP = 0.03  # m per control step at |a_p| = 1
+WRIST_POS_STEP = 0.03  # m per control step at |a_p| = 1 (the default; the paper's)
+MAX_WRIST_POS_STEP = 0.05  # the largest wrist_pos_step DexGoEnv accepts
 WRIST_ROT_STEP = 0.06  # rad per control step at |a_r| = 1
 FINGER_STEP = 0.0417  # rad per control step at |a_q| = 1
 # how the wrist follows its target over a control step (module docstring); rampK: the ramp over the first K physics
@@ -171,15 +177,20 @@ class DexGoEnv:
 
     def __init__(self, num_envs: int, objects: list[ObjectParams], seed: int, nthread: int | None = None,
                  randomize: bool = True, action_frame: str = "world", noslip_iterations: int | None = None,
-                 cone: str | None = None, wrist_track: str = "snap"):  # fmt: skip
+                 cone: str | None = None, wrist_track: str = "snap",
+                 wrist_pos_step: float = WRIST_POS_STEP):  # fmt: skip
         """objects: the objects worlds may hold (reset's object_ids index this list); nthread: simulation threads
         (default SIM_THREADS or the CPU count), at most one per 8 worlds; action_frame: "world" or "wrist", the frame
         of the wrist action's increments (see the module docstring); noslip_iterations, cone: the model's (None: the
         scene's NOSLIP_ITERATIONS, CONE; the grasp check runs with grasps.CHECK_NOSLIP_ITERATIONS, CHECK_CONE);
-        wrist_track: WRIST_TRACKS, how the wrist follows its target within a control step (the module docstring)."""
+        wrist_track: WRIST_TRACKS, how the wrist follows its target within a control step (the module docstring);
+        wrist_pos_step: the wrist's translation per control step at |a_p| = 1, in m, 0 < step <= 0.05 (ruling P3-p)."""
         if action_frame not in ACTION_FRAMES:
             raise ValueError(f"action_frame must be one of {ACTION_FRAMES}, got {action_frame!r}")
         self._ramp_steps = ramp_steps(wrist_track)  # ValueError for an unknown tracking
+        if not 0.0 < wrist_pos_step <= MAX_WRIST_POS_STEP:  # also False for nan
+            raise ValueError(f"wrist_pos_step must be in (0, {MAX_WRIST_POS_STEP}] m, got {wrist_pos_step!r}")
+        self.wrist_pos_step = wrist_pos_step
         self.N, self.objects, self.randomize, self.action_frame = num_envs, list(objects), randomize, action_frame
         self.wrist_track = wrist_track
         self.rng = np.random.default_rng(seed)
@@ -334,10 +345,10 @@ class DexGoEnv:
         # previous target)
         p, wq, dq = q[:, self._wq[:3]], _unit(q[:, self._wq[3:]]), rotvec_quat(WRIST_ROT_STEP * a[:, 3:6])
         if self.action_frame == "wrist":  # increments in the wrist's own frame: p + R dp, q (x) dq
-            pos = p + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), WRIST_POS_STEP * a[:, :3])
+            pos = p + np.einsum("nij,nj->ni", nprot.quat_to_mat(wq), self.wrist_pos_step * a[:, :3])
             quat = _unit(quat_mul(wq, dq))
         else:  # in the world frame: p + dp, dq (x) q
-            pos, quat = p + WRIST_POS_STEP * a[:, :3], _unit(quat_mul(dq, wq))
+            pos, quat = p + self.wrist_pos_step * a[:, :3], _unit(quat_mul(dq, wq))
         ramp = self._ramp_steps is not None
         if ramp:  # from the previous target (the mocap's pose: the last step's target, or the reset pose)
             prev = self.mocap_pos[:, mid].copy(), self.mocap_quat[:, mid].copy()

@@ -11,8 +11,8 @@ other action). An episode is one goal from a library grasp, the wrist at the wor
 (spec ruling 4). It ends at default success (5 consecutive control steps meeting reward.EVAL_CRITERIA["default"]), a
 drop, instability or 1,200 control steps; relaxed success (5 consecutive steps of the relaxed criteria) is recorded on
 the way. The wrist tracks its target as in the checkpoint's training run (its meta's args.wrist_track,
-env.WRIST_TRACKS; snap for runs from before ruling P3-m) unless --wrist_track says otherwise; the JSON's config records
-it. Worlds take the next queued episode when theirs ends. An episode's outcome depends on its spec alone, not on the
+env.WRIST_TRACKS; snap for runs from before ruling P3-m) unless --wrist_track says otherwise, and its wrist translation step (args.wrist_pos_step; 0.03 m when
+absent) unless --wrist_pos_step says otherwise; the JSON's config records both. Worlds take the next queued episode when theirs ends. An episode's outcome depends on its spec alone, not on the
 batch or the world slot (sim's test_eval_independent_of_batch_and_slot). With an MLX actor, a different --envs can
 round the actor's matmuls differently, so single episodes may differ between batch sizes; at a given --envs a run is
 reproducible.
@@ -262,7 +262,7 @@ def table1(summary: dict) -> str:
 
 # ------------------------------------------------------------------ evaluation
 def _pass(policy, objects: list[ObjectParams], library: dict, split: str, num_envs: int, goals: int, seed: int,
-          nthread: int | None, max_steps: int | None, verbose: bool, wrist_track: str) -> dict:  # fmt: skip
+          nthread: int | None, max_steps: int | None, verbose: bool, wrist_track: str, wrist_pos_step: float) -> dict:  # fmt: skip
     """One split's evaluation: its objects that have grasps, every evaluation type, `goals` goals each. The episodes
     are spread evenly over the fewest rounds num_envs worlds allow (5,152 on 1,024 worlds: 6 rounds of 859 worlds), so
     when most episodes run to the step limit the last round does not step ~1,000 idle worlds for a few episodes."""
@@ -274,7 +274,7 @@ def _pass(policy, objects: list[ObjectParams], library: dict, split: str, num_en
     most = len(served) * len(EVAL_TYPES) * goals  # the episodes if no pair is skipped
     n = -(-most // -(-most // num_envs))
     env = DexGoTaskEnv(n, served, {o.oid: library[o.oid] for o in served}, seed=seed, mode="eval", nthread=nthread,
-                       max_steps=max_steps, wrist_track=wrist_track)  # fmt: skip
+                       max_steps=max_steps, wrist_track=wrist_track, wrist_pos_step=wrist_pos_step)  # fmt: skip
     specs, skipped = episode_specs(env.sampler, goals=goals, seed=seed, split=split)
     skipped += [{"oid": o.oid, "type": t} for o in objects if not library.get(o.oid) for t in EVAL_TYPES]
     skipped.sort(key=lambda r: (r["oid"], EVAL_TYPES.index(r["type"])))
@@ -294,20 +294,21 @@ def _pass(policy, objects: list[ObjectParams], library: dict, split: str, num_en
 
 def evaluate_dexgo(actor, library_root, num_envs: int = 1024, goals: int = FULL_GOALS, train_goals: int = 4,
                    seed: int = 0, nthread: int | None = None, *, max_steps: int | None = None,
-                   verbose: bool = False, wrist_track: str = "snap") -> dict:  # fmt: skip
+                   verbose: bool = False, wrist_track: str = "snap", wrist_pos_step: float = 0.03) -> dict:  # fmt: skip
     """Evaluate actor (an MLX Actor, compiled here, or any observation -> action callable) on library_root's test split
     (46 objects x 7 types x goals) and, with train_goals > 0, its training split (123 x 7 x train_goals). Returns
     {"test": summary, "train": summary or None, "config", "paper", "target", "meets_target", "seconds"}. Each summary
     is summarize()'s plus the split's skipped pairs, goal_findings, timing and every episode's outcome. max_steps:
     None for the paper's 1,200 (a test hook); wrist_track: the simulator's wrist tracking (env.WRIST_TRACKS), the
-    trained run's (evaluate_checkpoint reads it from the checkpoint's meta)."""
+    trained run's (evaluate_checkpoint reads it from the checkpoint's meta); wrist_pos_step: its translation step
+    per control step at |a_p| = 1, m (ruling P3-p), likewise."""
     if num_envs < 1 or goals < 1:
         raise ValueError(f"num_envs ({num_envs}) and goals ({goals}) must be at least 1")
     policy = mx.compile(lambda o: actor(o)) if isinstance(actor, nn.Module) else actor
     root = Path(library_root)
     t0 = time.time()
     kw = dict(num_envs=num_envs, seed=seed, nthread=nthread, max_steps=max_steps, verbose=verbose,
-              wrist_track=wrist_track)  # fmt: skip
+              wrist_track=wrist_track, wrist_pos_step=wrist_pos_step)  # fmt: skip
     objs = test_objects()
     test = _pass(policy, objs, load_library(root / "test", objs), "test", goals=goals, **kw)
     train = None
@@ -316,7 +317,8 @@ def evaluate_dexgo(actor, library_root, num_envs: int = 1024, goals: int = FULL_
         train = _pass(policy, objs, load_library(root / "train", objs), "train", goals=train_goals, **kw)
     return {"test": test, "train": train, "meets_target": test["meets_target"], "paper": PAPER, "target": TARGET,
             "config": {"library": str(root), "num_envs": num_envs, "goals": goals, "train_goals": train_goals,
-                       "seed": seed, "max_steps": test["max_steps"], "wrist_track": wrist_track},
+                       "seed": seed, "max_steps": test["max_steps"], "wrist_track": wrist_track,
+                       "wrist_pos_step": wrist_pos_step},
             "seconds": time.time() - t0}  # fmt: skip
 
 
@@ -340,7 +342,7 @@ def report_md(res: dict, name: str) -> str:
             f"observation noise, the deterministic actor; an episode ends at default success, a drop or "
             f"{cfg['max_steps']} control steps, relaxed success is recorded on the way. {t['worlds']} worlds, "
             f"{t['seconds']:.0f} s ({t['episodes_per_minute']:.0f} episodes per minute), seed {cfg['seed']}, wrist "
-            f"tracking {cfg.get('wrist_track', 'snap')}.", "",
+            f"tracking {cfg.get('wrist_track', 'snap')}, translation step {100 * cfg.get('wrist_pos_step', 0.03):g} cm.", "",
             "## Table 1: success (%) on the test objects", "", table1(t), ""]  # fmt: skip
     m = t["meets_target"]
     out += ["Targets (default success, 90 % of the paper's): "
@@ -425,6 +427,12 @@ def checkpoint_wrist_track(meta: dict) -> str:
     return (meta.get("args") or {}).get("wrist_track", "snap")
 
 
+def checkpoint_wrist_pos_step(meta: dict) -> float:
+    """The wrist translation step (m per control step) a checkpoint's run trained with (its meta's args; 0.03, the
+    paper's, for a run from before the option, ruling P3-p)."""
+    return (meta.get("args") or {}).get("wrist_pos_step", 0.03)
+
+
 def evaluate_checkpoint(base: str, a) -> dict:
     """Evaluate the checkpoint `base` (ckpt_NNNNNN) with the CLI's options a; write base_dexgo_eval.md, then
     base_dexgo_eval.json (its presence marks the checkpoint evaluated). The simulator tracks the wrist as the run
@@ -439,8 +447,11 @@ def evaluate_checkpoint(base: str, a) -> dict:
         raise ValueError(f"{base}.json: wall_time is {wall!r}, not a finite number of training seconds")
     wall = float(wall)
     track = getattr(a, "wrist_track", None) or checkpoint_wrist_track(meta)
+    step = getattr(a, "wrist_pos_step", None)
+    step = checkpoint_wrist_pos_step(meta) if step is None else step
     res = evaluate_dexgo(load_actor_checkpoint(base), a.grasp_library, num_envs=a.envs, goals=a.goals,
-                         train_goals=a.train_goals, seed=a.seed, verbose=True, wrist_track=track)  # fmt: skip
+                         train_goals=a.train_goals, seed=a.seed, verbose=True, wrist_track=track,
+                         wrist_pos_step=step)  # fmt: skip
     res["checkpoint"] = {"path": base, "iteration": meta.get("iteration"), "wall_time": wall,
                          "train_wall_h": wall / 3600.0, "sim_steps": meta.get("sim_steps"),
                          "saved_at": meta.get("saved_at")}  # fmt: skip
@@ -533,6 +544,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--wrist_track", default=None, choices=WRIST_TRACKS, help="the simulator's wrist tracking (default: "
                    "each checkpoint's run's, from its meta; snap for runs from before the option)")  # fmt: skip
+    p.add_argument("--wrist_pos_step", type=float, default=None, help="the wrist's translation step, m per control "
+                   "step at |a_p| = 1 (default: each checkpoint's run's, from its meta; 0.03 for runs from before "
+                   "the option)")  # fmt: skip
     a = p.parse_args(argv)
     if a.train_goals is None:
         a.train_goals = 4 if a.ckpt else 0

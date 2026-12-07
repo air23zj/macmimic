@@ -620,3 +620,15 @@ def test_rejects_objects_without_grasps():
         S.DexGoTaskEnv(2, OBJ, lib, nthread=1)
     with pytest.raises(ValueError, match="mode"):
         S.DexGoTaskEnv(2, OBJ, _lib(), mode="play", nthread=1)
+
+
+def test_wrist_pos_step_reaches_the_env_and_the_task():
+    """Ruling P3-p: DexGoTaskEnv hands wrist_pos_step to its DexGoEnv and its DexGoTask (0.03 by default); a bad one is
+    an error."""
+    env = _env(1)
+    assert env.wrist_pos_step == env.env.wrist_pos_step == env.task.wrist_pos_step == 0.03
+    for mode in S.MODES:
+        env = _env(1, mode=mode, wrist_pos_step=0.015)
+        assert env.wrist_pos_step == env.env.wrist_pos_step == env.task.wrist_pos_step == 0.015
+    with pytest.raises(ValueError, match="wrist_pos_step"):
+        _env(1, wrist_pos_step=0.0)

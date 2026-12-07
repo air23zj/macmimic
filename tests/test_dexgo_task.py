@@ -583,3 +583,18 @@ def test_gravity_slice():
     np.testing.assert_allclose(g[0], [0.0, 0.0, -1.0], atol=1e-7)
     np.testing.assert_allclose(g[1], Rx.T @ [0.0, 0.0, -1.0], atol=1e-6)
     np.testing.assert_allclose(g[1], [0.0, -1.0, 0.0], atol=1e-6)
+
+
+def test_executed_scales_by_the_instances_wrist_pos_step():
+    """Ruling P3-p: DexGoTask.executed uses the task's wrist_pos_step (0.03 by default), not the module constant."""
+    model = _model()[0]
+    rng = np.random.default_rng(0)
+    action = rng.uniform(-1, 1, (5, 26)).astype(np.float32)
+    cmd1 = rng.uniform(-1, 1, (5, 20)).astype(np.float32)
+    assert _task().wrist_pos_step == E.WRIST_POS_STEP == 0.03
+    for step in (0.03, 0.015):
+        task = T.DexGoTask(model, OBJ, wrist_pos_step=step)
+        assert task.wrist_pos_step == step
+        u = _np(task.executed(mx.array(action), mx.array(cmd1)))
+        want = np.concatenate((np.float32(step) * action[:, :3], np.float32(0.06) * action[:, 3:6], cmd1), -1)
+        np.testing.assert_allclose(u, want, rtol=1e-6, atol=0)

@@ -163,7 +163,7 @@ MACMIMIC25_81686F2 = {
 ADDED_SINCE_81686F2 = {"recipe": "03", "imag_vel_noise_4x": False, "imag_starts_holdout": False, "freeze_head": False,
             "action_noise_decay_from": 0, "grasp_library": "data/dexgo/grasps", "num_objects": 0,
             "wrist_noise_mult": 1.0, "goal_kernel_wide": 0.0, "keep_full_states": False,
-            "wrist_track": "snap"}  # fmt: skip
+            "wrist_track": "snap", "wrist_pos_step": 0.03}  # fmt: skip
 
 
 def test_reorient_presets_unchanged():
@@ -178,13 +178,15 @@ DEXGO_WRIST_TRACK = "ramp2"  # dexgo_macmimic's (ruling P3-n's decision rule, do
 def test_dexgo_preset_is_pen_macmimic_for_dexgo():
     """dexgo_macmimic starts as pen_macmimic's recipe on DexGO's task (Phase 3 tunes it), with collection noise 0.1
     (ruling C1-a), the per-start action-gradient clip 3 (ruling P3-k) and its wrist tracking (rulings P3-m, P3-n)."""
-    own = {"task": "dexgo", "action_noise": 0.1, "act_grad_clip": 3.0, "wrist_track": DEXGO_WRIST_TRACK}
+    own = {"task": "dexgo", "action_noise": 0.1, "act_grad_clip": 3.0, "wrist_track": DEXGO_WRIST_TRACK,
+           "wrist_pos_step": 0.015}
     assert PRESETS["dexgo_macmimic"] == PRESETS["pen_macmimic"] | own
     a, b = parse(["--preset", "dexgo_macmimic"]), parse(["--preset", "pen_macmimic"])
     for k, v in PRESETS["pen_macmimic"].items():
         if k not in ("task", "action_noise", "act_grad_clip"):
             assert getattr(a, k) == v, k
-    same = {"preset": None, "task": None, "action_noise": None, "act_grad_clip": None, "wrist_track": None}
+    same = {"preset": None, "task": None, "action_noise": None, "act_grad_clip": None, "wrist_track": None,
+            "wrist_pos_step": None}
     assert vars(a) | same == vars(b) | same
     assert a.task == "dexgo" and a.head_true_memory == "next"
     assert a.act_grad_clip == 3.0 and b.act_grad_clip == 0.0
@@ -235,6 +237,10 @@ def test_dexgo_presets_and_options_on_other_tasks(capsys):
                        (["--task", "hand2-reorient", "--wrist_track", "ramp"], "--wrist_track"),
                        (["--preset", "macmimic25", "--wrist_track", "snap"], "--wrist_track"),
                        (["--preset", "pen_macmimic", "--wrist_track", "soft"], "--wrist_track"),
+                       (["--task", "hand2-reorient", "--wrist_pos_step", "0.015"], "--wrist_pos_step"),
+                       (["--preset", "pen_macmimic", "--wrist_pos_step", "0.03"], "--wrist_pos_step"),
+                       (["--task", "dexgo", "--wrist_pos_step", "0"], "--wrist_pos_step"),
+                       (["--task", "dexgo", "--wrist_pos_step", "0.06"], "--wrist_pos_step"),
                        (["--task", "dexgo", "--wrist_track", "pd"], "--wrist_track")):  # fmt: skip
         with pytest.raises(SystemExit):
             parse(argv)
@@ -274,6 +280,29 @@ def test_dexgo_wrist_track_option(tmp_path):
     assert parse([*resume, str(old), "--wrist_track", "soft"]).wrist_track == "soft"
     assert parse([*resume, str(tmp_path / "missing")]).wrist_track == preset  # the resume itself fails on it
     assert parse(["--task", "dexgo", "--init_from", str(old), "--init_parts", "wm"]).wrist_track == preset
+
+
+def test_dexgo_wrist_pos_step_option(tmp_path):
+    """Ruling P3-p: --wrist_pos_step is DexGO's (an error on the other tasks, above, which record 0.03, the parser's
+    default); the dexgo preset halves it to 0.015 and the flag overrides it. A resumed run (--init_parts all) keeps its
+    checkpoint's step unless the flag is given: a meta without the key resumes 0.03, one with 0.015 resumes 0.015; a
+    partial init takes the preset's."""
+    assert PRESETS["dexgo_macmimic"]["wrist_pos_step"] == 0.015
+    assert parse(["--task", "dexgo"]).wrist_pos_step == 0.015
+    assert parse(["--task", "dexgo", "--wrist_pos_step", "0.03"]).wrist_pos_step == 0.03
+    assert parse(["--preset", "pen_macmimic"]).wrist_pos_step == 0.03
+    assert parse([]).wrist_pos_step == 0.03
+    old, new = tmp_path / "old", tmp_path / "new"
+    for d, args in ((old, {"task": "dexgo"}), (new, {"task": "dexgo", "wrist_pos_step": 0.015})):
+        d.mkdir()
+        (d / "last.json").write_text(json.dumps({"iteration": 3, "args": args}))
+    resume = ["--task", "dexgo", "--init_parts", "all", "--init_from"]
+    assert parse([*resume, str(old)]).wrist_pos_step == 0.03
+    assert parse([*resume, str(old / "last")]).wrist_pos_step == 0.03
+    assert parse([*resume, str(new)]).wrist_pos_step == 0.015
+    assert parse([*resume, str(old), "--wrist_pos_step", "0.02"]).wrist_pos_step == 0.02
+    assert parse([*resume, str(tmp_path / "missing")]).wrist_pos_step == 0.015  # the resume itself fails on it
+    assert parse(["--task", "dexgo", "--init_from", str(old), "--init_parts", "wm"]).wrist_pos_step == 0.015
 
 
 def test_dexgo_records_the_head_memory_it_uses():

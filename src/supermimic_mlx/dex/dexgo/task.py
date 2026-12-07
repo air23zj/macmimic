@@ -146,7 +146,9 @@ class DexGoTask:
     dt = DT
     num_contacts = NUM_CONTACTS
 
-    def __init__(self, model: mujoco.MjModel, objects: list[ObjectParams], n_points: int = NUM_POINTS):
+    def __init__(self, model: mujoco.MjModel, objects: list[ObjectParams], n_points: int = NUM_POINTS,
+                 wrist_pos_step: float = WRIST_POS_STEP):  # fmt: skip
+        self.wrist_pos_step = wrist_pos_step  # m per control step at |a_p| = 1 (env.DexGoEnv's, ruling P3-p)
         palm = model.body(PALM_BODY).id
         if (model.body(int(model.body_parentid[palm])).name != "wrist" or np.abs(model.body_pos[palm]).max() > 0
                 or np.abs(model.body_quat[palm] - [1, 0, 0, 0]).max() > 0):  # fmt: skip
@@ -260,11 +262,10 @@ class DexGoTask:
         """The next finger command: clip(cmd + 0.0417 a_q, lo, hi), as DexGoEnv.step."""
         return mx.clip(cmd + FINGER_STEP * a_q, self.lo, self.hi)
 
-    @staticmethod
-    def executed(action: mx.array, cmd1: mx.array) -> mx.array:
-        """(..., 26): what the step executes: the wrist increments (0.03 a_p m, 0.06 a_r rad, wrist frame) and the
-        finger command cmd1."""
-        return mx.concatenate((WRIST_POS_STEP * action[..., :3], WRIST_ROT_STEP * action[..., 3:6], cmd1), -1)
+    def executed(self, action: mx.array, cmd1: mx.array) -> mx.array:
+        """(..., 26): what the step executes: the wrist increments (wrist_pos_step a_p m, 0.06 a_r rad, wrist frame)
+        and the finger command cmd1."""
+        return mx.concatenate((self.wrist_pos_step * action[..., :3], WRIST_ROT_STEP * action[..., 3:6], cmd1), -1)
 
     @staticmethod
     def pd_torque(x: mx.array, cmd1: mx.array, kp: mx.array, kd: mx.array) -> mx.array:

@@ -799,3 +799,64 @@ def test_unstable_clock_bit_exact():
         for _ in range(30):
             env.step(np.zeros((1, 26)))
             assert env.time[0] == env._clock[0] and not env.unstable()[0]
+
+
+# ---------------------------------------------------------------- ruling P3-p: the wrist's translation step
+def test_wrist_pos_step_option():
+    """0.03 m (the paper's) is the default; the step must be in (0, 0.05]."""
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1).wrist_pos_step == E.WRIST_POS_STEP == 0.03
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, wrist_pos_step=0.015).wrist_pos_step == 0.015
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, wrist_pos_step=0.05).wrist_pos_step == 0.05
+    for bad in (0.0, -0.01, 0.051, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="wrist_pos_step"):
+            E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, wrist_pos_step=bad)
+
+
+def test_default_wrist_pos_step_is_the_module_constant_bitwise():
+    """With the option left default, or 0.03 passed, steps are bit for bit the module-constant arithmetic
+    (_earlier_step), in both action frames, for snap and ramp2, with randomization and a reset midway."""
+    q0 = _axis_quat([1.0, 0.5, -0.2], 0.7)
+    for frame in E.ACTION_FRAMES:
+        for track in ("snap", "ramp2"):
+            for kw in ({}, {"wrist_pos_step": 0.03}):
+                envs = [E.DexGoEnv(4, OBJ, seed=3, nthread=1, randomize=True, action_frame=frame, wrist_track=track,
+                                   **k) for k in (kw, {})]  # fmt: skip
+                for env in envs:
+                    _reset(env, np.arange(4), q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), np.arange(4) % 4)
+                rng = np.random.default_rng(0)
+                for t in range(20):
+                    a = rng.uniform(-1.0, 1.0, (4, 26))
+                    if track == "snap":
+                        s_new, s_old = envs[0].step(a), _earlier_step(envs[1], a)
+                    else:  # the default-argument env is the reference for the ramp
+                        s_new, s_old = envs[0].step(a), envs[1].step(a)
+                    for k in s_new:
+                        assert np.array_equal(s_new[k], s_old[k]), (frame, track, kw, t, k)
+                    for k in ("qpos", "qvel", "mocap_pos", "mocap_quat", "ctrl", "cmd"):
+                        assert np.array_equal(getattr(envs[0], k), getattr(envs[1], k)), (frame, track, kw, t, k)
+                    if t == 9:
+                        for env in envs:
+                            _reset(env, [1, 2], q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), [3, 0])
+
+
+def test_half_wrist_pos_step_halves_the_translation_only():
+    """wrist_pos_step 0.015: for the same state and action the mocap target's translation increment is exactly half of
+    the 0.03 one (both frames), the target's rotation and the finger commands identical."""
+    n = 4
+    q0 = _axis_quat([1.0, 0.5, -0.2], 0.7)
+    for frame in E.ACTION_FRAMES:
+        envs = [E.DexGoEnv(n, OBJ, seed=3, nthread=1, randomize=False, action_frame=frame, wrist_pos_step=s)
+                for s in (0.03, 0.015)]  # fmt: skip
+        for env in envs:
+            _reset(env, np.arange(n), q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), np.arange(n) % 4)
+        a = np.random.default_rng(1).uniform(-1.0, 1.0, (n, 26))
+        mid = envs[0].index.mocap_id
+        pose = envs[0].qpos[:, envs[0]._wq[:3]].copy()  # the measured wrist position both anchor on
+        assert np.array_equal(pose, envs[1].qpos[:, envs[1]._wq[:3]])
+        for env in envs:
+            env.step(a)
+        d = [e.mocap_pos[:, mid] - pose for e in envs]
+        assert np.abs(d[0]).max() > 1e-3
+        np.testing.assert_allclose(d[1], 0.5 * d[0], rtol=0, atol=1e-15)
+        assert np.array_equal(envs[0].mocap_quat[:, mid], envs[1].mocap_quat[:, mid]), frame
+        assert np.array_equal(envs[0].cmd, envs[1].cmd), frame

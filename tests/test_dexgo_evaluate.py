@@ -323,3 +323,34 @@ def test_ckpt_mode_uses_the_runs_wrist_track(tmp_path, monkeypatch):
         assert calls[-1]["wrist_track"] == want, argv
     with pytest.raises(SystemExit):
         EV.main(["--ckpt", str(tmp_path / "ckpt_000001"), "--wrist_track", "pd"])
+
+
+def test_ckpt_mode_uses_the_runs_wrist_pos_step(tmp_path, monkeypatch):
+    """Ruling P3-p: the evaluation uses the checkpoint's run's wrist_pos_step (its meta's args), 0.03 for a run from
+    before the option; --wrist_pos_step overrides it."""
+    calls = []
+
+    def stub(*a, **k):
+        calls.append(k)
+        raise _Stop
+
+    monkeypatch.setattr(EV, "evaluate_dexgo", stub)
+    _checkpoint(tmp_path, 1, 60.0, 0)
+    _checkpoint(tmp_path, 2, 60.0, 0, wrist_pos_step=0.015)
+    assert EV.checkpoint_wrist_pos_step({}) == EV.checkpoint_wrist_pos_step({"args": {}}) == 0.03
+    for argv, want in ((["--ckpt", str(tmp_path / "ckpt_000001")], 0.03),
+                       (["--ckpt", str(tmp_path / "ckpt_000002")], 0.015),
+                       (["--ckpt", str(tmp_path / "ckpt_000002"), "--wrist_pos_step", "0.03"], 0.03),
+                       (["--ckpt", str(tmp_path / "ckpt_000001"), "--wrist_pos_step", "0.02"], 0.02)):  # fmt: skip
+        with pytest.raises(_Stop):
+            EV.main(argv)
+        assert calls[-1]["wrist_pos_step"] == want, argv
+
+
+def test_config_and_report_record_the_wrist_pos_step(tmp_path):
+    """The JSON config records wrist_pos_step and the conditions sentence names it next to the wrist tracking."""
+    write_library(tmp_path, "test", _lib())
+    res = EV.evaluate_dexgo(_rowwise_actor(), tmp_path, num_envs=8, goals=1, train_goals=0, max_steps=2,
+                            wrist_track="ramp2", wrist_pos_step=0.015)  # fmt: skip
+    assert res["config"]["wrist_pos_step"] == 0.015
+    assert "tracking ramp2, translation step 1.5 cm" in EV.report_md(res, "x")

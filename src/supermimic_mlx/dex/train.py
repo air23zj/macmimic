@@ -129,8 +129,11 @@ PRESETS["pen_macmimic12k"] = dict(PRESETS["pen_macmimic"], iterations=12000, pi_
 # left the wrist moving at each step's end, and the snap-trained policy timed out ~25 points more. ramp2 lands each
 # step: untrained, the 24 h policy keeps its success (same-type 78.6 -> 79.5 %, grasp change 65.8 -> 71.6 %) with fewer
 # drops (18.3 -> 16.2 %, 30.3 -> 23.9 %): docs/dexgo_hillclimb.md, "Wrist tracking". snap stays selectable.
+# The wrist's translation step is 1.5 cm per control step at |a_p| = 1, half the paper's 3 cm (ruling P3-p, a recorded
+# deviation): drops are 80 % of the trained policy's failures and halving the translation output halves them on two
+# different trained policies (18.3 -> 7.3 %, 16.1 -> 8.1 %). The parser's default stays the paper's 0.03.
 PRESETS["dexgo_macmimic"] = dict(PRESETS["pen_macmimic"], task=DEXGO_TASK, action_noise=0.1, act_grad_clip=3.0,
-                                 wrist_track="ramp2")  # fmt: skip
+                                 wrist_track="ramp2", wrist_pos_step=0.015)  # fmt: skip
 # each task's preset when --task is given without --preset
 TASK_PRESETS = {PEN_TASK: "pen_dexsupermimic", DEXGO_TASK: "dexgo_macmimic"}
 
@@ -225,6 +228,9 @@ def parse(argv=None):
       "(K = 2..5), that ramp over the first K physics steps, then held (ruling P3-n); soft, a weld of time constant ~ "
       "the control period (ruling P3-m, dexgo.env). The parser's default is snap, the DexGO preset's is its own "
       "(ramp2); a resumed run (--init_parts all) keeps its checkpoint's unless the flag is given")
+    a("--wrist_pos_step", type=float, default=0.03, help=f"--task {DEXGO_TASK}: the wrist's translation, metres per "
+      "control step at |a_p| = 1 (0 < step <= 0.05); 0.03 the paper's; the DexGO preset's 0.015 (ruling P3-p: drops "
+      "halve, a recorded deviation). A resumed run (--init_parts all) keeps its checkpoint's unless the flag is given")
     a("--keep_full_states", action="store_true", help=f"--task {DEXGO_TASK}: every checkpoint also keeps the full "
       "state (last.*'s content) as state_NNNNNN.* beside ckpt_NNNNNN, so a run can be replayed from any checkpoint: "
       "--init_from DIR/state_NNNNNN --init_parts all into a new --log_dir (ruling P3-i; ~24 MB each at the preset's sizes)")
@@ -314,6 +320,8 @@ def parse(argv=None):
         args.head_true_memory = "next"
         if args.init_from and args.init_parts == "all" and "wrist_track" not in given:
             args.wrist_track = resumed_wrist_track(args.init_from, args.wrist_track)
+        if args.init_from and args.init_parts == "all" and "wrist_pos_step" not in given:
+            args.wrist_pos_step = resumed_wrist_pos_step(args.init_from, args.wrist_pos_step)
     return args
 
 
@@ -327,6 +335,18 @@ def resumed_wrist_track(init_from: str, default: str) -> str:
     except (OSError, ValueError):
         return default
     return (meta.get("args") or {}).get("wrist_track", "snap")
+
+
+def resumed_wrist_pos_step(init_from: str, default: float) -> float:
+    """A resumed DexGO run's wrist translation step when --wrist_pos_step is not given: the checkpoint's run's (its
+    meta's args; 0.03, the paper's, for a run from before the option, ruling P3-p), not the preset's. default where the
+    checkpoint's meta cannot be read (the resume then fails on it)."""
+    try:
+        with open(checkpoint_path(init_from) + ".json") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return default
+    return (meta.get("args") or {}).get("wrist_pos_step", 0.03)
 
 
 INIT_PARTS = ("pi", "wm", "fail", "critic")  # --init_parts' learner parts; DexGO also curriculum, or all alone
@@ -362,12 +382,14 @@ def _check_task_options(p: argparse.ArgumentParser, args, given: set) -> None:
             p.error("--num_objects must be >= 0 (0: every training object with grasps)")
         if args.wrist_noise_mult < 0:
             p.error("--wrist_noise_mult must be >= 0")
+        if not 0 < args.wrist_pos_step <= 0.05:
+            p.error("--wrist_pos_step must be in (0, 0.05] m per control step")
         if not (math.isfinite(args.goal_kernel_wide) and args.goal_kernel_wide >= 0):
             p.error("--goal_kernel_wide must be a finite width >= 0 (0: off, the paper's reward)")
         return
     bad = [f"--preset {args.preset}"] if PRESETS[args.preset].get("task") == DEXGO_TASK else []
     bad += [f"--{k}" for k in ("grasp_library", "num_objects", "wrist_noise_mult", "goal_kernel_wide",
-                               "keep_full_states", "wrist_track") if k in given]  # fmt: skip
+                               "keep_full_states", "wrist_track", "wrist_pos_step") if k in given]  # fmt: skip
     bad += [f"--init_parts {q}" for q in ("curriculum", "all") if q in args.init_parts.split(",")]
     if bad:
         p.error(f"{', '.join(bad)}: DexGO options, for --task {DEXGO_TASK} only")
@@ -607,7 +629,7 @@ def dexgo_env(args):
     """DexGO's training environment: the training objects that have grasps in --grasp_library's train split (loaded
     identity-checked against them), the first --num_objects of them (0: all), in DexGoTaskEnv's train mode (its wrist
     action in the wrist frame, plan Call 1), its reward with --goal_kernel_wide's wide goal kernel, its wrist tracking
-    --wrist_track's."""
+    --wrist_track's, its wrist translation step --wrist_pos_step's."""
     from .dexgo.grasps import load_library
     from .dexgo.objects import train_objects
     from .dexgo.sim import DexGoTaskEnv
@@ -621,12 +643,13 @@ def dexgo_env(args):
     objects = objects[: args.num_objects or None]
     env = DexGoTaskEnv(args.num_envs, objects, {o.oid: library[o.oid] for o in objects}, seed=args.seed,
                        nthread=args.sim_threads, goal_kernel_wide=args.goal_kernel_wide,
-                       wrist_track=args.wrist_track)  # fmt: skip
+                       wrist_track=args.wrist_track, wrist_pos_step=args.wrist_pos_step)  # fmt: skip
     if env.env.action_frame != "wrist":
         raise RuntimeError("DexGO trains with the wrist action in the wrist frame (plan Call 1)")
     n = sum(len(library[o.oid]) for o in objects)
     print(f"[dex] {DEXGO_TASK}: {len(objects)} objects, {n} grasps from {path}; wrist tracking {env.wrist_track} "
-          "(--wrist_track, ruling P3-m)", flush=True)  # fmt: skip
+          f"(--wrist_track, ruling P3-m), translation step {env.wrist_pos_step:g} m (--wrist_pos_step, ruling P3-p)",
+          flush=True)  # fmt: skip
     return env
 
 
