@@ -1102,3 +1102,35 @@ smoothness -1.2, drop -0.5, the critic's bootstrap +43.6). The policy is warned 
 -90** (`--drop_penalty`, a recorded deviation from the paper). It is screened as a fine-tune of `p3f_s0` from its
 27,000 full state (`--init_parts all`) for about 6,000 iterations against `p3f_s0`'s own continuation (goals-4
 same-type 78.4 at 27k, 75.9 at 36k, 74.3 at 47k). Only a lever that lifts that plateau earns a fresh 24 h run.
+
+#### The drop penalty -90 (`p3u_ft27`, 2026-12-07 14:08 to 16:45): refuted
+
+**Run.** A fine-tune of `p3f_s0` from its 27,000 full state (`--init_from .../state_027000 --init_parts all`: learner,
+optimizers, curriculum, iteration count and training clock; the replay refills), `--drop_penalty -90` in the simulator
+and in imagination, everything else as `p3f_s0` (ramp2, translation step 0.03 m, torque weight 0.01). Its first 20
+minutes shared the GPU with the codec's Stage 2 (0.17-0.19 it/s); that run was paused and it ran solo afterwards
+(0.3-0.5 it/s).
+
+| | same-type | type change | full | drops % |
+|---|---|---|---|---|
+| `p3u_ft27` 030000 (`--goals 4`) | 75.7 | 70.8 | 67.4 | 21.4 |
+| `p3f_s0` 027000 / 036000 | 78.4 / 75.9 | 71.0 / 68.5 | 74.5 / 67.9 | 20.0 / 22.8 |
+
+Training log (goals and drops per world-minute, then drops per goal):
+
+| iterations | `p3u_ft27` | `p3f_s0` |
+|---|---|---|
+| 28,000-29,000 | 2.52 / 0.84 (0.333) | 2.50 / 1.06 (0.423) |
+| 29,000-30,150 | 2.30 / 0.91 (0.395) | 2.74 / 1.08 (0.392) |
+
+**Ruling P3-v** (stopped at iteration ~30,220 instead of the planned 33,000): both success criteria fail at the first
+screen (drops not lower, same-type under 78). The training log settles it: drops per goal attempt are where
+`p3f_s0`'s are. Tripling the penalty changed neither how cautious the policy is nor how often it drops. The drop
+penalty stays -30, the paper's.
+
+**Next: the halved translation step as a fine-tune** (`p3v_ft27`: `--wrist_pos_step 0.015` from the same 27,000
+state, everything else as `p3f_s0`). Untrained on 027000, halving the translation output halved drops (16.1 % to
+8.1 % of 2,208 same-type episodes) and lost it again in time-outs (6.6 % to 15.6 %). From scratch (`p3h_s0`) the slow
+step slowed learning. A fine-tune starts from a competent policy, and the world model's executed action reads the
+step, so imagination sees the slower wrist at once. Success: drops clearly under ~15 % and same-type above ~80 at
+30,000 or 33,000. If it works, the recipe for the fresh 24 h run is the step schedule (0.03 m, then 0.015 m).
