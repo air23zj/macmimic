@@ -1134,3 +1134,60 @@ state, everything else as `p3f_s0`). Untrained on 027000, halving the translatio
 step slowed learning. A fine-tune starts from a competent policy, and the world model's executed action reads the
 step, so imagination sees the slower wrist at once. Success: drops clearly under ~15 % and same-type above ~80 at
 30,000 or 33,000. If it works, the recipe for the fresh 24 h run is the step schedule (0.03 m, then 0.015 m).
+
+#### The halved translation step as a fine-tune (`p3v_ft27`, 2026-12-07 16:47 to 18:55): refuted
+
+**Run.** `p3f_s0`'s 27,000 full state with `--wrist_pos_step 0.015`, everything else as `p3f_s0`, solo.
+
+| | same-type | type change | full | drops % | same-type drops / time-outs (of 552) |
+|---|---|---|---|---|---|
+| `p3v_ft27` 030000 (`--goals 4`) | 74.6 | 71.0 | 74.5 | 18.6 | 91 / 49 |
+| `p3f_s0` 027000 | 78.4 | 71.0 | 74.5 | 20.0 | 93 / 26 |
+
+The training log was misleading here. Goals per world-minute rose 2.5x (drops per goal 0.13 against 0.39) from the
+first logged rows, before any learning. Training adds action noise of 0.1 times the step, so a halved step halves the
+wrist's jitter (3 mm to 1.5 mm per step) against a success test of about 5 mm held for 5 steps. The evaluation has no
+noise.
+
+**Why the drops came back** (per-step probe of 030000 against `p3f_s0` 027000, same-type, goals 4):
+
+| | wrist travel before a drop, 9-32 / 33-64 steps (mm per step, median) | translation output \|a_p\| | saturated |
+|---|---|---|---|
+| `p3f_s0` 027000 (step 0.03) | 14.3 / 15.3 | 0.46 / 0.47 | 10 / 12 % |
+| `p3v_ft27` 030000 (step 0.015) | 15.4 / 14.3 | 0.71 / 0.65 | 40 / 36 % |
+
+Within 3,000 iterations the policy doubled its translation output and got back to the same physical speed while
+relocating, about 15 mm per step, and with it the same drops. Halving the step untrained halved the drops only
+because the old policy then moved at half speed. **Ruling P3-w:** stopped at 30,000 because drops were back at
+`p3f_s0`'s.
+
+#### What the drops are not (diagnosis on `p3f_s0` 027000, 2026-12-07)
+
+- **Not unseen by imagination.** From 27,290 recorded real states (every 4th step of 552 same-type episodes), the actor
+  runs closed-loop in imagination for 32 steps at three translation steps:
+
+  | step (m) | imagined P(drop within 32) | ratio to 0.03 |
+  |---|---|---|
+  | 0.015 | 0.0201 | 0.78 |
+  | 0.03 | 0.0257 (real: 0.0233) | 1 |
+  | 0.045 | 0.0545 | 2.12 |
+
+  The imagined probability ranks the real drops within 32 steps with AUC 0.91. Imagination does tie drops to the
+  wrist's speed, strongly when faster, but credits slowing down with about half its real benefit (0.78 against ~0.5
+  in the simulator).
+- **Not in-hand slip.** By finite differences, the object moves a median 1.9 mm and 2.2 deg per step in the hand in
+  episodes that never drop: T and R move it in the hand by design. Slip rises only in the last ~8 steps before a drop
+  (AUC 0.91), 0.70 at 9-16 steps ahead, and an episode's total slip over its first 32 steps does not predict its drop
+  (AUC 0.48). A slip penalty would fight the task.
+- **Not my drop rule.** All 83 drops are the distance rule: at the last state before the drop the object is a median
+  12.2 cm from the segment and leaving at ~3 cm per step. The no-contact rule never fired, and no never-drop episode
+  had 5 steps without contact. The drops are real losses. The paper's same-type is 92.1-94.7 %, so its drops must be
+  far below our ~17 %.
+- **What does precede them:** the wrist is relocating. It travels a median 12-15 mm per step in the 64 steps before a
+  drop, against 3.7 mm over all steps of never-drop episodes.
+
+**Ruling P3-x: next, a quarter translation step as a fine-tune** (`p3x_ft27`, `--wrist_pos_step 0.0075`, from the same
+27,000 state). The speed the policy wants while relocating becomes unreachable: at most 7.5 mm per axis and step, 13 mm
+in norm. Untrained, ~7 mm per step halved the drops, and a 60 cm relocation still fits in 60-80 of an evaluation's
+1,200 steps. Success: same-type drops at or under ~10 % and same-type above ~80. The risk is time-outs: `p3v_ft27`
+kept 45-49.
