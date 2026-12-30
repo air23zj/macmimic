@@ -10,9 +10,12 @@ layout (free joint: world position, quaternion wxyz, world linear velocity, *bod
 
 The G1 is the URDF the motions were retargeted to, as in MuJoCo: SuperDex's runtime URDF loader drops primitive
 colliders, so the 4 foot spheres per foot are added as welded child links (the shoulder cylinders, which do not touch
-the ground in the motions, are not); joint armature is the joint inertia; the PD drives are SuperDex's implicit pose
-controller (stiffness, damping, torque saturation = BeyondMimic's kp, kd, effort limit) with a zero velocity target,
-like MuJoCo's position actuator.
+the ground in the motions, are not). They are sphere *meshes* read from a file: ``create_bot`` drops shapes made in
+memory, and contact with a plane is sampled on the link's surface mesh. As in the MuJoCo scene the robot touches the
+ground only: links have no collider of their own (``ColliderType.NONE``: no self-collision, and no distance grids to
+build, which took minutes). Joint armature is the joint inertia; the PD drives are SuperDex's implicit pose controller
+(BeyondMimic's kp and kd) with a zero velocity target, like MuJoCo's position actuator. Its saturation is the *angle*
+effort limit / kp and limits the stiffness torque only, smoothly; MuJoCo clamps the whole PD torque.
 """
 
 from __future__ import annotations
@@ -57,6 +60,11 @@ class _World:
         self.sdp, self.sdr, self.prefab, self.ctx, self.dt = sdp, sdr, prefab, ctx, dt
         self.scene = sdp.create_scene("g1")
         self.scene.set_gravity([0, 0, -9.81])
+        sp = self.scene.get_solver_params()  # the default of 4 iterations stops before friction saturates (docs/engine_ab.md)
+        nl = sp.non_linear_solver
+        nl.max_iter = int(os.environ.get("SDX_MAX_ITER", 100))
+        sp.non_linear_solver = nl
+        self.scene.set_solver_params(sp)
         self.ground = self.scene.create_rigid_actor(name="ground", shape=sdp.create_plane_shape(normal=[0, 0, 1], distance=0),
                                                     is_static=True)  # fmt: skip
         self.torso_li = [prefab.links[i].name for i in range(len(prefab.links))].index(g1.COM_BODY)
@@ -88,7 +96,8 @@ class _World:
         for li in range(n_links):
             j = pre.joints[li]
             if j.type == sdp.ArticulatedJointType.REVOLUTE:
-                jt[li] = sdp.PoseTrackingParams(stiffness=g1.kp(j.name), damping=g1.kd(j.name), saturation=g1.motor_of(j.name)[0])
+                kp = g1.kp(j.name)
+                jt[li] = sdp.PoseTrackingParams(stiffness=kp, damping=g1.kd(j.name), saturation=g1.motor_of(j.name)[0] / kp)
         pc.joint_tracking = jt
         self.act.add_articulated_pose_controller(pc)
         nested = [self.scene.get_actor(h) for h in self.act.get_nested_link_actors()]  # handles -> actors
@@ -104,8 +113,8 @@ class _World:
         if np.any(np.asarray(com_offset) != self.com_offset):
             self.com_offset = np.array(com_offset, dtype=np.float64)
             self._build()
-        # MuJoCo's contact friction is the max of the pair (ground: 1.0); SuperDex's pair rule is not documented, so
-        # the effective value goes on both the robot links and this world's ground
+        # MuJoCo's contact friction is the max of the pair (ground: 1.0); SuperDex's is the geometric mean, so the
+        # effective value goes on both the robot links and this world's ground
         mu = max(float(friction), 1.0)
         for a in self.contact_actors:
             cp = a.get_contact_params()
@@ -138,15 +147,23 @@ class _World:
 
 
 def build_prefab(sdp, sdr):
+    import trimesh
+
     pre = sdr.load_bot_prefab_from_urdf_file(os.path.join(g1.DATA_DIR, "g1_description", "g1_29dof_rev_1_0.urdf"))
     lidx = {pre.links[i].name: i for i in range(len(pre.links))}
+    fd, ball = tempfile.mkstemp(suffix=".stl", prefix="sdx_foot_")
+    os.close(fd)
+    trimesh.creation.icosphere(subdivisions=2, radius=FOOT_RADIUS).export(ball)
+    foot = sdp.load_shape_from_file(ball)
     for side in ("left", "right"):
         for k, c in enumerate(FOOT_SPHERES):
             pre.links.append(sdr.BotLinkPrefab(
                 name=f"{side}_foot_sphere{k}", parent_link=lidx[f"{side}_ankle_roll_link"],
-                parent_joint_from_link=sdp.TransformRT(sdp.Real3(*c)), shape=sdp.create_sphere_shape(sdp.Real3(0, 0, 0), FOOT_RADIUS),
+                parent_joint_from_link=sdp.TransformRT(sdp.Real3(*c)), shape_file=ball, shape=foot,
                 mass=1e-4, center_of_mass=sdp.Real3(0, 0, 0), moment_of_inertia=sdp.Real6(1e-9, 1e-9, 1e-9, 0, 0, 0)))  # fmt: skip
             pre.joints.append(sdr.BotJointPrefab(name=f"{side}_foot_sphere{k}_joint", type=sdp.ArticulatedJointType.HARD))
+    for i in range(len(pre.links)):
+        pre.links[i].collider_type = sdp.ColliderType.NONE
     revolute = []
     for i in range(len(pre.joints)):
         j = pre.joints[i]

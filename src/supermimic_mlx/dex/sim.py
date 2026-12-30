@@ -37,25 +37,50 @@ def _quat_to_mat(q: np.ndarray) -> np.ndarray:
 class DexEnv:
     def __init__(self, num_envs: int, seed: int = 0, randomize: bool = True, max_common_steps: int = 20064,
                  nthread: int | None = None, exact_com: bool = False, task_cfg=REORIENT_50HZ,
-                 release_layout: bool = False, stagger_starts: bool = False, task: str = "hand2-reorient"):  # fmt: skip
-        """release_layout: the simulator context and critic frame of the released checkpoints (Dex-Supermimic's first
+                 release_layout: bool = False, stagger_starts: bool = False, task: str = "hand2-reorient",
+                 engine: str = "mujoco", engine_args: dict | None = None, options=None, stale_push: bool = True,
+                 substeps: int = 1, edit=None):  # fmt: skip
+        """engine: "mujoco", or for cross-engine evaluation "superdex" / "warp" / "kamino" (docs/engine_ab.md; engine_args go to its
+        batch); options: other solver options of the scene (scene.MujocoOptions); stale_push: ReorientEventsCfg's;
+        substeps: split every physics step in this many; edit(model): change the compiled model.
+        release_layout: the simulator context and critic frame of the released checkpoints (Dex-Supermimic's first
         commit): per-geom friction + gains (106), and only the mass, damping and size DR ratios in the frame (162);
         otherwise upstream HEAD's six DR summary ratios + gains (46) and the full frame (165)."""
         self.N = num_envs
         self.rng = np.random.default_rng(seed)
         self.task_name = task
-        self.model = S.build_model(task, exact_com=exact_com)
+        self.model = S.build_model(task, options=options, exact_com=exact_com)
         m = self.model
         self.decimation = S.REORIENT_DECIMATION
         task_cfg = dataclasses.replace(task_cfg, cage_up_axis=S.SETUPS[task].cage_up_axis)
         self.task = ReorientTask(m, task_cfg, decimation=self.decimation)
+        self.decimation *= substeps
+        m.opt.timestep /= substeps
+        if edit is not None:
+            edit(m)
         nthread = nthread if nthread is not None else int(os.environ.get("SIM_THREADS", os.cpu_count() or 8))
-        self.batch = Batch(m, num_envs, nthread=min(nthread, max(1, num_envs // 8)))
+        if engine == "mujoco":
+            self.batch = Batch(m, num_envs, nthread=min(nthread, max(1, num_envs // 8)))
+        elif engine == "superdex":
+            from .sdx import HandSdxBatch
+
+            self.batch = HandSdxBatch(m, num_envs, nthread=min(nthread, num_envs), **(engine_args or {}))
+        elif engine == "warp":
+            from .warp import HandWarpBatch
+
+            self.batch = HandWarpBatch(m, num_envs, **(engine_args or {}))
+        elif engine == "kamino":
+            from .kamino import HandKaminoBatch
+
+            self.batch = HandKaminoBatch(m, num_envs, **(engine_args or {}))
+        else:
+            raise ValueError(engine)
         b = self.batch
         self.qpos, self.qvel, self.ctrl = b.bind("qpos"), b.bind("qvel"), b.bind("ctrl")
         self.sensordata, self.actuator_force = b.bind("sensordata"), b.bind("actuator_force")
         self.mocap_pos, self.mocap_quat = b.bind("mocap_pos"), b.bind("mocap_quat")
-        self.events = ReorientEvents(m, b, num_envs, self.rng, ReorientEventsCfg(control_hz=50, max_common_steps=max_common_steps),
+        self.events = ReorientEvents(m, b, num_envs, self.rng, ReorientEventsCfg(control_hz=50, max_common_steps=max_common_steps,
+                                                                              stale_push_velocity=stale_push),
                                      randomize=randomize, task=task)  # fmt: skip
         self.events.startup()
         cj = m.joint("object/cube_freejoint")
