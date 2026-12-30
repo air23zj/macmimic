@@ -1277,3 +1277,13 @@ step is the more faithful simulation. Checks queued (evaluation only):
 If both hold, the record reports both evaluations side by side: as pre-registered at 8.33 ms, and at converged physics
 as a recorded deviation. The clean follow-up is training at the converged step, so training and evaluation physics
 match. It costs ~4x the simulator's share of training time, which is unmeasured.
+
+**Pre-registered before the N = 8 result (2026-12-30 ~10:05).** The split count is chosen by convergence, never by
+score. N = 4 counts as converged if N = 8 agrees with it on every group (same-type, type change, full) within 2 paired
+standard errors, about 1.5 points on same-type. In that case N = 4 is the step reported, whether N = 8 scores higher
+or lower. If they disagree, N = 16 is evaluated, and the smallest N that agrees with 2N is reported.
+
+Either way the record carries both lines: the pre-registered protocol at 8.33 ms (81.2 / 77.2 / 74.6) and the
+converged step. Convergence shows only that the finer step resolves MuJoCo's contact model better, not that it is
+closer to hardware. The target itself comes from the paper's simulator (Isaac Lab, MANO hand), not from either of our
+steps, and there is no released policy to run at both. The Linux machine's review gave the same caveats.
