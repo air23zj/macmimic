@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 FETCH = ROOT / "tools" / "seed_fetch.sh"
 TRIMS = ROOT / "tools" / "seed_tpose_trims.sh"
+GPC = ROOT / "tools" / "seed_gpc_lists.sh"
 
 # A stub `hf`: `auth whoami` logs in or not (STUB_HF_LOGIN), `download` writes synthetic files and logs its arguments.
 STUB = r"""#!/bin/bash
@@ -58,7 +59,7 @@ def run(script, *args, env=None):
     return subprocess.run(["bash", str(script), *args], capture_output=True, text=True, env=env, timeout=60)
 
 
-@pytest.mark.parametrize("script", [FETCH, TRIMS])
+@pytest.mark.parametrize("script", [FETCH, TRIMS, GPC])
 def test_help_and_bad_arguments(script, env, tmp_path):
     r = run(script, "--help", env=env)
     assert r.returncode == 0 and "--dir" in r.stdout and "--dry-run" in r.stdout
@@ -136,5 +137,19 @@ def test_trims_dry_run(env, tmp_path):
     r = run(TRIMS, "--dir", str(d), "--dry-run", env=env)
     assert r.returncode == 0, r.stderr
     for word in ("716b7d104144b568acd2273957f7c8778923a58d", "bones_seed_tpose_trims.csv", "SHA256SUMS", "tpose_trims"):
+        assert word in r.stdout
+    assert not d.exists()
+
+
+def test_gpc_lists_dry_run(env, tmp_path):
+    d = tmp_path / "seed"
+    r = run(GPC, "--dir", str(d), "--dry-run", env=env)
+    assert r.returncode == 0, r.stderr
+    for word in (
+        "b5639f06e44ec644f916af02b3211f8a8eb9b5b6",
+        "removed-shaking-motions.csv",
+        "get_down_cfg.py",
+        "super_gpc",
+    ):
         assert word in r.stdout
     assert not d.exists()

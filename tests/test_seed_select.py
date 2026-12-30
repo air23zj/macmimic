@@ -9,8 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import seed_select as ss  # noqa: E402
 
-AMP = ["flop_R_001__A800_M", "flop_R_001__A801", "flop_R_001__A801_M",
-       "flop_R_001__A802", "flop_R_001__A802_M"]  # fmt: skip
+AMP = ["flop_R_001__A800_M", "flop_R_001__A801", "flop_R_001__A801_M", "flop_R_001__A802", "flop_R_001__A802_M"]
 
 
 def row(name, frames=1200, category="Locomotion", props="0", body="standing", descs=("a person moves",), mirror=None):
@@ -120,7 +119,7 @@ def corpus(n=60):
 
 
 def select(rows, hours=(0.1, 0.3), seed=0, trims=None):
-    return ss.select(rows, hours, seed, frozenset(), trims)
+    return ss.select(rows, hours, seed, frozenset(), trims, AMP)
 
 
 def test_nesting_floor_and_amp_always_in():
@@ -193,7 +192,37 @@ def test_load_metadata_missing_is_clear_error(tmp_path):
     assert "metadata" in str(e.value)
 
 
+def write_upstream(data, removed=("clip001__A001",), amp=AMP):
+    up = data / ss.UPSTREAM
+    up.mkdir(parents=True, exist_ok=True)
+    with open(up / ss.REMOVED_FILE, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["bones_seed_motion", "reason", "dataset", "mirrored", "duration_s"])
+        w.writerows([n, "shaking", "d", "false", "1.0"] for n in removed)
+    (up / ss.AMP_FILE).write_text(f'"""Synthetic config."""\nX = 1\nREFERENCE_CLIPS = {tuple(amp)!r}\n')
+
+
+def test_load_upstream_lists(tmp_path):
+    write_upstream(tmp_path)
+    assert ss.load_removed(tmp_path) == frozenset({"clip001__A001"})
+    assert ss.load_amp_takes(tmp_path) == tuple(AMP)
+
+
+def test_missing_upstream_lists_are_a_clear_error(tmp_path):
+    for load in (ss.load_removed, ss.load_amp_takes):
+        with pytest.raises(SystemExit) as e:
+            load(tmp_path)
+        assert "seed_gpc_lists.sh" in str(e.value)
+    up = tmp_path / ss.UPSTREAM
+    up.mkdir()
+    (up / ss.AMP_FILE).write_text("OTHER = ('a',)\n")
+    with pytest.raises(SystemExit) as e:
+        ss.load_amp_takes(tmp_path)
+    assert "REFERENCE_CLIPS" in str(e.value)
+
+
 def test_main_end_to_end_stdout_has_no_names(tmp_path, capsys):
+    write_upstream(tmp_path)
     md = tmp_path / "metadata"
     md.mkdir()
     with open(md / "seed_metadata_v001.csv", "w", newline="") as f:
@@ -205,6 +234,10 @@ def test_main_end_to_end_stdout_has_no_names(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "clip0" not in text and "Locomotion" not in text and "flop" not in text
     assert (out / "0.1h.txt").exists() and (out / "0.3h.txt").exists()
+    small = {Path(q).stem for q in (out / "0.1h.txt").read_text().split()}
+    assert set(AMP) <= small  # main reads the takes from the upstream config
+    big = {Path(q).stem for q in (out / "0.3h.txt").read_text().split()}
+    assert "clip001__A001" not in big and "clip001__A001_M" not in big  # and the removed list
     report = (out / "report.txt").read_text()
     assert "Locomotion" in report  # category counts are local-only
     assert "untrimmed" in report

@@ -7,13 +7,16 @@ every subset, the remaining mirror groups follow in a seeded shuffle. Writes one
 relative to data/bones_seed/) to {out}/{hours}h.txt and a local report to {out}/report.txt. Only aggregates go to
 stdout: the licence makes clip names and the taxonomy confidential.
 
-The removed-clip list tools/data/removed-shaking-motions.csv is from super-gpc (DollhouseRobotics/super-gpc,
-docs/removed-shaking-motions.csv, Apache-2.0).
+The removed-clip list and the five AMP takes are super-gpc's (DollhouseRobotics/super-gpc, Apache-2.0:
+docs/removed-shaking-motions.csv and REFERENCE_CLIPS in src/super_gpc/tasks/get_down/rl/get_down_cfg.py). They name
+BONES-SEED clips, so tools/seed_gpc_lists.sh downloads them into {data}/super_gpc/ at setup; they are never committed.
+The category, package and column names used below are those of the dataset's public card.
 
 Usage: python tools/seed_select.py [--data data/bones_seed] [--hours 2 7] [--seed 0] [--out data/bones_seed/lists]
 """
 
 import argparse
+import ast
 import csv
 import random
 import re
@@ -23,14 +26,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HZ = 120  # BONES-SEED source frame rate
-REMOVED_CSV = Path(__file__).resolve().parent / "data" / "removed-shaking-motions.csv"
-AMP_TAKES = (
-    "flop_R_001__A800_M",
-    "flop_R_001__A801",
-    "flop_R_001__A801_M",
-    "flop_R_001__A802",
-    "flop_R_001__A802_M",
-)
+UPSTREAM = "super_gpc"  # under --data, filled by tools/seed_gpc_lists.sh
+REMOVED_FILE = "removed-shaking-motions.csv"
+AMP_FILE = "get_down_cfg.py"
 SHAKING = ("convulsing", "seizure", "spasm", "twitch", "shaking")
 BAD_CATEGORIES = {"environments", "object interaction", "object manipulation"}
 NAME_STEMS = ("stair", "chair", "box", "ladder", "table", "wall")  # substrings of the lowercased name
@@ -139,11 +137,11 @@ class Selection:
     n_total: int
 
 
-def select(rows, hours, seed, removed, trims=None):
+def select(rows, hours, seed, removed, trims=None, amp_takes=()):
     kept, counts = filter_rows(rows, removed)
     by_name = {r["move_name"]: r for r in rows}
-    missing_amp = [n for n in AMP_TAKES if n not in by_name]
-    amp = [n for n in AMP_TAKES if n in by_name]
+    missing_amp = [n for n in amp_takes if n not in by_name]
+    amp = [n for n in amp_takes if n in by_name]
     groups = {}
     for r in kept:
         groups.setdefault(group_key(r["move_name"]), []).append(r)
@@ -179,9 +177,25 @@ def select(rows, hours, seed, removed, trims=None):
     return Selection(lists, hours_out, floor_hours, exceeds, missing_amp, counts, dict(cats), len(kept), len(rows))
 
 
-def load_removed(path=REMOVED_CSV):
-    with open(path, newline="", encoding="utf-8") as f:
+def upstream_file(data, name):
+    p = Path(data) / UPSTREAM / name
+    if not p.exists():
+        raise SystemExit(f"{p} not found; run tools/seed_gpc_lists.sh --dir {data} first (super-gpc's clip lists)")
+    return p
+
+
+def load_removed(data):
+    with open(upstream_file(data, REMOVED_FILE), newline="", encoding="utf-8") as f:
         return frozenset(r["bones_seed_motion"] for r in csv.DictReader(f))
+
+
+def load_amp_takes(data):
+    """REFERENCE_CLIPS from super-gpc's get-down config, read without importing it."""
+    p = upstream_file(data, AMP_FILE)
+    for node in ast.parse(p.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "REFERENCE_CLIPS" for t in node.targets):
+            return tuple(ast.literal_eval(node.value))
+    raise SystemExit(f"{p} defines no REFERENCE_CLIPS")
 
 
 def load_trims(data):
@@ -229,7 +243,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     rows = load_metadata(a.data)
     trims = load_trims(a.data)
-    sel = select(rows, a.hours, a.seed, load_removed(), trims)
+    amp_takes = load_amp_takes(a.data)
+    sel = select(rows, a.hours, a.seed, load_removed(a.data), trims, amp_takes)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     for h, lst in sel.lists.items():
@@ -251,7 +266,9 @@ def main(argv=None):
         if h in sel.floor_exceeds:
             lines.append(f"NOTE: the floor group alone exceeds the {fmt_h(h)} h target; it is included anyway")
     if sel.missing_amp:
-        lines.append(f"WARNING: {len(sel.missing_amp)} of the 5 AMP get-down takes missing from the table")
+        lines.append(
+            f"WARNING: {len(sel.missing_amp)} of the {len(amp_takes)} AMP get-down takes missing from the table"
+        )
     lines.append("clips per category after filters (local only, confidential):")
     lines += [f"  {c}: {n}" for c, n in sorted(sel.category_counts.items())]
     (out / "report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -263,7 +280,10 @@ def main(argv=None):
         if h in sel.floor_exceeds:
             print(f"NOTE: the floor group alone exceeds the {fmt_h(h)} h target; included anyway")
     if sel.missing_amp:
-        print(f"WARNING: {len(sel.missing_amp)} of the 5 AMP get-down takes missing from the table", file=sys.stderr)
+        print(
+            f"WARNING: {len(sel.missing_amp)} of the {len(amp_takes)} AMP get-down takes missing from the table",
+            file=sys.stderr,
+        )
     print(f"report: {out / 'report.txt'}")
 
 

@@ -153,8 +153,9 @@ finite-scalar-quantized tracker (`src/super_gpc/rl/networks.py`), the token pack
 (`src/super_gpc/tasks/tracking/rl/stage2_quality.py`, `src/super_gpc/scripts/evaluate_stage2_quality.py`), the
 evaluation clip choice (`evaluation_clips` in `src/super_gpc/tasks/tracking/rl/stage1.py`), the robot-relative
 reference window (`encoder_features` in `src/super_gpc/tasks/tracking/mdp/observations.py`) and the proprioceptive
-observation (`actor_observation`, same file), and the list of removed clips (`docs/removed-shaking-motions.csv`, vendored as
-`tools/data/removed-shaking-motions.csv` and read by `tools/seed_select.py`). The ported files say in their docstrings which source they follow and
+observation (`actor_observation`, same file), and the list of removed clips (`docs/removed-shaking-motions.csv`) and the get-down AMP takes (`REFERENCE_CLIPS` in
+`src/super_gpc/tasks/get_down/rl/get_down_cfg.py`), which name BONES-SEED clips and so are not vendored:
+`tools/seed_gpc_lists.sh` downloads them at the pinned commit for `tools/seed_select.py`. The ported files say in their docstrings which source they follow and
 what changed (torch to MLX, NumPy and MacMimic's CPU MuJoCo simulator). The repository's LICENSE is the unfilled
 Apache-2.0 text and names no copyright holder (its README says "Apache License 2.0" and describes the code as Dollhouse
 Robotics' training code), and it ships no NOTICE file, so there is no notice to reproduce under section 4(d).
