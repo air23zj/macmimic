@@ -1287,3 +1287,42 @@ Either way the record carries both lines: the pre-registered protocol at 8.33 ms
 converged step. Convergence shows only that the finer step resolves MuJoCo's contact model better, not that it is
 closer to hardware. The target itself comes from the paper's simulator (Isaac Lab, MANO hand), not from either of our
 steps, and there is no released policy to run at both. The Linux machine's review gave the same caveats.
+
+**Result of the checks (2026-12-30 11:17).** All three evaluations use `--goals 16` on the test objects, paired per
+episode; "2 SE" is twice the paired standard error of the difference.
+
+| 030000 (`p3x_ft27`) | same-type | type change | full | drops % | time-outs |
+|---|---|---|---|---|---|
+| N = 1 (8.33 ms) | 81.2 | 77.2 | 74.6 | 12.0 | 487 |
+| N = 4 (2.08 ms) | 85.3 | 80.3 | 81.2 | 8.4 | 467 |
+| N = 8 (1.04 ms) | 85.0 | 80.2 | 78.3 | 8.5 | 492 |
+| N = 8 minus N = 4 | -0.3 (2 SE 1.5) | -0.1 (2 SE 1.5) | **-3.0 (2 SE 2.8)** | | |
+
+- **Convergence: N = 4 fails the pre-registered rule, narrowly.** Same-type and type change agree to 0.3 points.
+  Full (RTGL, only 736 episodes) falls 3.0 points: 42 episodes gained, 64 lost, z -2.1, against a 2.8-point bar.
+  With three groups each tested at 2 SE, a false alarm somewhere has odds of roughly 1 in 8 even if the physics has
+  converged. But the rule was written in advance, so it binds: **N = 16 (0.52 ms) on 030000 is running**, and the
+  smallest N that agrees with 2N is the one reported.
+- **The targets are met at both N = 4 and N = 8**, by wide margins on type change and full (80.2 and 78.3 against 61.0
+  and 54.5). Same-type has the thinnest margin: 85.0 against 82.9.
+- **Drops stop falling after N = 4** (432 to 438). Whatever the finer step fixes, N = 4 already captures most of it;
+  the full-group loss at N = 8 is 16 more time-outs (56 to 72) and 6 more drops.
+
+| `p3f_s0` 027000 (fresh run, 3 cm step, 13.7 h) | same-type | type change | full | drops % | time-outs |
+|---|---|---|---|---|---|
+| N = 1 (8.33 ms) | 77.4 | 72.6 | 72.6 | 19.3 | 312 |
+| N = 4 (2.08 ms) | 83.3 | 74.9 | 73.2 | 12.9 | 457 |
+| N = 4 minus N = 1 | **+5.9 (z 6.3)** | +2.3 (z 2.3) | +0.7 (z 0.4) | | |
+
+- **The gain carries to the policy trained at the paper's 3 cm step.** Same-type gains 5.9 points, the largest
+  shift of any group. At N = 4 the fresh run meets all three targets, but same-type only by 0.4 points, inside its
+  own noise.
+- **A third of the removed drops become time-outs, not successes**: drops 994 to 663, time-outs 312 to 457. The
+  fine-tune still matters at N = 4: 030000 beats 027000 by +2.0 same-type (z 2.1), +5.3 type change (z 5.1) and +8.0
+  full (z 4.4).
+
+**What this means for the headline.** The pre-registered protocol (N = 1) still has no checkpoint that meets all
+three targets: best 81.2 same-type, 1.7 short. At any split of 4 or more, 030000 (16.5 h) meets them all. If N = 16
+confirms convergence, the headline candidate is "030000 at the converged step, 16.5 h", reported as a deviation next
+to the N = 1 line. It is a candidate, not a result, until the earlier `p3x_ft27` checkpoints are checked at the same
+step: the headline is the first checkpoint that meets the targets.
