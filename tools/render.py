@@ -19,6 +19,7 @@ from supermimic_mlx.networks import policy_from_args
 from supermimic_mlx.optim import unflat
 from supermimic_mlx.robots import g1
 from supermimic_mlx.scene import apply_options, scene_spec
+from supermimic_mlx.video import h264_args
 
 p = argparse.ArgumentParser()
 p.add_argument("--ckpt", required=True)
@@ -105,7 +106,7 @@ az = np.deg2rad(a.azimuth)
 side = np.array([-np.sin(az), np.cos(az)]) * (1.1 if a.ghost == "side" else 0.0)  # across the view
 vopt, pert = mujoco.MjvOption(), mujoco.MjvPerturb()
 ffmpeg = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{a.width}x{a.height}",
-                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", a.out], stdin=subprocess.PIPE)  # fmt: skip
+                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", *h264_args(), a.out], stdin=subprocess.PIPE)  # fmt: skip
 for q, f, failed in zip(qs, fs, fails):
     data.qpos[:] = q
     mujoco.mj_forward(model, data)

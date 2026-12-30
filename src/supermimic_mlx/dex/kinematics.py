@@ -15,6 +15,7 @@ import mlx.core as mx
 import mujoco
 import numpy as np
 
+from .. import hw
 from ..rotations import T, mm3, mv3, quat_to_mat
 
 _ANALYTIC_VJP = [False]
@@ -73,14 +74,22 @@ _FK_VEL_BODY = """{
             V[o3 + b * 3 + 2] = vp[2] + (wp[0] * d1[1] - wp[1] * d1[0]) + (ax[0] * d2[1] - ax[1] * d2[0]);
         }"""
 _FK_KERNELS = {}
+# the same source as a CUDA kernel body: the uint type, the thread index and the precise trigonometry differ from Metal
+_FK_CUDA = (("(uint)", "(unsigned int)"), ("uint ", "unsigned int "), ("thread_position_in_grid.x", "cooperative_groups::this_grid().thread_rank()"),
+            ("metal::precise::cos", "cosf"), ("metal::precise::sin", "sinf"))  # fmt: skip
 
 
 def _fk_kernel(vel: bool):
     if vel not in _FK_KERNELS:
         names = ["q", "qd", "parent", "jnt", "axis", "anc", "pos", "rot"] if vel else ["q", "parent", "jnt", "axis", "anc", "pos", "rot"]
         src = _FK_SOURCE.replace("/*VEL_ROOT*/", _FK_VEL_ROOT if vel else "").replace("/*VEL_BODY*/", _FK_VEL_BODY if vel else "")
-        _FK_KERNELS[vel] = mx.fast.metal_kernel(name=f"hand_fk_{int(vel)}", input_names=names,
-                                                output_names=["P", "R", "V", "W"] if vel else ["P", "R"], source=src)  # fmt: skip
+        make = mx.fast.metal_kernel
+        if hw.is_cuda():
+            make = mx.fast.cuda_kernel
+            for metal, cuda in _FK_CUDA:
+                src = src.replace(metal, cuda)
+        _FK_KERNELS[vel] = make(name=f"hand_fk_{int(vel)}", input_names=names,
+                                output_names=["P", "R", "V", "W"] if vel else ["P", "R"], source=src)  # fmt: skip
     return _FK_KERNELS[vel]
 
 
@@ -194,7 +203,7 @@ class HandKinematics:
         self._jc = mx.array(np.array([anchor[i] for i in jb], np.float32))
         self._sub = mx.array(sub)
 
-        # the Metal kernel's tables, in local body order
+        # the kernel's tables, in local body order
         self._k_parent = mx.array(np.array(parent, np.int32))
         self._k_jnt = mx.array(np.array(jnt, np.int32))
         self._k_axis = mx.array(np.array(axis, np.float32).reshape(-1))
@@ -204,7 +213,7 @@ class HandKinematics:
 
         @mx.custom_function
         def fk_pos(q):
-            return self._forward_metal(q)
+            return self._forward_kernel(q)
 
         @fk_pos.vjp
         def fk_pos_vjp(primals, cotangents, outputs):
@@ -212,7 +221,7 @@ class HandKinematics:
 
         @mx.custom_function
         def fk_vel(q, qd):
-            return self._forward_metal(q, qd)
+            return self._forward_kernel(q, qd)
 
         @fk_vel.vjp
         def fk_vel_vjp(primals, cotangents, outputs):
@@ -247,8 +256,8 @@ class HandKinematics:
             return HandFK(*self._fk_pos(q))
         return HandFK(*self._fk_vel(q, qd))
 
-    def _forward_metal(self, q: mx.array, qd: mx.array | None = None):
-        """_forward_rec's values (to float rounding) from one Metal kernel: (P, R) or (P, R, V, W)."""
+    def _forward_kernel(self, q: mx.array, qd: mx.array | None = None):
+        """_forward_rec's values (to float rounding) from one Metal / CUDA kernel: (P, R) or (P, R, V, W)."""
         lead, n = q.shape[:-1], self.n
         q2 = q.reshape(-1, self.nj).astype(mx.float32)
         B = q2.shape[0]
