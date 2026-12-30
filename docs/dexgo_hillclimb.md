@@ -1191,3 +1191,45 @@ because the old policy then moved at half speed. **Ruling P3-w:** stopped at 30,
 in norm. Untrained, ~7 mm per step halved the drops, and a 60 cm relocation still fits in 60-80 of an evaluation's
 1,200 steps. Success: same-type drops at or under ~10 % and same-type above ~80. The risk is time-outs: `p3v_ft27`
 kept 45-49.
+
+#### The quarter translation step as a fine-tune (`p3x_ft27`, 2026-12-07 19:15 to 12-08 00:06): best so far, same-type 1.7 short
+
+**Run.** `p3f_s0`'s 27,000 full state with `--wrist_pos_step 0.0075`, everything else as `p3f_s0`, solo apart from its
+screener. The training clock counts 13.684 h at 0.03 m up to 27,000 and then the fine-tune. The full evaluations ran
+on 2026-12-30 beside the codec's Stage 2; that affects their wall time, not their results.
+
+| | clock (h) | same-type | type change | full | drops % | same-type drops / time-outs |
+|---|---|---|---|---|---|---|
+| `p3x_ft27` 030000, `--goals 4` | 16.52 | 82.2 | 77.9 | 72.3 | 11.9 | 49 / 49 of 552 |
+| `p3x_ft27` 033000, `--goals 4` | 18.46 | 79.9 | 73.2 | 73.9 | 13.2 | 53 / 58 of 552 |
+| **`p3x_ft27` 030000, `--goals 16`** | 16.52 | **81.2** | **77.2** | **74.6** | 12.0 | 198 / 217 of 2,208 |
+| `p3x_ft27` 033000, `--goals 16` | 18.46 | 80.1 | 74.9 | 73.4 | 12.5 | 203 / 236 of 2,208 |
+| `p3f_s0` 027000, `--goals 4` | 13.68 | 78.4 | 71.0 | 74.5 | 20.0 | 93 / 26 of 552 |
+| `p3c_s0` 046383, `--goals 16` (24 h) | 24.00 | 78.4 | 67.2 | 64.4 | 24.8 | |
+| target (90 % of the paper's) | | 82.9 | 61.0 | 54.5 | | |
+| paper | | 92.1 | 67.8 | 60.5 | | |
+
+- **Targets.** At 030000, type change and full pass and beat the paper (77.2 vs 67.8, 74.6 vs 60.5). Same-type misses
+  by 1.7 points (81.2 vs 82.9). At 2,208 episodes the standard error is ~0.8, so the miss is ~2 standard errors.
+  Closing it takes 38 more successes. Relaxed same-type is 83.2, but the target is on default success.
+- **Drops.** Against `p3c_s0`'s 24 h checkpoint, drops halve (24.8 to 12.0 %), and same-type drops are 9.0 %. P3-x's
+  criteria (same-type drops at or under ~10 %, same-type above ~80) are met.
+- **Time-outs.** They are now the larger half of the same-type failures: 217 time-outs against 198 drops. Only 34 of the
+  217 ever met relaxed success on the way, so most are not near-misses on the stillness check. The episode records keep
+  only flags and step counts, not the final error, so what the other 183 look like is unknown.
+- **33,000 is no better.** Same-type 80.1 vs 81.2, about 1.3 standard errors and within noise, with more time-outs
+  (236 vs 217). Training past 30,000 did not close the gap.
+- **Train split** at 030000 (`--train_goals 4`, 123 objects): 77.8 / 78.0 / 75.8, drops 10.3 %.
+
+The headline is not met: no checkpoint passes all three targets on the full evaluation. If one does later, the recipe
+to report is "0.03 m until 27,000, then 0.0075 m". It was chosen after `p3f_s0` had plateaued, which the record has to
+say.
+
+**Next (not started; the user asked for a break after this part).** First, a diagnosis on 030000's same-type
+time-outs: the final position and rotation error, contacts, and object speed at step 1,200, and whether the wrist is
+still moving or has stalled. Then one variable, picked from what that shows:
+- stalled far from the goal: the step cap is too low for some relocations;
+- close but not still: the stillness or contact checks.
+
+The cheapest ways to win the 38 episodes are the time-outs, since 183 never got within the relaxed bar. Drops are
+already where P3-x aimed.
