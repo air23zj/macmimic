@@ -860,3 +860,57 @@ def test_half_wrist_pos_step_halves_the_translation_only():
         np.testing.assert_allclose(d[1], 0.5 * d[0], rtol=0, atol=1e-15)
         assert np.array_equal(envs[0].mocap_quat[:, mid], envs[1].mocap_quat[:, mid]), frame
         assert np.array_equal(envs[0].cmd, envs[1].cmd), frame
+
+
+def test_substeps_option():
+    """substeps (2026-12-30, an evaluation-time A/B of MuJoCo's step size): 1 is the default; an integer >= 1 only;
+    N splits each physics step in N (timestep TIMESTEP / N, DECIMATION x N per control step, a rampK ramp over K x N)
+    with every solref unchanged in seconds, and the clock still advances one control step (0.05 s) per step()
+    without flagging the world."""
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1).substeps == 1
+    for bad in (0, -1, 1.5, True, "4"):
+        with pytest.raises(ValueError, match="substeps"):
+            E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, substeps=bad)
+    ref = E.DexGoEnv(2, OBJ[:2], seed=0, nthread=1, wrist_track="ramp2")
+    env = E.DexGoEnv(2, OBJ[:2], seed=0, nthread=1, wrist_track="ramp2", substeps=4)
+    assert env.model.opt.timestep == sc.TIMESTEP / 4 and env.decimation == 4 * sc.DECIMATION
+    assert env._ramp_steps == 8 and ref._ramp_steps == 2
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, wrist_track="ramp", substeps=3)._ramp_steps == 18
+    assert E.DexGoEnv(1, OBJ[:1], seed=0, nthread=1, wrist_track="snap", substeps=3)._ramp_steps is None
+    assert np.array_equal(env.model.eq_solref, ref.model.eq_solref)
+    assert np.array_equal(env.model.geom_solref, ref.model.geom_solref)
+    q0 = _axis_quat([1.0, 0.5, -0.2], 0.7)
+    for e in (ref, env):
+        _reset(e, np.arange(2), q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), np.arange(2))
+    a = np.zeros((2, 26))
+    a[:, :3] = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.5]]
+    for t in range(3):
+        ref.step(a), env.step(a)
+        assert np.allclose(env.time, ref.time, atol=1e-9) and np.allclose(env.time, 0.05 * (t + 1), atol=1e-9)
+        assert not env.unstable().any()
+        if t == 0:  # from the same reset pose, the same target; later targets start from each one's measured pose
+            assert np.array_equal(env.mocap_pos, ref.mocap_pos)
+        assert np.abs(env.mocap_pos - ref.mocap_pos).max() < 2e-3  # the finer step tracks a little closer
+        wq = env.index.wrist_qpos[:3]
+        assert np.abs(env.qpos[:, wq] - ref.qpos[:, wq]).max() < 2e-3  # the wrist lands alike (3 cm steps)
+
+
+def test_substeps_1_is_the_default_bitwise():
+    """substeps=1 steps bit for bit as the default, for snap and ramp2, with randomization and a reset midway."""
+    q0 = _axis_quat([1.0, 0.5, -0.2], 0.7)
+    for track in ("snap", "ramp2"):
+        envs = [E.DexGoEnv(4, OBJ, seed=3, nthread=1, randomize=True, action_frame="wrist", wrist_track=track, **k)
+                for k in ({"substeps": 1}, {})]  # fmt: skip
+        for env in envs:
+            _reset(env, np.arange(4), q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), np.arange(4) % 4)
+        rng = np.random.default_rng(0)
+        for t in range(10):
+            a = rng.uniform(-1.0, 1.0, (4, 26))
+            s_new, s_old = envs[0].step(a), envs[1].step(a)
+            for k in s_new:
+                assert np.array_equal(s_new[k], s_old[k]), (track, t, k)
+            for k in ("qpos", "qvel", "mocap_pos", "ctrl", "time", "_clock"):
+                assert np.array_equal(getattr(envs[0], k), getattr(envs[1], k)), (track, t, k)
+            if t == 4:
+                for env in envs:
+                    _reset(env, [1, 2], q0, PRESHAPE, (0.0, 0.05, -0.045, *ACROSS), [3, 0])

@@ -262,7 +262,8 @@ def table1(summary: dict) -> str:
 
 # ------------------------------------------------------------------ evaluation
 def _pass(policy, objects: list[ObjectParams], library: dict, split: str, num_envs: int, goals: int, seed: int,
-          nthread: int | None, max_steps: int | None, verbose: bool, wrist_track: str, wrist_pos_step: float) -> dict:  # fmt: skip
+          nthread: int | None, max_steps: int | None, verbose: bool, wrist_track: str, wrist_pos_step: float,
+          substeps: int = 1) -> dict:  # fmt: skip
     """One split's evaluation: its objects that have grasps, every evaluation type, `goals` goals each. The episodes
     are spread evenly over the fewest rounds num_envs worlds allow (5,152 on 1,024 worlds: 6 rounds of 859 worlds), so
     when most episodes run to the step limit the last round does not step ~1,000 idle worlds for a few episodes."""
@@ -274,7 +275,8 @@ def _pass(policy, objects: list[ObjectParams], library: dict, split: str, num_en
     most = len(served) * len(EVAL_TYPES) * goals  # the episodes if no pair is skipped
     n = -(-most // -(-most // num_envs))
     env = DexGoTaskEnv(n, served, {o.oid: library[o.oid] for o in served}, seed=seed, mode="eval", nthread=nthread,
-                       max_steps=max_steps, wrist_track=wrist_track, wrist_pos_step=wrist_pos_step)  # fmt: skip
+                       max_steps=max_steps, wrist_track=wrist_track, wrist_pos_step=wrist_pos_step,
+                       substeps=substeps)  # fmt: skip
     specs, skipped = episode_specs(env.sampler, goals=goals, seed=seed, split=split)
     skipped += [{"oid": o.oid, "type": t} for o in objects if not library.get(o.oid) for t in EVAL_TYPES]
     skipped.sort(key=lambda r: (r["oid"], EVAL_TYPES.index(r["type"])))
@@ -294,21 +296,23 @@ def _pass(policy, objects: list[ObjectParams], library: dict, split: str, num_en
 
 def evaluate_dexgo(actor, library_root, num_envs: int = 1024, goals: int = FULL_GOALS, train_goals: int = 4,
                    seed: int = 0, nthread: int | None = None, *, max_steps: int | None = None,
-                   verbose: bool = False, wrist_track: str = "snap", wrist_pos_step: float = 0.03) -> dict:  # fmt: skip
+                   verbose: bool = False, wrist_track: str = "snap", wrist_pos_step: float = 0.03,
+                   substeps: int = 1) -> dict:  # fmt: skip
     """Evaluate actor (an MLX Actor, compiled here, or any observation -> action callable) on library_root's test split
     (46 objects x 7 types x goals) and, with train_goals > 0, its training split (123 x 7 x train_goals). Returns
     {"test": summary, "train": summary or None, "config", "paper", "target", "meets_target", "seconds"}. Each summary
     is summarize()'s plus the split's skipped pairs, goal_findings, timing and every episode's outcome. max_steps:
     None for the paper's 1,200 (a test hook); wrist_track: the simulator's wrist tracking (env.WRIST_TRACKS), the
     trained run's (evaluate_checkpoint reads it from the checkpoint's meta); wrist_pos_step: its translation step
-    per control step at |a_p| = 1, m (ruling P3-p), likewise."""
+    per control step at |a_p| = 1, m (ruling P3-p), likewise; substeps: the simulator's physics steps split into this
+    many (env.DexGoEnv; 1, the scene's and every training run's), an evaluation-time A/B of MuJoCo's step size."""
     if num_envs < 1 or goals < 1:
         raise ValueError(f"num_envs ({num_envs}) and goals ({goals}) must be at least 1")
     policy = mx.compile(lambda o: actor(o)) if isinstance(actor, nn.Module) else actor
     root = Path(library_root)
     t0 = time.time()
     kw = dict(num_envs=num_envs, seed=seed, nthread=nthread, max_steps=max_steps, verbose=verbose,
-              wrist_track=wrist_track, wrist_pos_step=wrist_pos_step)  # fmt: skip
+              wrist_track=wrist_track, wrist_pos_step=wrist_pos_step, substeps=substeps)  # fmt: skip
     objs = test_objects()
     test = _pass(policy, objs, load_library(root / "test", objs), "test", goals=goals, **kw)
     train = None
@@ -318,7 +322,7 @@ def evaluate_dexgo(actor, library_root, num_envs: int = 1024, goals: int = FULL_
     return {"test": test, "train": train, "meets_target": test["meets_target"], "paper": PAPER, "target": TARGET,
             "config": {"library": str(root), "num_envs": num_envs, "goals": goals, "train_goals": train_goals,
                        "seed": seed, "max_steps": test["max_steps"], "wrist_track": wrist_track,
-                       "wrist_pos_step": wrist_pos_step},
+                       "wrist_pos_step": wrist_pos_step, "substeps": substeps},
             "seconds": time.time() - t0}  # fmt: skip
 
 
@@ -342,7 +346,8 @@ def report_md(res: dict, name: str) -> str:
             f"observation noise, the deterministic actor; an episode ends at default success, a drop or "
             f"{cfg['max_steps']} control steps, relaxed success is recorded on the way. {t['worlds']} worlds, "
             f"{t['seconds']:.0f} s ({t['episodes_per_minute']:.0f} episodes per minute), seed {cfg['seed']}, wrist "
-            f"tracking {cfg.get('wrist_track', 'snap')}, translation step {100 * cfg.get('wrist_pos_step', 0.03):g} cm.", "",
+            f"tracking {cfg.get('wrist_track', 'snap')}, translation step {100 * cfg.get('wrist_pos_step', 0.03):g} cm"
+            + ("" if cfg.get("substeps", 1) == 1 else f", physics steps split in {cfg['substeps']}") + ".", "",
             "## Table 1: success (%) on the test objects", "", table1(t), ""]  # fmt: skip
     m = t["meets_target"]
     out += ["Targets (default success, 90 % of the paper's): "
@@ -433,6 +438,11 @@ def checkpoint_wrist_pos_step(meta: dict) -> float:
     return (meta.get("args") or {}).get("wrist_pos_step", 0.03)
 
 
+def eval_base(base: str, substeps: int = 1) -> str:
+    """The evaluation files' path without extension: base_dexgo_eval, or base_dexgo_eval_subN for substeps N > 1."""
+    return base + "_dexgo_eval" + ("" if substeps == 1 else f"_sub{substeps}")
+
+
 def evaluate_checkpoint(base: str, a) -> dict:
     """Evaluate the checkpoint `base` (ckpt_NNNNNN) with the CLI's options a; write base_dexgo_eval.md, then
     base_dexgo_eval.json (its presence marks the checkpoint evaluated). The simulator tracks the wrist as the run
@@ -449,15 +459,17 @@ def evaluate_checkpoint(base: str, a) -> dict:
     track = getattr(a, "wrist_track", None) or checkpoint_wrist_track(meta)
     step = getattr(a, "wrist_pos_step", None)
     step = checkpoint_wrist_pos_step(meta) if step is None else step
+    sub = getattr(a, "substeps", 1)
     res = evaluate_dexgo(load_actor_checkpoint(base), a.grasp_library, num_envs=a.envs, goals=a.goals,
                          train_goals=a.train_goals, seed=a.seed, verbose=True, wrist_track=track,
-                         wrist_pos_step=step)  # fmt: skip
+                         wrist_pos_step=step, substeps=sub)  # fmt: skip
     res["checkpoint"] = {"path": base, "iteration": meta.get("iteration"), "wall_time": wall,
                          "train_wall_h": wall / 3600.0, "sim_steps": meta.get("sim_steps"),
                          "saved_at": meta.get("saved_at")}  # fmt: skip
     res["evaluated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    _write(base + "_dexgo_eval.md", report_md(res, os.path.basename(base)))
-    _write(base + "_dexgo_eval.json", json.dumps(res, indent=1))
+    out = eval_base(base, sub)  # another step size writes beside the checkpoint's own evaluation, not over it
+    _write(out + ".md", report_md(res, os.path.basename(base)))
+    _write(out + ".json", json.dumps(res, indent=1))
     return res
 
 
@@ -547,14 +559,20 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--wrist_pos_step", type=float, default=None, help="the wrist's translation step, m per control "
                    "step at |a_p| = 1 (default: each checkpoint's run's, from its meta; 0.03 for runs from before "
                    "the option)")  # fmt: skip
+    p.add_argument("--substeps", type=int, default=1, help="split each physics step into this many (1: the scene's "
+                   "1/120 s, as every run trained); with N > 1 the files are ckpt_NNNNNN_dexgo_eval_subN.json / .md")  # fmt: skip
     a = p.parse_args(argv)
+    if a.substeps < 1:
+        p.error(f"--substeps must be at least 1, got {a.substeps}")
+    if a.all and a.substeps != 1:
+        p.error("--substeps is for --ckpt (an A/B of one checkpoint), not --all")
     if a.train_goals is None:
         a.train_goals = 4 if a.ckpt else 0
     if a.ckpt:
         base = _base(a.ckpt)
         res = evaluate_checkpoint(base, a)
         print(table1(res["test"]))
-        print(f"[dexgo-eval] wrote {base}_dexgo_eval.json and .md ({res['seconds']:.0f} s)", flush=True)
+        print(f"[dexgo-eval] wrote {eval_base(base, a.substeps)}.json and .md ({res['seconds']:.0f} s)", flush=True)
         return
     paths = checkpoint_paths(a.all)
     # a checkpoint being written has its weights before its meta (checkpoint.save_tree): it waits for the next call

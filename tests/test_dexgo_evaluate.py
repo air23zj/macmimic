@@ -354,3 +354,37 @@ def test_config_and_report_record_the_wrist_pos_step(tmp_path):
                             wrist_track="ramp2", wrist_pos_step=0.015)  # fmt: skip
     assert res["config"]["wrist_pos_step"] == 0.015
     assert "tracking ramp2, translation step 1.5 cm" in EV.report_md(res, "x")
+
+
+def test_ckpt_mode_substeps(tmp_path, monkeypatch):
+    """--substeps (default 1) reaches the evaluation; it is refused below 1 and with --all; N > 1 writes beside the
+    checkpoint's own evaluation (eval_base: _dexgo_eval_subN), never over it."""
+    calls = []
+
+    def stub(*a, **k):
+        calls.append(k)
+        raise _Stop
+
+    monkeypatch.setattr(EV, "evaluate_dexgo", stub)
+    _checkpoint(tmp_path, 1, 60.0, 0)
+    for argv, want in ((["--ckpt", str(tmp_path / "ckpt_000001")], 1),
+                       (["--ckpt", str(tmp_path / "ckpt_000001"), "--substeps", "4"], 4)):  # fmt: skip
+        with pytest.raises(_Stop):
+            EV.main(argv)
+        assert calls[-1]["substeps"] == want, argv
+    for argv in (["--ckpt", str(tmp_path / "ckpt_000001"), "--substeps", "0"], ["--all", str(tmp_path), "--substeps", "2"]):
+        with pytest.raises(SystemExit):
+            EV.main(argv)
+    assert EV.eval_base("r/ckpt_000001") == "r/ckpt_000001_dexgo_eval"
+    assert EV.eval_base("r/ckpt_000001", 4) == "r/ckpt_000001_dexgo_eval_sub4"
+
+
+def test_config_and_report_record_the_substeps(tmp_path):
+    """The JSON config records substeps; the conditions sentence names a split step and stays as it was at 1."""
+    write_library(tmp_path, "test", _lib())
+    for sub, said in ((1, False), (2, True)):
+        res = EV.evaluate_dexgo(_rowwise_actor(), tmp_path, num_envs=8, goals=1, train_goals=0, max_steps=2,
+                                wrist_track="ramp2", wrist_pos_step=0.015, substeps=sub)  # fmt: skip
+        assert res["config"]["substeps"] == sub
+        md = EV.report_md(res, "x")
+        assert ("physics steps split in 2" in md) == said and "translation step 1.5 cm" in md

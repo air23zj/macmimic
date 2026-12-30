@@ -178,26 +178,37 @@ class DexGoEnv:
     def __init__(self, num_envs: int, objects: list[ObjectParams], seed: int, nthread: int | None = None,
                  randomize: bool = True, action_frame: str = "world", noslip_iterations: int | None = None,
                  cone: str | None = None, wrist_track: str = "snap",
-                 wrist_pos_step: float = WRIST_POS_STEP):  # fmt: skip
+                 wrist_pos_step: float = WRIST_POS_STEP, substeps: int = 1):  # fmt: skip
         """objects: the objects worlds may hold (reset's object_ids index this list); nthread: simulation threads
         (default SIM_THREADS or the CPU count), at most one per 8 worlds; action_frame: "world" or "wrist", the frame
         of the wrist action's increments (see the module docstring); noslip_iterations, cone: the model's (None: the
         scene's NOSLIP_ITERATIONS, CONE; the grasp check runs with grasps.CHECK_NOSLIP_ITERATIONS, CHECK_CONE);
         wrist_track: WRIST_TRACKS, how the wrist follows its target within a control step (the module docstring);
-        wrist_pos_step: the wrist's translation per control step at |a_p| = 1, in m, 0 < step <= 0.05 (ruling P3-p)."""
+        wrist_pos_step: the wrist's translation per control step at |a_p| = 1, in m, 0 < step <= 0.05 (ruling P3-p);
+        substeps: each physics step split into this many (an integer >= 1; 1, the scene's): timestep TIMESTEP / substeps,
+        DECIMATION x substeps physics steps per control step and a rampK ramp over K x substeps of them, so the ramp,
+        the control step and every solref (the wrist weld's 2 x TIMESTEP included) keep their lengths in seconds; an
+        evaluation-time A/B of MuJoCo's step size (docs/dexgo_hillclimb.md, 2026-12-30)."""
         if action_frame not in ACTION_FRAMES:
             raise ValueError(f"action_frame must be one of {ACTION_FRAMES}, got {action_frame!r}")
         self._ramp_steps = ramp_steps(wrist_track)  # ValueError for an unknown tracking
         if not 0.0 < wrist_pos_step <= MAX_WRIST_POS_STEP:  # also False for nan
             raise ValueError(f"wrist_pos_step must be in (0, {MAX_WRIST_POS_STEP}] m, got {wrist_pos_step!r}")
         self.wrist_pos_step = wrist_pos_step
+        if isinstance(substeps, bool) or not isinstance(substeps, (int, np.integer)) or substeps < 1:
+            raise ValueError(f"substeps must be an integer >= 1, got {substeps!r}")
+        self.substeps = int(substeps)
+        if self._ramp_steps is not None:
+            self._ramp_steps *= self.substeps
         self.N, self.objects, self.randomize, self.action_frame = num_envs, list(objects), randomize, action_frame
         self.wrist_track = wrist_track
         self.rng = np.random.default_rng(seed)
         self.model, self.index = m, ix = sc.build_model(self.objects, noslip_iterations, cone)
         if wrist_track == "soft":  # the wrist weld only (object_hold keeps the stiff one)
             m.eq_solref[ix.wrist_eq] = WRIST_SOFT_SOLREF
-        self.decimation = sc.DECIMATION
+        if self.substeps > 1:
+            m.opt.timestep = sc.TIMESTEP / self.substeps
+        self.decimation = sc.DECIMATION * self.substeps
         nthread = nthread if nthread is not None else int(os.environ.get("SIM_THREADS", os.cpu_count() or 8))
         self.batch = b = Batch(m, num_envs, nthread=min(nthread, max(1, num_envs // 8)))
         self.qpos, self.qvel, self.ctrl = b.bind("qpos"), b.bind("qvel"), b.bind("ctrl")
