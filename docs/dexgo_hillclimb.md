@@ -93,7 +93,7 @@ context, not a benchmark.
 
 ## Phase 2: task, learner, smoke (2026-11-30)
 
-Built (commits 2785440..fbf9d25): the wrist-frame action and instability detection (`env.py`), the reward, drop and
+Built (commits 12650ee..7244e82): the wrist-frame action and instability detection (`env.py`), the reward, drop and
 success rules in NumPy and MLX (`reward.py`), the 141-value observation and the memory (`task.py`), the 15 tasks' goal
 sampler (`goals.py`), the width curriculum (`curriculum.py`), the task environment and its replay record (`sim.py`), the
 world-model learner (`learner.py`), `dex.train --task dexgo` (preset `dexgo_macmimic`: `pen_macmimic`'s recipe) and the
@@ -365,7 +365,7 @@ Calls 1-4 of the Phase 2 plan:
 
 ### Final review fix wave
 
-The whole-branch review of Phase 2 (53a0fb9..10c803b) found one critical issue, three important ones and minors. All
+The whole-branch review of Phase 2 (570acdf..858244a) found one critical issue, three important ones and minors. All
 are fixed, each with a test; the cube, Hand 1 and pen presets are unchanged (ruling R2-2). The smoke, timing and
 evaluation numbers above predate the wave (collection noise 0.5).
 
@@ -491,7 +491,7 @@ of the six wrist action axes, amplitude 0.3: at most 9 mm and 1 deg per control 
 | contact | still: median drift at 2 s | still: dropped by 2 s / 5 s, ejected | moving: dropped by 2 s / 5 s, ejected | ms per control step, 1,024 worlds |
 |---|---|---|---|---|
 | pyramidal (`p3_s0`) | 0.37 cm / 4.3 deg | 1.1 % / 11.4 %, 1 | 19.0 % / 38.0 %, 10 | 118-129 |
-| pyramidal + noslip 5 (`1bfcf34`; reverted, ruling P3-e) | 0.06 cm / 0.7 deg | 2.2 % / 5.4 %, 4 | 22.8 % / 38.6 %, 4 | 231-247 |
+| pyramidal + noslip 5 (`5d51319`; reverted, ruling P3-e) | 0.06 cm / 0.7 deg | 2.2 % / 5.4 %, 4 | 22.8 % / 38.6 %, 4 | 231-247 |
 | elliptic | 0.48 cm / 3.7 deg | 0 / 0, 0 | 1.6 % / 8.7 %, 0 | 420 |
 | elliptic + noslip 5 | 0.34 cm / 2.9 deg | 0 / 0, 0 | 1.6 % / 7.6 %, 0 | 567 |
 
@@ -538,7 +538,7 @@ draw has 16 grasps. "Creep" is the motion in the hand after the first 0.5 s.
 |---|---|---|---|
 | **elliptic, impratio 10 (now)** | 0.46 cm / 3.7 deg (0.70 cm / 8.3 deg) | 0.097 cm / 1.2 deg (0.20 cm / 2.2 deg) | 0 (3) |
 | pyramidal, impratio 10 (`p3_s0`) | 0.31 cm / 3.7 deg (0.60 cm / 6.2 deg) | 0.20 cm / 2.7 deg (0.45 cm / 4.9 deg) | 4 (23) |
-| pyramidal + noslip 5 (`1bfcf34`) | 0.037 cm / 0.32 deg (0.07 cm / 0.6 deg) | 0.014 cm / 0.13 deg (0.04 cm / 0.3 deg) | 3 (22) |
+| pyramidal + noslip 5 (`5d51319`) | 0.037 cm / 0.32 deg (0.07 cm / 0.6 deg) | 0.014 cm / 0.13 deg (0.04 cm / 0.3 deg) | 3 (22) |
 
 - **Held still, an elliptic grasp settles, then creeps about half as fast as a pyramidal one.** The 8 grasps' mean
   drift is 0.26 cm / 2.5 deg after one control step, 0.40 cm / 3.1 deg at 0.5 s and 0.46 cm / 3.7 deg at 2 s; with the
@@ -570,7 +570,7 @@ draw has 16 grasps. "Creep" is the motion in the hand after the first 0.5 s.
   | **elliptic (now)** | 236-250 | 223-237 |
   | pyramidal + noslip 5 (one run) | 141 | 126 |
 
-  - The elliptic step is 3.1-3.2x the pyramidal one (+160-170 ms) and 1.7x `1bfcf34`'s.
+  - The elliptic step is 3.1-3.2x the pyramidal one (+160-170 ms) and 1.7x `5d51319`'s.
   - Per training iteration (2.5 control steps), collection grows by ~0.40-0.43 s. The trainer's serial `ms_collect` of
     326-350 ms (130-140 ms per control step, measured under load) would become ~0.73-0.78 s, still under the ~3.3 s
     learner job that `--overlap` hides it behind. Whether the longer CPU burst slows the learner was not measured.
@@ -591,7 +591,7 @@ read-only probes on its full state (it 5400; scripts kept in the session scratch
 - **Contacts.** Under a gentle wrist motion (0.5-1.5 Hz, <= 9 mm and 1 deg per step) 23 of 160 library grasps dropped
   within 2 s with the pyramidal cone, 22 with noslip, 3 with the elliptic cone. MuJoCo documents impratio as an
   elliptic-cone setting and advises against high values with pyramidal cones; ruling T4-a had kept the pyramidal cone
-  for its cost. Commit a5eb086 switched DexGO to the elliptic cone (ruling P3-e; 3.1-3.2x the step cost, hidden under
+  for its cost. Commit 043e3eb switched DexGO to the elliptic cone (ruling P3-e; 3.1-3.2x the step cost, hidden under
   the learner).
 
 **Result (fresh pilot `p3e_s0`, solo, same code otherwise):**
@@ -847,7 +847,7 @@ to settle under ramp is unmeasured.
 Controller ruling P3-n: neither the full ramp nor soft becomes the default. A variant lands each step instead: the
 target ramps from the previous target to the new one over the first k of the 6 physics steps, then holds. It is
 `--wrist_track rampK` for K = 2..5 (`env.ramp_steps`); `ramp` stays k = 6. Snap and `ramp` are bit for bit as
-committed in e0fb8b1: checked against that commit's `env.py` (30 steps, randomized, both frames), and by
+committed in f30eb5f: checked against that commit's `env.py` (30 steps, randomized, both frames), and by
 `test_ramp_is_the_committed_ramp_bitwise` and `test_snap_is_the_earlier_step_bitwise`. The policy runs below also
 count, per time-out, whether the episode ever met the evaluation's default criteria without the stillness check for 5
 consecutive steps: "time-outs, stillness only" is the time-outs that held the pose but never came to rest. The count
@@ -914,7 +914,7 @@ ramp2 the wrist's speed at the step's end (15 cm/s on a full step) is close to s
 observation, which has no velocities, stays about as Markov as under snap.
 
 **Tests.**
-- `test_dexgo_env.py`, bit for bit: snap against the step before the option; ramp (k = 6) against the e0fb8b1 ramp.
+- `test_dexgo_env.py`, bit for bit: snap against the step before the option; ramp (k = 6) against the f30eb5f ramp.
 - `test_dexgo_env.py`, the variants: `ramp_steps`; for every ramp, the target moves linearly k/n of the way and from
   physics step n on is the new target itself, bit for bit, and holds (rampK lands at physics step K); the option and
   the soft solref.
@@ -932,7 +932,7 @@ observation, which has no velocities, stays about as Markov as under snap.
 #### The fresh run with the final recipe (`p3f_s0`, 2026-12-02 22:28 to 12-03 22:27)
 
 The first from-scratch run of the whole recipe: the elliptic cone, `--act_grad_clip 3`, `--wrist_track ramp2`, action
-noise 0.1 (`--preset dexgo_macmimic` at 09d6973), 24 h, solo, `--keep_full_states`.
+noise 0.1 (`--preset dexgo_macmimic` at 5513c62), 24 h, solo, `--keep_full_states`.
 
 - **Learning.** All 15 tasks learned at 4.49 h (iteration 8960). The composite `p3c_s0` had them all unlocked at
   8.2 h. No collapses (sim reward under 0.03 for 20 logged rows). The training metrics are flat from ~10 h: sim
@@ -979,7 +979,7 @@ rotation 0.06 rad and everything else unchanged), a deviation from the paper's 3
 screened every 3,000 iterations with `--goals 4` on the test objects (`--train_goals 0`): a standard error of ~1.2
 points against `--goals 1`'s ~2.3, whose best-of-13 draw misled at 027000.
 
-`--wrist_pos_step` (030de20): metres per control step at |a_p| = 1, 0.03 (the paper's) by default everywhere, 0.015
+`--wrist_pos_step` (668f757): metres per control step at |a_p| = 1, 0.03 (the paper's) by default everywhere, 0.015
 in `dexgo_macmimic`. The simulator and the world model's executed action (`DexGoTask.executed`, imagination) read
 the same value. A resume keeps its checkpoint's step (0.03 for runs from before the option), and the evaluation uses
 the checkpoint's unless overridden and records it. The grasp-library tool stays at 0.03. With the default, stepping
@@ -987,7 +987,7 @@ is bit for bit as before (tested in both action frames, snap and ramp2).
 
 #### The halved translation step (`p3h_s0`, 2026-12-06 23:56 to 12-07 08:34): refuted
 
-**Run.** `dexgo_macmimic` at 87fde6b (ramp2, elliptic, clip 3, noise 0.1, translation step 0.015 m), solo apart
+**Run.** `dexgo_macmimic` at 66fb134 (ramp2, elliptic, clip 3, noise 0.1, translation step 0.015 m), solo apart
 from the user's own workloads from ~00:00 (load ~30-45; hours are inflated against a solo run). It stopped at
 iteration 8,000 because the launch command left out `--iterations 100000` (the default is 8,000). It was resumed in
 place from its full state (ruling P3-r: learner, optimizers, curriculum, iteration count and training clock; the
@@ -1054,11 +1054,11 @@ Drops (~20 %) are the ceiling.
   in the middle (drops and successes alike; the 2 N m limit is reached in under 5 % of steps). The torque penalty is
   -0.02 to -0.03 per step against ~0.35 of goal kernel.
 
-**Ruling P3-t: the next run lowers the torque penalty's weight from 0.01 to 0.0025** (`--torque_weight`, 404df2c; the
+**Ruling P3-t: the next run lowers the torque penalty's weight from 0.01 to 0.0025** (`--torque_weight`, 531112b; the
 paper's 0.01 stays the default) on the paper's 3 cm step, otherwise `p3f_s0`'s recipe. Drops cap the policy and are
 slip-driven. Imagination cannot plan against most of them, so the policy needs a margin, and this lever costs no
 speed. MuJoCo's softer contacts plausibly need a firmer grip than the paper's simulator for the same hold. A recorded
-deviation from the paper's reward. `p3t_s0` started 2026-12-07 08:34 at 404df2c (its args diffed against `p3f_s0`'s:
+deviation from the paper's reward. `p3t_s0` started 2026-12-07 08:34 at 531112b (its args diffed against `p3f_s0`'s:
 only the log directory, `--wrist_pos_step 0.03` and `--torque_weight 0.0025` differ). It is screened like `p3h_s0`
 and stopped by the same equal-iteration rule.
 
@@ -1247,7 +1247,7 @@ already where P3-x aimed.
 DexGO already has the elliptic cone, impratio 10 and condim 4, but steps physics at 8.33 ms (1/120 s, 6 per control
 step).
 
-**Test.** The new evaluation option `--substeps N` (c539496) splits each physics step in N. The timestep becomes
+**Test.** The new evaluation option `--substeps N` (c2b802e) splits each physics step in N. The timestep becomes
 1/(120 N) s with 6 N steps per control step, and ramp2 ramps over the first 2 N of them. The ramp, the control step
 and every solref keep their lengths in seconds. The test ran `p3x_ft27` 030000 on all 5,152 test episodes at N = 4
 (2.08 ms). Training is untouched: the policy trained at 8.33 ms. An episode's outcome depends on its spec alone, so

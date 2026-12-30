@@ -100,7 +100,7 @@ world-model batches of a 2048 x 3 world model, probe tiles of 300 frames with le
 - Next, side by side (untimed, judged per iteration; the winner is re-timed solo): **H2** H1 + 2048-wide world
   model (`logs/gpc/gt_h2_s0`); **H3** H1 + policy EMA 0.995 (`logs/gpc/gt_h3_s0`).
 
-- **H5 on-policy distillation** (`src/supermimic_mlx/gpc/distill.py`, commits 9e96ed2 + 0953058, reviewed;
+- **H5 on-policy distillation** (`src/supermimic_mlx/gpc/distill.py`, commits ee87a03 + 9fdc953, reviewed;
   `logs/gpc/dist_s0`, untimed next to H2/H3): teacher `logs/hill/MM1_s2/ckpt_002000` (`macmimic`, 0.842, 35.0 min),
   4096 worlds x 8 steps per iteration, replay 524,288 samples, 8 Adam updates of 4096 per iteration (lr 3e-4), teacher
   share from 1 to 0 over iterations 0-100 (actual: student-only from it ~160), 1500 iterations (0.70 h on top of the
