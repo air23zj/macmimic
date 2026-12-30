@@ -1326,3 +1326,23 @@ three targets: best 81.2 same-type, 1.7 short. At any split of 4 or more, 030000
 confirms convergence, the headline candidate is "030000 at the converged step, 16.5 h", reported as a deviation next
 to the N = 1 line. It is a candidate, not a result, until the earlier `p3x_ft27` checkpoints are checked at the same
 step: the headline is the first checkpoint that meets the targets.
+
+**N = 16 settles it (2026-12-30 12:35): N = 8 is the converged step.**
+
+| 030000 (`p3x_ft27`) | same-type | type change | full | drops % | time-outs |
+|---|---|---|---|---|---|
+| N = 8 (1.04 ms) | 85.0 | 80.2 | 78.3 | 8.5 | 492 |
+| N = 16 (0.52 ms) | 84.8 | 80.6 | 80.0 | 7.8 | 509 |
+| N = 16 minus N = 8 | -0.2 (2 SE 1.4) | +0.4 (2 SE 1.5) | +1.8 (2 SE 2.8) | | |
+| N = 16 minus N = 4 | -0.5 (2 SE 1.5) | +0.3 (2 SE 1.6) | -1.2 (2 SE 2.7) | | |
+
+- **By the pre-registered rule, N = 8 is reported.** N = 8 agrees with N = 16 on every group. N = 4 disagreed with
+  N = 8 on full, and the rule takes the smallest N that agrees with 2N, so N = 4 is out even though it also agrees with
+  N = 16. The full group's N = 8 dip (78.3, between 81.2 and 80.0) was most likely noise, but the rule was fixed in
+  advance and stands.
+- **The converged step is 1/960 s (1.04 ms), 48 physics steps per control step.** At N = 8, 030000 meets all three
+  targets: 85.0 / 80.2 / 78.3 against 82.9 / 61.0 / 54.5. Drops are 8.5 % of episodes, against 12.0 % at 8.33 ms.
+- **Headline search (running).** The headline is the first checkpoint on the evaluated 3,000-iteration grid that meets
+  all three targets at N = 8 on `--goals 16`. `p3x_ft27` branches from `p3f_s0` 027000, so the plain run comes first:
+  027000 at N = 8 (it met at N = 4 by 0.4 points on same-type), then 024000, 021000 and so on, stopping at the first
+  miss. If 027000 misses, the headline is 030000 at 16.5 h.
