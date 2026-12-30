@@ -1233,3 +1233,47 @@ still moving or has stalled. Then one variable, picked from what that shows:
 
 The cheapest ways to win the 38 episodes are the time-outs, since 183 never got within the relaxed bar. Drops are
 already where P3-x aimed.
+
+#### MuJoCo's physics step at evaluation (ruling P3-y, 2026-12-30)
+
+**Where the idea came from.** The physics-engine A/B on the Linux machine (its `docs/engine_ab.md`, branch
+`linux-cuda`) used the Hand 2 cube task with that machine's own MuJoCo-trained policies, three seeds:
+- SuperDex (100 iterations) and Newton's Kamino solver dropped the cube 4-10x less often than MuJoCo. SuperDex costs
+  ~80x MuJoCo's CPU time per world-step.
+- On MuJoCo itself, under randomization, splitting the 10 ms physics step in 4 roughly halved the drops. Adding the
+  elliptic cone, impratio 10 and condim 4 cut them a little more.
+- The elliptic cone with impratio 10 alone changed little.
+
+DexGO already has the elliptic cone, impratio 10 and condim 4, but steps physics at 8.33 ms (1/120 s, 6 per control
+step).
+
+**Test.** The new evaluation option `--substeps N` (c539496) splits each physics step in N. The timestep becomes
+1/(120 N) s with 6 N steps per control step, and ramp2 ramps over the first 2 N of them. The ramp, the control step
+and every solref keep their lengths in seconds. The test ran `p3x_ft27` 030000 on all 5,152 test episodes at N = 4
+(2.08 ms). Training is untouched: the policy trained at 8.33 ms. An episode's outcome depends on its spec alone, so
+the two evaluations pair per episode.
+
+| 030000, `--goals 16` | same-type | type change | full | drops % | same-type drops / time-outs |
+|---|---|---|---|---|---|
+| physics 8.33 ms (as trained) | 81.2 | 77.2 | 74.6 | 12.0 | 198 / 217 of 2,208 |
+| **physics 2.08 ms (`--substeps 4`)** | **85.3** | **80.3** | **81.2** | 8.4 | 114 / 211 of 2,208 |
+| target | 82.9 | 61.0 | 54.5 | | |
+
+- **Paired comparison.** Same-type gains 251 episodes and loses 161, net +4.1 points (McNemar z 4.4). Type change: +3.1
+  (z 3.4). Full: +6.6 (z 4.3). Over all 5,152 episodes: +4.1 (z 6.7).
+- **Where the gain comes from.** Drops fall: 619 to 432 overall, and 198 to 114 same-type, of which 114 drops became
+  successes. Time-outs barely move (217 to 211), and steps to success fall (TL 164 to 140).
+- **Targets.** All three are met at 2.08 ms. TL is 89.8 against the paper's same-type 92.1.
+
+**Ruling P3-z: not the headline yet.** The pre-registered evaluation (plan Call 8) uses the scene's 1/120 s physics.
+Choosing a finer step after seeing it help is a change of evaluation conditions. It is defensible only if the finer
+step is where MuJoCo's answer has converged: in that case 8.33 ms under-resolves the grasp contacts, and a converged
+step is the more faithful simulation. Checks queued (evaluation only):
+1. 030000 at N = 8 (1.04 ms). If it matches N = 4 within noise, the physics has converged.
+2. `p3f_s0` 027000 (the fresh run, before the fine-tune) at N = 1 and N = 4, both `--goals 16`. Does the gain carry to
+   a policy trained at the paper's 3 cm step, and would a single fresh run meet the targets without the mid-run step
+   change?
+
+If both hold, the record reports both evaluations side by side: as pre-registered at 8.33 ms, and at converged physics
+as a recorded deviation. The clean follow-up is training at the converged step, so training and evaluation physics
+match. It costs ~4x the simulator's share of training time, which is unmeasured.
