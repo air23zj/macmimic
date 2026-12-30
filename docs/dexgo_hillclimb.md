@@ -1346,3 +1346,18 @@ step: the headline is the first checkpoint that meets the targets.
   all three targets at N = 8 on `--goals 16`. `p3x_ft27` branches from `p3f_s0` 027000, so the plain run comes first:
   027000 at N = 8 (it met at N = 4 by 0.4 points on same-type), then 024000, 021000 and so on, stopping at the first
   miss. If 027000 misses, the headline is 030000 at 16.5 h.
+
+**027000 meets at N = 8 (2026-12-30 14:06): the headline is now at most 13.7 h.**
+
+| 027000 (`p3f_s0`, 13.684 h) | same-type | type change | full | drops % | time-outs |
+|---|---|---|---|---|---|
+| N = 4 | 83.3 | 74.9 | 73.2 | 12.9 | 457 |
+| N = 8 | 83.2 | 73.1 | 71.2 | 13.5 | 484 |
+| N = 8 minus N = 4 | -0.1 (2 SE 1.5) | -1.9 (2 SE 1.8, z -2.1) | -2.0 (2 SE 2.9) | | |
+
+- **Same-type clears 82.9 by 0.3 points**, against a standard error of about 0.8 points on 2,208 episodes. The targets
+  are point estimates throughout this record, so 027000 counts as meeting them, but the margin is thin and is reported
+  with it.
+- **The plain 3 cm run reaches the targets on its own**, without the 7.5 mm fine-tune. The fine-tune's value is the
+  extra margin at 030000 (+1.8 / +7.1 / +7.1 at N = 8), not the crossing itself.
+- **Next:** 024000 at N = 8 (running), then 021000 and back, stopping at the first miss.
