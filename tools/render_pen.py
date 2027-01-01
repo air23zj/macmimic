@@ -19,6 +19,7 @@ import numpy as np
 
 from supermimic_mlx.dex.networks import load_actor_checkpoint, load_upstream_actor
 from supermimic_mlx.dex.pen.sim import PenEnv
+from supermimic_mlx.video import h264_args
 
 
 def _mat3(quat):
@@ -78,7 +79,7 @@ palm_p, palm_R = env.palm_p[0], env.palm_R[0]  # the fixed mount
 geom_R = [_mat3(model.geom_quat[i] / np.linalg.norm(model.geom_quat[i])) for i in pen_geoms]
 w = a.world
 ffmpeg = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{a.width}x{a.height}",
-                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-crf", str(a.crf), a.out], stdin=subprocess.PIPE)  # fmt: skip
+                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", *h264_args(a.crf), a.out], stdin=subprocess.PIPE)  # fmt: skip
 look, errs, ends = None, [], 0
 for t in range(int(a.seconds / env.task.dt)):
     rec, info = env.step(act(env.obs_history()))

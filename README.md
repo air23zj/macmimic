@@ -15,7 +15,7 @@ Dex-Supermimic's released policies and fewer drops on average, and Hand 2 learns
 dropping it about a third less often than the release ([below](#dexterous-manipulation-three-wuji-hand-tasks)).
 
 [Project page](https://air23zj.github.io/macmimic/) · [Results](RESULTS.md) ·
-[What worked and what didn't](docs/macmimic_hillclimb.md) · [the hand's](docs/dex_hillclimb.md)
+[What worked and what didn't](docs/macmimic_hillclimb.md) · [the hand's](docs/dex_hillclimb.md) · [other physics engines](docs/engine_ab.md)
 
 ## Results
 
@@ -165,7 +165,8 @@ the pieces of the policy update.
 
 ## Setup
 
-macOS on Apple silicon, [uv](https://docs.astral.sh/uv/), `curl`, `ffmpeg` (videos only).
+macOS on Apple silicon, or Linux with an NVIDIA GPU ([below](#linux-with-an-nvidia-gpu)); [uv](https://docs.astral.sh/uv/),
+`curl`, `ffmpeg` (videos only).
 
 ```bash
 uv sync
@@ -176,6 +177,32 @@ uv run --group dev pytest -q                           # unit tests
 # optional: the mjlab reference scene for tests/test_scene.py (mjlab installs on macOS; only used here)
 uv run --with mjlab python tools/build_scene_mjlab.py
 ```
+
+### Linux with an NVIDIA GPU
+
+The same commands run on Linux: `uv sync` installs MLX's CUDA 13 backend there (driver 580 or newer), and the simulator
+stays on the CPU. What differs:
+
+- **First run.** MLX compiles its CUDA kernels when they are first used, which takes several minutes per task. They are
+  kept in `~/.cache/macmimic/mlx/<MLX version>` (`MLX_PTX_CACHE_DIR` overrides it), so later runs start at once.
+- **Precision.** fp32 matmuls run in full fp32: `supermimic_mlx` sets `MLX_ENABLE_TF32=0`, because MLX's default on CUDA,
+  TF32, puts errors of ~1e-4 into the kinematics. bf16 is not affected.
+- **Memory.** The replay buffer is in host memory; only the learner has to fit on the GPU (`macmimic`: 5.2 GB peak).
+- **Videos.** Without a display, set `MUJOCO_GL=egl`. An `ffmpeg` without libx264 (conda's) falls back to OpenH264.
+
+Checked on an RTX 5090 with a Core Ultra 9 285K, **while other jobs were using the GPU and CPU**: compare the learning
+per iteration with the Mac's, not the minutes.
+
+| Run | RTX 5090 (shared machine) | M4 Pro |
+|---|---|---|
+| G1 `macmimic`, seed 0 | target at iteration 1300 (43 min); 0.845 return, 0 failed clips at 2000 | target at 1400-1500 (21-22.5 min) |
+| Hand 2 cube `macmimic25`, seed 0 | 2,168 iterations in 25 min: 4.97 / 4.90 goals, 0.75 / 1.20 drops | 2,187 in 25 min: 14.98 / 15.02, 1.24 / 1.41 |
+| the same, seed 1 | 2,200 iterations: 15.09 / 14.88 goals, 1.31 / 1.43 drops | not run |
+| the same, seed 2 | 2,200 iterations: 12.16 / 12.68 goals, 1.55 / 1.52 drops | not run |
+
+Goals and drops are per world-minute at evaluation seeds 0 / 1. Hand seed 0 started reaching goals only at ~2,000
+iterations; that moment varies by seed ([RESULTS.md](RESULTS.md#wuji-hand-2-in-hand-cube-reorientation)). The pen spin
+was only smoke-tested.
 
 ## Train, evaluate, render
 

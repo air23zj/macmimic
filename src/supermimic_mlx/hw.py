@@ -1,21 +1,23 @@
-"""Apple-silicon hardware detection and automatic systems configuration.
+"""Hardware detection (Apple silicon; Linux with an NVIDIA GPU) and automatic systems configuration.
 
 Nothing here changes the algorithm; it picks the settings that only change speed and memory for the machine at hand
-(M1 ... M6, base / Pro / Max / Ultra, any memory size):
+(M1 ... M6, base / Pro / Max / Ultra, any memory size; or a CUDA GPU, whose memory is its own, not the host's):
 
 - simulator threads: all CPU cores (performance + efficiency; mujoco.batch scales across both);
 - matmul precision: bf16 (upstream's autocast) where this GPU runs bf16 matmuls at least about as fast as fp32 (M1 and
   M2 have no bf16 hardware, MLX emulates it); measured by a short micro-benchmark at startup;
 - BPTT checkpointing: on when the estimated learner peak plus the replay buffer would not fit in the GPU's recommended
-  working set;
-- wired memory limit: the recommended working set, so MLX's buffers are not paged out (macOS 15+).
+  working set (on CUDA the replay buffer is in host memory and does not count);
+- wired memory limit: the recommended working set, so MLX's buffers are not paged out (macOS 15+; not on CUDA).
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
+from pathlib import Path
 
 import mlx.core as mx
 
@@ -27,15 +29,54 @@ def _sysctl(name: str) -> str:
         return ""
 
 
+def is_cuda() -> bool:
+    return hasattr(mx, "cuda") and mx.cuda.is_available()
+
+
+def _cpu_list(text: str) -> set[int]:
+    """The CPUs of a Linux list such as "0-7,16"."""
+    out = set()
+    for part in filter(None, text.strip().split(",")):
+        lo, _, hi = part.partition("-")
+        out |= set(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def _linux_cpu(sysfs: str = "/sys/devices", cpuinfo: str = "/proc/cpuinfo", allowed: set[int] | None = None) -> tuple[str, int, int]:
+    """(CPU model, performance cores, efficiency cores) among the CPUs this process may run on; hyperthreads of one
+    core count once. Only Intel's hybrid CPUs report efficiency cores (cpu_atom)."""
+
+    def read(path) -> str:
+        try:
+            return Path(path).read_text()
+        except OSError:
+            return ""
+
+    allowed = os.sched_getaffinity(0) if allowed is None else allowed
+    cores = {}  # the CPUs that share a core -> one of them
+    for c in sorted(allowed):
+        cores.setdefault(read(f"{sysfs}/system/cpu/cpu{c}/topology/thread_siblings_list").strip() or str(c), c)
+    atom = _cpu_list(read(f"{sysfs}/cpu_atom/cpus"))
+    e = sum(c in atom for c in cores.values())
+    model = next((ln.split(":", 1)[1].strip() for ln in read(cpuinfo).splitlines() if ln.startswith("model name")), "")
+    return model, len(cores) - e, e
+
+
 def detect() -> dict:
     info = {}
     try:
-        info.update({k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in mx.metal.device_info().items()})
+        dev = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        info.update({k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in dev.items()})
     except Exception:
-        try:
-            info.update({k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in mx.device_info().items()})
-        except Exception:
-            pass
+        pass
+    if sys.platform.startswith("linux"):
+        cpu, info["p_cores"], info["e_cores"] = _linux_cpu()
+        info["chip"] = " + ".join(x for x in (cpu, info.get("device_name")) if x) or "unknown"
+        host = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        info["memory_gb"] = round(host / 2**30, 1)
+        # a discrete GPU: 90 % of its own memory (the display and the CUDA context take some)
+        info["working_set_gb"] = round((0.9 * info["total_memory"] if is_cuda() else 0.75 * host) / 2**30, 1)
+        return info
     info["chip"] = _sysctl("machdep.cpu.brand_string") or "unknown"
     p, e = _sysctl("hw.perflevel0.physicalcpu"), _sysctl("hw.perflevel1.physicalcpu")
     info["p_cores"] = int(p) if p.isdigit() else os.cpu_count() or 8
@@ -85,14 +126,15 @@ def configure(args) -> dict:
     wm_w = max(int(x) for x in args.wm_hidden.split(","))
     bf16 = args.precision == "bf16"
     need = learner_peak_gb(args.pi_batch, args.horizon, wm_w, bf16, False) + 1.5
-    budget = info["working_set_gb"] - buffer_gb(args.num_envs, args.buffer_steps)
+    budget = info["working_set_gb"] - (0.0 if is_cuda() else buffer_gb(args.num_envs, args.buffer_steps))
     if args.checkpoint_bptt is None:
         args.checkpoint_bptt = need > 0.9 * budget
     info["learner_peak_est_gb"] = round(learner_peak_gb(args.pi_batch, args.horizon, wm_w, bf16, args.checkpoint_bptt), 1)
     info["buffer_gb"] = round(buffer_gb(args.num_envs, args.buffer_steps), 1)
     if info["learner_peak_est_gb"] + 1.5 > 0.9 * budget:
-        print(f"[hw] warning: the run needs ~{info['learner_peak_est_gb'] + info['buffer_gb'] + 1.5:.0f} GB, the GPU's "
-              f"working set is {info['working_set_gb']} GB: expect swapping (reduce --pi_batch or --num_envs)", flush=True)  # fmt: skip
+        total = info["learner_peak_est_gb"] + (0.0 if is_cuda() else info["buffer_gb"]) + 1.5
+        print(f"[hw] warning: the run needs ~{total:.0f} GB, the GPU's working set is {info['working_set_gb']} GB: "
+              f"expect {'running out of memory' if is_cuda() else 'swapping'} (reduce --pi_batch or --num_envs)", flush=True)  # fmt: skip
     try:
         ws = info.get("max_recommended_working_set_size")
         if ws:

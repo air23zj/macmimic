@@ -16,6 +16,7 @@ import numpy as np
 from supermimic_mlx.dex import kinematics
 from supermimic_mlx.dex.networks import load_actor_checkpoint
 from supermimic_mlx.dex.sim import DexEnv
+from supermimic_mlx.video import h264_args
 
 p = argparse.ArgumentParser()
 p.add_argument("--ckpt", default=None, help="a checkpoint of supermimic_mlx.dex.train")
@@ -70,7 +71,7 @@ az = np.deg2rad(a.azimuth)
 across = np.array([-np.sin(az), np.cos(az), 0.0])  # horizontal, perpendicular to the view
 w = a.world
 ffmpeg = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{a.width}x{a.height}",
-                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-crf", str(a.crf), a.out], stdin=subprocess.PIPE)  # fmt: skip
+                           "-r", "50", "-i", "-", "-pix_fmt", "yuv420p", *h264_args(a.crf), a.out], stdin=subprocess.PIPE)  # fmt: skip
 goals = flash = 0
 look = None
 for t in range(int(a.seconds / task.dt)):
